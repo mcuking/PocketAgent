@@ -29,7 +29,7 @@ import { planTasks, type PlannerMode, type TaskPlan } from "./planner.js";
 import { compactHistory, DEFAULT_BUDGET, type ContextBudget } from "./context.js";
 import { RouterSession, type RouterTurnInfo } from "./router-session.js";
 import type { ObservedEvent } from "./router-session.js";
-import { JobManager, renderJobEvent } from "./jobs.js";
+import { JobManager, renderJobEvent, type JobInfo } from "./jobs.js";
 import { TaskTrace, type TraceEntry } from "./trace.js";
 import { GuidanceQueue } from "./guidance.js";
 import type { ToolEvent } from "./agent.js";
@@ -128,6 +128,12 @@ export class Router {
   private autoThreadSeq = 0;
   /** 事件观测环：直通给 Worker 的事件 Router 也留一份，用于 read_events */
   private observed: ObservedEvent[] = [];
+  /**
+   * 任务收尾时还没跑完的作业。
+   * 任务一旦标成 done，Worker 就不再消费这些作业，它们的输出本来会永久失踪；
+   * 这里接管，等它们结束时作为 callback 回到 Router，才有机会告诉用户。
+   */
+  private orphanJobs = new Map<string, { taskId: string; threadId: string }>();
   /** 会话还没建起来时先攒着，建好后一次交给它 */
   private pendingBypassed: ObservedEvent[] = [];
   private admit: (event: AgentEvent) => Admission;
@@ -179,6 +185,13 @@ export class Router {
     // Router 自己起的后台命令（owner=router）跑完后作为事件回到调度会话；
     // Worker 内部的命令由它自己的循环等结果，不往 Router 这里搅。
     this.jobs.onSettled((job) => {
+      // 任务已经收尾、命令却还在跑的：结果必须补投，不能烂在内存里
+      const orphan = this.orphanJobs.get(job.id);
+      if (orphan) {
+        this.orphanJobs.delete(job.id);
+        this.deliverJobResult(job, orphan.taskId, orphan.threadId);
+        return;
+      }
       if (job.owner !== "router" || this.mode !== "llm") return;
       this.ensureRouterSession().offer(
         createEvent("callback", renderJobEvent(job), {
@@ -269,6 +282,8 @@ export class Router {
       task.result = reason;
       task.updatedAt = Date.now();
       this.emit(task);
+      // 收尾时把自己的活交给 Router 兜底，免得「任务已完成、命令还在跑」时结果丢失
+      this.handOffJobs(task);
       this.maybeConvergeThread(task.threadId);
       this.pump();
       return true;
@@ -489,6 +504,34 @@ export class Router {
       this.traces.set(id, trace);
     }
     return trace;
+  }
+
+  /**
+   * 任务收尾时把「还没人消费」的后台作业接管过来。
+   * 在跑的登记成 orphan，等它结束时补投；已经结束但没读走的立刻补投。
+   * 少了这一步，用户在「任务已完成、命令还在跑」的窗口里永远等不到结果。
+   */
+  private handOffJobs(task: Task): void {
+    if (this.mode !== "llm") return;
+    for (const job of this.jobs.list()) {
+      if (job.owner !== task.id || job.consumed) continue;
+      if (job.status === "running") {
+        this.orphanJobs.set(job.id, { taskId: task.id, threadId: task.threadId });
+      } else {
+        this.deliverJobResult(job, task.id, task.threadId);
+      }
+    }
+  }
+
+  /** 补投一条没人认领的作业结果，交回常驻会话决定怎么说 */
+  private deliverJobResult(job: JobInfo, taskId: string, threadId?: string): void {
+    if (this.mode !== "llm") return;
+    this.ensureRouterSession().offer(
+      createEvent("callback", `任务 ${taskId} 收尾时仍在跑的作业已结束\n${renderJobEvent(job)}`, {
+        threadId,
+        meta: { jobId: job.id, taskId, status: job.status },
+      }),
+    );
   }
 
   /** 把任务结果作为 callback 事件送回常驻会话，由它决定是否向用户汇报 */
@@ -752,6 +795,8 @@ export class Router {
       this.taskOpts.delete(task.id);
       this.guidance.delete(task.id);
       this.emit(task);
+      // 任务结束≠结果交付完成：没人认领的作业结果要交回 Router 补投
+      this.handOffJobs(task);
       this.maybeConvergeThread(task.threadId);
       if (task.groupId) this.settleGroup(task);
       // 子任务的结果先由聚合任务统一呈现，不单独惊动 Router

@@ -176,4 +176,28 @@ describe("ReAct 工具循环", () => {
     expect(answer).toContain("pocket-ok");
     expect(seen.join("\n")).toContain("pocket-ok");
   });
+
+  it("同一条命令被原样重试时，第三次之后直接拦住，不让它烧光步数", async () => {
+    // 模型把同一条必然失败的命令连发 5 次，最后才收尾
+    const same = call("run_shell", { command: "exit 7" }, "c_same");
+    const llm = new ScriptedLLM([
+      { toolCalls: [same] },
+      { toolCalls: [same] },
+      { toolCalls: [same] },
+      { toolCalls: [same] },
+      { toolCalls: [same] },
+      { content: "命令一直失败，先汇报现状。" },
+    ]);
+
+    let runs = 0;
+    const answer = await runAgent("跑个会失败的命令", deps(llm, { run_shell: "allow" }), {
+      onToolEvent: (e) => {
+        if (e.phase === "request") runs++;
+      },
+    });
+
+    // 前 3 次真的执行，第 4、5 次被拦在权限检查之前
+    expect(runs).toBe(3);
+    expect(answer).toContain("先汇报现状");
+  });
 });

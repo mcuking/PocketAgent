@@ -115,6 +115,8 @@ const BASE_PROMPT = `你是 PocketAgent 的个人助理，运行在常驻 Router
 
 const MAX_TOOL_OUTPUT = 8000;
 const DEFAULT_JOB_WAIT_MS = 10 * 60_000;
+/** 同一次工具调用最多执行几次；第 4 次起直接拦截，逼模型换路 */
+const MAX_IDENTICAL_CALLS = 3;
 
 export async function runAgent(
   goal: string,
@@ -155,6 +157,12 @@ export async function runAgent(
   // 所以不能只看「还有没有在跑的」——已结束但没消费的结果也要补投一次。
   const myJobs = new Set<string>();
   const settled: JobInfo[] = [];
+  /**
+   * 同一调用重复了几次。
+   * 日志里踩过的坑：一条命令超时/空输出后，模型会原样再发一遍，
+   * 十几轮下来烧光步数，最后甚至去 rm -rf 清理。这里直接拦住第三次。
+   */
+  const attempts = new Map<string, number>();
   const offSettled = jobs?.onSettled((job) => {
     if (myJobs.has(job.id)) settled.push(job);
   });
@@ -163,6 +171,8 @@ export async function runAgent(
     let n = 0;
     while (settled.length) {
       const job = settled.shift()!;
+      // 标记已消费：任务收尾时上层据此判断哪些结果还需要补投
+      jobs!.claim(job.id);
       messages.push({ role: "user", content: `【后台作业结果】\n${renderJobEvent(job)}` });
       n++;
     }
@@ -192,7 +202,11 @@ export async function runAgent(
           }
           // 手上只有「在跑」没有「已结束」的，等下一个作业结束再收
           if (settled.length === 0) {
-            await jobs.waitNext(opts.jobWaitMs ?? DEFAULT_JOB_WAIT_MS);
+            // 必须只等自己的作业：别的任务/会话的命令结束不该把我叫醒，
+            // 否则醒来发现没有自己的结果就提前收尾，命令还在跑、结果没了
+            await jobs.waitNext(opts.jobWaitMs ?? DEFAULT_JOB_WAIT_MS, (job) =>
+              myJobs.has(job.id),
+            );
           }
           if (drainSettled() > 0) continue;
           // 等到上限还没结束：先收尾，作业继续在后台跑
@@ -216,6 +230,21 @@ export async function runAgent(
 
       for (const call of response.toolCalls) {
         ensureAlive();
+        const key = `${call.function.name}:${call.function.arguments}`;
+        const times = (attempts.get(key) ?? 0) + 1;
+        attempts.set(key, times);
+        if (times > MAX_IDENTICAL_CALLS) {
+          // 不再执行，直接把「这条路走不通」告诉模型，逼它换方式或收尾
+          messages.push({
+            role: "tool",
+            tool_call_id: call.id,
+            content:
+              `同一次调用已经重复 ${MAX_IDENTICAL_CALLS} 次，已阻止再次执行。` +
+              "原样重试不会改变结果：换一种做法（改参数、缩小范围、分批），" +
+              "或者基于现有信息直接给出结论并说明卡在哪。",
+          });
+          continue;
+        }
         const before = new Set(jobs?.list().map((j) => j.id) ?? []);
         const result = await executeToolCall(call, deps, emitTool, jobs, opts.ownerId);
         for (const job of jobs?.list() ?? []) {

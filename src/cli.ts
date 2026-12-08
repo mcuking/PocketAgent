@@ -236,6 +236,16 @@ function main() {
       deferred.push(s);
       return;
     }
+    // 用户可能正打到一半：直接 clearLine 会把他敲的字擦掉（日志里那些
+    // 空的 default › 就是这么来的）。有输入时另起一行打印，再把输入原样还回去。
+    const typed = process.stdin.isTTY ? rl.line : "";
+    if (typed) {
+      out("\n" + s + "\n");
+      rl.setPrompt(`${C.cyan(activeThread)} › `);
+      rl.prompt(true);
+      thinkingShown = false;
+      return;
+    }
     clearLine();
     out(s + "\n");
     thinkingShown = false;
@@ -280,6 +290,14 @@ function main() {
     onStuck: (task, idleMs) => {
       printLine(
         C.yellow(`⚠ 任务 ${task.id} 已 ${Math.round(idleMs / 1000)}s 无进展，可 /cancel 中止后 /retry`),
+      );
+    },
+    onReviewExhausted: (task, reviews) => {
+      printLine(
+        C.dim(
+          `  任务 ${task.id} 已连续复核 ${reviews} 次，判为仍在推进；不再重复巡检，` +
+            "有结果或真卡死会再提示（/tasks 可看状态）",
+        ),
       );
     },
     onAbort: (task) => {

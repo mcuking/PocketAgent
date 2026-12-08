@@ -207,7 +207,7 @@ default › ⏰ [default] 提醒：起来喝口水
 
 ```bash
 pnpm typecheck        # 类型检查
-pnpm test             # 122 个单测（事件/记忆/Router/工具/权限/沙箱/定时/规划/会话/监听/恢复/压缩/HTTP/调度会话/全双工作业/模型化巡检）
+pnpm test             # 129 个单测（事件/记忆/Router/工具/权限/沙箱/定时/规划/会话/监听/恢复/压缩/HTTP/调度会话/全双工与作业/模型化巡检）
 pnpm build            # 只编译到 dist/
 pnpm demo             # 无人交互的 mock 闭环（不读 .env，不花钱）
 ```
@@ -351,8 +351,9 @@ test/
   planner.test.ts   # 17 例：任务拆分 / 并发与串行 / 会话落盘
   watcher.test.ts   # 4 例：文件监听 / 去抖 / 取消
   tasks.test.ts     # 10 例：任务快照 / 中断恢复 / 中止 / Watchdog 硬超时
-  duplex.test.ts    # 11 例：后台作业 / 前台不阻塞 / 订阅直通 / Router 动手能力
-  watchdog.test.ts  # 16 例：判官输出解析 / 进展留痕 / 立即注入 / 硬阈值兜底
+  duplex.test.ts    # 12 例：后台作业 / 前台不阻塞 / 订阅直通 / Router 动手能力 / 作业结果补投
+  watchdog.test.ts  # 17 例：判官输出解析 / 进展留痕 / 立即注入 / 硬阈值兜底
+  jobs.test.ts      # 4 例：等结果只等自己的作业 / 超时不牵连别人
   server.test.ts    # 11 例：HTTP 投递 / webhook / 口令 / 重跑 / SSE
   context.test.ts   # 12 例：体积估算 / 摘要幂等 / 失败退化 / Router 接入
   compact-live.test.ts  # 1 例真实模型压缩验收（无 key 时跳过）
