@@ -23,7 +23,8 @@ export interface PocketConfig {
 }
 
 export const DEFAULT_CONFIG: PocketConfig = {
-  workspace: process.cwd(),
+  // 空字符串表示「跟随启动时的当前目录」。写成绝对路径则固定到该目录。
+  workspace: "",
   permissions: {
     read_file: "allow",
     list_dir: "allow",
@@ -64,18 +65,20 @@ export function loadConfig(): PocketConfig {
   const file = configPath();
   if (!fs.existsSync(file)) {
     fs.writeFileSync(file, JSON.stringify(DEFAULT_CONFIG, null, 2) + "\n", "utf8");
-    return { ...DEFAULT_CONFIG };
+    return { ...DEFAULT_CONFIG, workspace: process.cwd() };
   }
   try {
     const raw = JSON.parse(fs.readFileSync(file, "utf8")) as Partial<PocketConfig>;
     return {
       ...DEFAULT_CONFIG,
       ...raw,
+      // 未显式固定工作区时，始终以启动目录为准：在哪个项目里启动就在哪个项目里干活
+      workspace: raw.workspace?.trim() || process.env.POCKETAGENT_WORKSPACE || process.cwd(),
       permissions: { ...DEFAULT_CONFIG.permissions, ...(raw.permissions ?? {}) },
     };
   } catch {
     // 配置坏了不能让程序起不来，回退默认值
-    return { ...DEFAULT_CONFIG };
+    return { ...DEFAULT_CONFIG, workspace: process.cwd() };
   }
 }
 
