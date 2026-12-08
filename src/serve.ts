@@ -17,7 +17,10 @@ import {
   FileLongTerm,
   FileSessionStore,
   FileTaskStore,
+  StateTaskStore,
+  openBackend,
   InMemoryWorking,
+  ScopedMemory,
   PermissionManager,
   ToolRegistry,
   ensureStateDir,
@@ -61,6 +64,17 @@ export async function runServe(argv: string[]): Promise<void> {
   const stateDir = ensureStateDir();
   const line = (s = "") => process.stdout.write(s + "\n");
   const longTerm = new FileLongTerm(path.join(stateDir, "memory"));
+  // 状态后端：设了 POCKETAGENT_STATE_URL 就把状态放远端，计算仍在这台机器上
+  const stateBackend = openBackend({
+    stateUrl: config.stateUrl,
+    token: process.env.POCKETAGENT_STATE_TOKEN,
+    root: path.join(stateDir, "state"),
+  });
+  const taskStore =
+    stateBackend.kind === "file"
+      ? new FileTaskStore(path.join(stateDir, "tasks.json"))
+      : new StateTaskStore(stateBackend);
+  if (taskStore instanceof StateTaskStore) await taskStore.hydrate();
 
   // 没有终端可弹审批：一律走「拒绝并说明」，需要放行的工具在 config.json 里显式 allow
   const permissions = new PermissionManager(config.permissions, async () => "deny" as const);
@@ -68,9 +82,12 @@ export async function runServe(argv: string[]): Promise<void> {
     workspace: config.workspace,
     commandTimeoutMs: config.commandTimeoutMs,
     jobTimeoutMs: config.jobTimeoutMs,
-    remember: (ns: string, key: string, value: unknown) => longTerm.set(ns, key, value),
-    recall: async (ns: string) =>
-      (await longTerm.all(ns)).map((i) => ({ key: i.key, value: i.value })),
+    // 记忆按作用域分层：项目 > 角色 > 全局。写只写最具体那层，
+    // 读从近到远第一个有值的就是答案——换项目自然看不到别的项目的约定
+    remember: (ns: string, key: string, value: unknown, scope?: { role?: string; project?: string }) =>
+      new ScopedMemory(longTerm, scope ?? {}).set(ns, key, value),
+    recall: async (ns: string, scope?: { role?: string; project?: string }) =>
+      (await new ScopedMemory(longTerm, scope ?? {}).all(ns)).map((i) => ({ key: i.key, value: i.value })),
   };
   const toolRegistry = new ToolRegistry();
 
@@ -90,7 +107,7 @@ export async function runServe(argv: string[]): Promise<void> {
     working: new InMemoryWorking(),
     workers: [1, 2, 3].map((i) => new ReActWorker(`w${i}`)),
     sessions: new FileSessionStore(path.join(stateDir, "sessions")),
-    tasks: new FileTaskStore(path.join(stateDir, "tasks.json")),
+    tasks: taskStore,
     plannerMode: config.planner,
     mode: config.router,
     onReply: (text) => line(`router › ${text}`),

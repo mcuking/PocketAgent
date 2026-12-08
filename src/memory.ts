@@ -107,3 +107,84 @@ export class FileLongTerm implements LongTermMemory {
     return [...this.read(ns).values()].sort((a, b) => b.updatedAt - a.updatedAt);
   }
 }
+
+/**
+ * 记忆的分层：角色 → 项目 → 全局
+ *
+ * 一开始大家把所有东西都塞进 `user` 命名空间，很快就撞墙：同一句「用 pnpm 不要用 npm」
+ * 在 A 项目成立、在 B 项目就是错的；而「回复用中文」跟项目毫无关系。混在一起，
+ * 记忆越长越不敢信。
+ *
+ * 所以按「越具体越优先」分三层：
+ *
+ *   项目层  project:<name>   这个仓库的约定（构建命令、目录结构、别碰的文件）
+ *   角色层  role:<name>      这个身份的口径（对外回复措辞、审批习惯）
+ *   全局层  (原样)           跨项目跨角色都成立的（语言、时区、称呼）
+ *
+ * 读的时候从近到远找，第一个有值的就是答案——近的覆盖远的，不需要"删除"，
+ * 换个项目自然就看不到上一个项目的约定了。写的时候写进最具体的那层：
+ * 默认落到项目层，这样它不会悄悄污染所有项目。
+ */
+export interface MemoryScope {
+  /** 角色，如 code-reviewer / assistant */
+  role?: string;
+  /** 项目，如 pocketagent / web-node */
+  project?: string;
+}
+
+/** 一个逻辑命名空间在某个作用域下实际对应的存储键，近的在前 */
+export function scopedNamespaces(ns: string, scope: MemoryScope = {}): string[] {
+  const out: string[] = [];
+  if (scope.project) out.push(`project:${scope.project}/${ns}`);
+  if (scope.role) out.push(`role:${scope.role}/${ns}`);
+  out.push(ns);
+  return out;
+}
+
+/**
+ * 带作用域的记忆视图。`base` 负责真正的存取，这里只决定"写哪一层、读哪几层"。
+ *
+ * 关键取舍：`set` 只写最具体的一层。写穿三层看着"更保险"，实际会让
+ * 「这条约定到底属于谁」永久说不清——以后想改项目层的值，全局层那份还在挡着。
+ */
+export class ScopedMemory implements LongTermMemory {
+  constructor(
+    private readonly base: LongTermMemory,
+    private readonly scope: MemoryScope = {},
+  ) {}
+
+  async get(ns: string, key: string): Promise<unknown | undefined> {
+    for (const full of scopedNamespaces(ns, this.scope)) {
+      const value = await this.base.get(full, key);
+      if (value !== undefined) return value;
+    }
+    return undefined;
+  }
+
+  async set(ns: string, key: string, value: unknown): Promise<void> {
+    await this.base.set(scopedNamespaces(ns, this.scope)[0], key, value);
+  }
+
+  /** 合并三层：近的覆盖远的（同 key 只留最近那份） */
+  async all(ns: string): Promise<MemoryItem[]> {
+    const merged = new Map<string, MemoryItem>();
+    for (const full of scopedNamespaces(ns, this.scope)) {
+      for (const item of await this.base.all(full)) {
+        if (!merged.has(item.key)) merged.set(item.key, item);
+      }
+    }
+    return [...merged.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+}
+
+/** 从配置/会话里推出的作用域；都没有时退化成全局，行为与以前一致 */
+export function resolveScope(input: {
+  role?: string;
+  project?: string;
+  threadId?: string;
+}): MemoryScope {
+  const scope: MemoryScope = {};
+  if (input.project) scope.project = input.project;
+  if (input.role) scope.role = input.role;
+  return scope;
+}

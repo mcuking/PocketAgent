@@ -30,6 +30,26 @@ export type AcceptMode = "off" | "observe" | "auto";
 
 export type DecisionKind = "accept" | "stop" | "ignore" | "unavailable";
 
+/**
+ * 规则的机械部分：什么情况下算命中。
+ *
+ * 只写 `instruction` 的规则交给模型自评，程序不判；一旦写了 `match`，
+ * 这条规则就有了可执行判据，程序就能硬拦「配了规则却一条没命中」的候选。
+ * 两档分开是有意的：早期规则往往说不清条件，硬拦会把它们全废掉。
+ */
+export interface RuleMatch {
+  /** 文本里出现任一关键词 */
+  keywords?: string[];
+  /** 文本正则（不区分大小写） */
+  regex?: string;
+  /** 只在这些信道上生效 */
+  channels?: string[];
+  /** 只认这些发件人 */
+  senders?: string[];
+  /** 只认这些来源（user / timer / callback / watchdog） */
+  sources?: string[];
+}
+
 export interface IntakeRule {
   id: string;
   name: string;
@@ -37,6 +57,51 @@ export interface IntakeRule {
   instruction: string;
   /** 停用后不再作为放行依据。默认启用 */
   enabled?: boolean;
+  /** 机械判据；没有它的规则只能由模型自评 */
+  match?: RuleMatch;
+  /** 命中这条规则的候选可以在没有明确请求时先在后台试一把（投机执行） */
+  speculative?: boolean;
+}
+
+/**
+ * 按机械判据匹配规则。多个条件是「与」，任一条件内部是「或」。
+ * 没有 `match` 的规则永远不在这里命中——它不是判据，是说明。
+ */
+export function matchRules(
+  event: AgentEvent,
+  rules: IntakeRule[] = [],
+): IntakeRule[] {
+  const text = event.text;
+  const channel = typeof event.meta?.channel === "string" ? event.meta.channel : undefined;
+  const sender = typeof event.meta?.sender === "string" ? event.meta.sender : undefined;
+
+  return rules.filter((rule) => {
+    if (rule.enabled === false) return false;
+    const m = rule.match;
+    if (!m) return false;
+    if (m.keywords?.length) {
+      const lower = text.toLowerCase();
+      if (!m.keywords.some((k) => lower.includes(k.toLowerCase()))) return false;
+    }
+    if (m.regex) {
+      let re: RegExp;
+      try {
+        re = new RegExp(m.regex, "i");
+      } catch {
+        return false; // 写错的正则不该让整条准入路径崩掉
+      }
+      if (!re.test(text)) return false;
+    }
+    if (m.channels?.length && (!channel || !m.channels.includes(channel))) return false;
+    if (m.senders?.length && (!sender || !m.senders.includes(sender))) return false;
+    if (m.sources?.length && !m.sources.includes(event.source)) return false;
+    return true;
+  });
+}
+
+/** 至少有一条规则写了机械判据——只有这时才谈得上「硬拦」 */
+export function hasMechanicalRules(rules: IntakeRule[] = []): boolean {
+  return rules.some((r) => r.enabled !== false && r.match !== undefined);
 }
 
 /**
@@ -88,6 +153,8 @@ export interface GateVerdict {
   strength: TriggerStrength;
   /** 给日志与面板看的一句话，必须写清依据，不能只写"被过滤" */
   reason: string;
+  /** 命中的规则 id（只有写得出机械判据的规则才会出现在这里） */
+  ruleIds?: string[];
 }
 
 function senderOf(event: AgentEvent): string | undefined {
@@ -108,7 +175,7 @@ function mentionsAgent(event: AgentEvent): boolean {
  * 程序层准入。同步、纯函数、可单测——这是它存在的全部意义：
  * 在花一次模型调用之前，先把明显不成立的事件判掉。
  */
-export function gate(
+function rawGate(
   event: AgentEvent,
   policy: IntakePolicy = DEFAULT_INTAKE,
   ctx: { hasOpenTicket?: boolean } = {},
@@ -173,6 +240,37 @@ export function gate(
 }
 
 /**
+ * 程序层准入。
+ *
+ * 两段：先按身份与场景判强度（`rawGate`），再对推断型候选追一次规则匹配。
+ * 第二段是「规则别只是装饰」的机械保障：一旦有人写了带 `match` 的规则，
+ * 却一条都没命中，那这条候选就没资格在没有明确请求的情况下动手——
+ * 否则规则写错了、写漏了，没有任何东西会告诉你，只会看到助理越来越爱自己找活干。
+ *
+ * 只写了 `instruction` 的规则不参与硬拦，仍交给模型自评。理由很实际：
+ * 早期规则常常说不清条件，硬拦会把它们全废掉，反而更不安全。
+ */
+export function gate(
+  event: AgentEvent,
+  policy: IntakePolicy = DEFAULT_INTAKE,
+  ctx: { hasOpenTicket?: boolean } = {},
+): GateVerdict {
+  const verdict = rawGate(event, policy, ctx);
+  if (verdict.strength !== "inferred") return verdict;
+
+  const rules = policy.rules ?? [];
+  const matched = matchRules(event, rules).map((r) => r.id);
+  if (matched.length > 0) return { ...verdict, ruleIds: matched };
+  if (hasMechanicalRules(rules)) {
+    return {
+      strength: "none",
+      reason: `${verdict.reason}；但配置的规则一条也没命中（机械判据未通过）`,
+    };
+  }
+  return verdict;
+}
+
+/**
  * 策略版本：把"当时是哪套规则"变成可比较的值。
  *
  * 凭据记下版本，改规则时就能算出哪些在办的任务是"按旧规则放行的"。
@@ -185,7 +283,9 @@ export function policyVersion(policy: IntakePolicy): string {
     allowed: [...(policy.allowedSenders ?? [])].sort(),
     bots: [...(policy.botSenders ?? [])].sort(),
     admission: { ...DEFAULT_ADMISSION, ...(policy.admission ?? {}) },
-    rules: (policy.rules ?? []).map((r) => [r.id, r.enabled !== false]).sort(),
+    rules: (policy.rules ?? [])
+      .map((r) => [r.id, r.enabled !== false, r.match ?? null, r.speculative === true])
+      .sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
   });
   let hash = 5381;
   for (let i = 0; i < shape.length; i++) hash = ((hash * 33) ^ shape.charCodeAt(i)) >>> 0;

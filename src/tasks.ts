@@ -89,3 +89,76 @@ export class FileTaskStore implements TaskStore {
     }
   }
 }
+
+/**
+ * 状态后端上的任务快照（存算分离的第一块）
+ *
+ * 与 `FileTaskStore` 的区别只有一处：快照不写在本地磁盘，而写在 `StateBackend` 上。
+ * 于是"这台机器在跑"与"任务记录在哪儿"解耦了——换一台机器起来，读到的仍是同一份。
+ *
+ * 接口保持同步，是因为调用方（`Router`）在状态变化时顺手存一下，不该为此变成异步。
+ * 所以这里做写回（write-behind）：`save()` 只更新内存快照并排一次刷写，
+ * 真正落远端在后台完成。崩在刷写前的代价是丢一次快照，与本地文件后端写失败同量级。
+ */
+export class StateTaskStore implements TaskStore {
+  private latest: TaskRecord[] = [];
+  private hydrating?: Promise<void>;
+  private flushing?: Promise<void>;
+  private dirty = false;
+
+  constructor(
+    private readonly backend: {
+      get(key: string): Promise<string | undefined>;
+      put(key: string, value: string): Promise<void>;
+      delete(key: string): Promise<void>;
+    },
+    private readonly key = "tasks/snapshot.json",
+  ) {}
+
+  /** 启动时先读远端快照。必须在 Router 构造前 await 完，否则看不到上次的活 */
+  hydrate(): Promise<void> {
+    this.hydrating ??= (async () => {
+      try {
+        const raw = await this.backend.get(this.key);
+        if (!raw) return;
+        const parsed = JSON.parse(raw) as TaskRecord[];
+        if (Array.isArray(parsed)) this.latest = parsed;
+      } catch {
+        // 远端读不到就当没有：起不来比少几条待办更糟
+      }
+    })();
+    return this.hydrating;
+  }
+
+  save(tasks: Task[]): void {
+    this.latest = tasks
+      .filter((t) => t.status === "queued" || t.status === "running" || t.status === "interrupted")
+      .map(toRecord);
+    this.dirty = true;
+    void this.flush();
+  }
+
+  loadInterrupted(): Task[] {
+    return this.latest.map((r) => ({
+      ...r,
+      status: "interrupted" as TaskStatus,
+    }));
+  }
+
+  clear(): void {
+    this.latest = [];
+    this.dirty = false;
+    void this.backend.delete(this.key).catch(() => {});
+  }
+
+  /** 把排队的刷写跑完。退出前调一次，别把最后一次快照留在内存里 */
+  async flush(): Promise<void> {
+    if (!this.dirty) return this.flushing ?? Promise.resolve();
+    this.dirty = false;
+    const payload = JSON.stringify(this.latest, null, 2) + "\n";
+    this.flushing = this.backend.put(this.key, payload).catch(() => {
+      // 写不进去不影响正在跑的任务；下一条状态变化会再试
+    });
+    return this.flushing;
+  }
+}

@@ -54,12 +54,17 @@ stepping on itself, and pick up where it left off.
    only voice the user hears. In `program` mode it dispatches purely by
    `threadId` with a keyword planner and never calls the model. Both share the
    same worker pool. Different threads run in parallel; the same thread is
-   serialized so two tasks never mutate one history at once. The Router also
+   serialized so two tasks never mutate one history at once. Serialization lives
+   in the single execution entry point, not in each call path — measured with
+   `scripts/batch-probe.mjs` (see `docs/BATCH.md`). The Router also
    keeps a few read-only tools (`read_file` / `list_dir` / `run_shell`) for
    one-look questions; anything multi-step is delegated.
-5. **Memory** — `LongTermMemory` holds stable facts across sessions,
-   `WorkingMemory` holds per-thread transient state. When a thread grows past its
-   character budget, older turns are summarized inline instead of being dropped.
+5. **Memory** — `LongTermMemory` holds stable facts across sessions, layered as
+   project → role → global: reads take the nearest value, writes only ever touch
+   the most specific layer, so switching projects naturally stops seeing the
+   previous project's conventions. `WorkingMemory` holds per-thread transient
+   state. When a thread grows past its character budget, older turns are
+   summarized inline instead of being dropped.
 6. **Proactive trigger & runtime** — when a task stops making progress, the
    `Watchdog` does not just count seconds: it hands the evidence (tool trace,
    artifacts, running jobs) to a separate judge session that answers
@@ -107,6 +112,9 @@ OpenAI-compatible protocol over native `fetch`.
 | `/cancel [n]` | Abort a running task |
 | `/steer <n> <note>` | Correct a running task; takes effect on its next step |
 | `/intake` | Recent intake verdicts: what was accepted, what was dropped, and why |
+| `/drafts` | Drafts done on a guess, with status and expiry |
+| `/adopt <draftId>` | Adopt a draft: the result becomes real and joins the thread |
+| `/drop <draftId>` | Drop a draft, aborting the task behind it |
 | `/exit` | Exit (waits for in-flight tasks) |
 
 ### Crash safety
@@ -196,6 +204,10 @@ src/
   trace.ts      # per-task action trace (progress vs. mere activity)
   guidance.ts   # mid-run corrections, injected before the next step
   jobs.ts       # background jobs behind run_shell
+  inbox.ts      # message ledger: ids, quotes, explicit gaps
+  stage.ts      # stage view: what a task is waiting on, not just its status
+  speculative.ts# drafts: work done on a guess, adopted or dropped
+  state.ts      # state backend (file / http / memory) for compute-state split
   server.ts     # HTTP entry (ingest, SSE, webhooks, retry)
   serve.ts      # `pocketagent serve` headless mode
   cli.ts        # interactive terminal
@@ -203,8 +215,10 @@ docs/
   ROADMAP.md    # P0..P7 plan and completion notes
   IMPLEMENTATION.md  # how it works, chapter by chapter (Chinese)
   ALIGNMENT.md # point-by-point against two public Super-agent articles
-test/           # 169 cases: events, memory, router, tools, permissions,
+  BATCH.md     # measured batching data (reproducible via scripts/batch-probe.mjs)
+test/           # 202 cases: events, memory scoping, router, tools, permissions,
                 # planning, sessions, compaction, scheduling, watching,
                 # recovery, HTTP entry, background jobs, intake gate and
-                # mandates, model watchdog
+                # mandates, model watchdog, message ledger, drafts, stage view,
+                # state backend, same-thread serialization
 ```

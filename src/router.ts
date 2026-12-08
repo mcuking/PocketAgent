@@ -29,6 +29,8 @@ import {
 } from "./intake.js";
 import type { AgentEvent, Mandate, Task } from "./types.js";
 import { BACKGROUND_GRACE_MS, deriveStage } from "./stage.js";
+import { Inbox } from "./inbox.js";
+import { DraftStore, type Draft } from "./speculative.js";
 import type { ChatMessage, LLM } from "./llm.js";
 import type { RunOptions, WorkerHandle } from "./worker.js";
 import type { LongTermMemory, WorkingMemory } from "./memory.js";
@@ -164,6 +166,18 @@ export class Router {
   private intakeVersion = "";
   /** 每条事件被判成了什么。幂等、observe 观察、事后追问三件事都靠它 */
   readonly ledger = new IntakeLedger();
+  /**
+   * 消息账本：记 id 与"回复了谁"，供 read_message 沿引用链翻。
+   * 它不参与上下文拼装——参与拼装就会跟着压缩策略一起改，那才是麻烦的地方。
+   */
+  readonly inbox = new Inbox();
+  /**
+   * 草稿区：投机执行的结果停在这里，等一个"要不要"。
+   *
+   * 它不是任务表的影子——任务表记"干了没"，这里记"这份结果算不算数"。
+   * 分开的理由是采用率天然很低：大部分投机注定被丢掉，不该污染任务表。
+   */
+  readonly drafts = new DraftStore();
   /** 每个任务的进展留痕：监督者靠它判断「有没有实质进展」 */
   private traces = new Map<string, TaskTrace>();
   /** 每个任务的立即指示通道：纠偏下一步生效，不排队等这一轮结束 */
@@ -181,6 +195,8 @@ export class Router {
   private workerBusy = new Set<string>();
   /** 正在执行任务的会话：同一会话串行，避免历史互相污染 */
   private threadBusy = new Set<string>();
+  /** 会话 → 该会话最后一次运行。换了会话就能并行，同一个会话必须排队 */
+  private threadChain = new Map<string, Promise<void>>();
   private listeners = new Set<TaskListener>();
   private groups = new Map<string, TaskGroup>();
   private groupSeq = 0;
@@ -336,6 +352,14 @@ export class Router {
     // 闸在程序层，不花模型调用——群消息里 90% 的内容不该让助理思考一遍。
     // 已结束的任务能不能被这句话续起来。规则：人说话可以，bot/CI 不行；
     // 而且必须按**今天的**规则重新核对凭据——放宽过的条件不该被永久继承。
+    // 先登记再判定：哪怕这条最后被丢弃，它也可能是别人要引用的那一句。
+    // 只登记不参与判断，所以不影响准入。
+    const messageId = this.inbox.record(event);
+    // 事件带了项目就登记：同一个会话后续每一轮都沿用，不用每条消息都带
+    if (event.threadId && typeof event.meta?.project === "string") {
+      this.setScope(event.threadId, { project: event.meta.project });
+    }
+    void messageId;
     const resume = this.findResumable(event);
     const verdict = resume
       ? { strength: "explicit" as const, reason: resume.reason }
@@ -426,6 +450,28 @@ export class Router {
     this.record(event, delivered);
     if (delivered > 0) return; // Fast Path：程序已经送到，不再花一次模型调用
     if (admission === "observe") return; // 只记录，不打扰模型
+    // 命中「可以先做一遍」的规则：不等模型判断，直接起一个投机任务。
+    // 只在 auto 下发生——observe 的意义是"先看它想干什么"，那就不能真干。
+    if (verdict.strength === "inferred" && this.intake.mode === "auto") {
+      const rules = (this.intake.rules ?? []).filter(
+        (r) => r.speculative === true && (verdict.ruleIds ?? []).includes(r.id),
+      );
+      if (rules.length > 0) {
+        const { draft } = this.speculate(
+          `先自己判断并做一遍：${event.text}`,
+          event.threadId ?? "default",
+          rules.map((r) => r.id),
+        );
+        this.ledger.record({
+          triggerId: event.triggerId ?? event.id,
+          threadId: event.threadId,
+          strength: verdict.strength,
+          decision: "accept",
+          reason: `${verdict.reason}；命中 ${rules.map((r) => r.id).join("、")}，已投机执行（草稿 ${draft.id}）`,
+        });
+        return;
+      }
+    }
     this.ensureRouterSession().offer(event);
   }
 
@@ -499,17 +545,42 @@ export class Router {
   }
 
   /** 放行即留凭据：任务创建时取这份快照，事后能回答"凭什么" */
-  private recordMandate(event: AgentEvent, verdict: { strength: string; reason: string }): void {
+  private recordMandate(
+    event: AgentEvent,
+    verdict: { strength: string; reason: string; ruleIds?: string[] },
+  ): void {
     this.mandates.set(event.threadId ?? "default", {
       triggerId: event.triggerId ?? event.id,
       strength: verdict.strength === "inferred" ? "inferred" : "explicit",
       reason: verdict.reason,
+      // 命中哪条规则要落进凭据：续做时得确认这些规则现在还开着，
+      // 否则「按旧规则放行的活」会被永久继承
+      ruleIds: verdict.ruleIds,
       via: event.source,
       sender: typeof event.meta?.sender === "string" ? event.meta.sender : undefined,
       mode: this.intake.mode,
       policyVersion: this.intakeVersion,
       at: Date.now(),
     });
+  }
+
+  /** 会话 → 记忆作用域。由入口在事件带 project 时登记，没登记就用全局 */
+  private scopes = new Map<string, { role?: string; project?: string }>();
+
+  /** 登记一个会话的作用域（入口拿到 meta.project 时调用，只登记不覆盖已有更具体的） */
+  setScope(threadId: string, scope: { role?: string; project?: string }): void {
+    const prev = this.scopes.get(threadId);
+    this.scopes.set(threadId, { role: scope.role ?? prev?.role, project: scope.project ?? prev?.project });
+  }
+
+  /**
+   * 取这个会话的作用域。
+   *
+   * 优先用登记过的；没登记就退化为全局——不能凭会话名猜项目，
+   * 猜错比不知道更坏（记忆会被写到别的项目名下）。
+   */
+  scopeFor(threadId: string): { role?: string; project?: string } {
+    return this.scopes.get(threadId) ?? {};
   }
 
   /** 该会话是不是已有在办的活（准入表用它区分"跟进"和"新话题"） */
@@ -609,8 +680,26 @@ export class Router {
           rules: this.intake.rules ?? [],
           allowedSenders: this.intake.allowedSenders,
         }),
-        reply: (text) =>
-          this.onReply?.(text, this.lastTurnInfo ?? { batch: 1, steps: 0, dispatched: [], replied: true }),
+        reply: (text, threadId) => {
+          // 自己说的话也进账本：别人回它的时候，"回复了谁"才指得回来
+          const id = `agent_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+          this.inbox.add({
+            id,
+            threadId: threadId ?? "default",
+            source: "user",
+            text,
+            at: Date.now(),
+            outgoing: true,
+          });
+          this.onReply?.(text, this.lastTurnInfo ?? { batch: 1, steps: 0, dispatched: [], replied: true });
+        },
+        inbox: this.inbox,
+        drafts: {
+          list: () => this.drafts.list(),
+          get: (id: string) => this.drafts.get(id),
+          adoptDraft: (id: string) => this.adoptDraft(id),
+          dropDraft: (id: string) => this.dropDraft(id),
+        },
         dispatch: (goal, threadId) => this.dispatchFromRouter(goal, threadId),
         listTasks: () => [...this.tasks.values()].filter((t) => !t.hidden),
         getTask: (id) => this.tasks.get(id),
@@ -795,6 +884,72 @@ export class Router {
   }
 
   /** 把任务结果作为 callback 事件送回常驻会话，由它决定是否向用户汇报 */
+  /**
+   * 投机执行：先在后台干一遍，结果进草稿区。
+   *
+   * 只给 `readOnly` 的活开这个口子。理由很硬：采用率天然不高，而"改过的文件"
+   * 没法靠一句"不要了"撤销——回滚逻辑永远比干活逻辑长，且一定会漏。
+   *
+   * 任务标 hidden：它不该出现在 /tasks 的任务表里冒充一件"用户要的事"，
+   * 真正出面的是草稿区。
+   */
+  speculate(goal: string, threadId: string, ruleIds: string[] = []): { draft: Draft; task: Task } {
+    const task = this.createTask(goal, threadId, { hidden: true, speculative: true });
+    const draft = this.drafts.open({ threadId, goal, taskId: task.id, ruleIds });
+    task.draftId = draft.id;
+    task.mandate = {
+      strength: "inferred",
+      reason: `命中规则 ${ruleIds.join("、") || "（未命名）"}，按投机策略先做一遍`,
+      via: "speculative",
+      mode: this.intake.mode,
+      policyVersion: this.intakeVersion,
+      ruleIds,
+      at: Date.now(),
+    };
+    this.taskOpts.set(task.id, {});
+    this.pump();
+    return { draft, task };
+  }
+
+  /**
+   * 采用草稿：结果转正，作为一次正式结果交回会话。
+   * 失败要说清为什么失败——"采用不了"和"没这份草稿"是两件事。
+   */
+  adoptDraft(draftId: string): { ok: boolean; reason?: string; draft?: Draft } {
+    const draft = this.drafts.get(draftId);
+    if (!draft) return { ok: false, reason: `没有草稿 ${draftId}（可能已过期或已处理）` };
+    if (draft.status === "running") return { ok: false, reason: "还在跑，等它出来再说" };
+    if (draft.status !== "ready") return { ok: false, reason: `草稿状态是 ${draft.status}，不能采用` };
+    const adopted = this.drafts.adopt(draftId);
+    if (!adopted) return { ok: false, reason: "采用失败" };
+    const task = this.tasks.get(draft.taskId);
+    if (task) {
+      task.hidden = false; // 转正：从此是一件真的发生过的事
+      task.speculative = false;
+      this.emit(task);
+      this.notifyRouter(task);
+    }
+    return { ok: true, draft: adopted };
+  }
+
+  /** 丢掉草稿：连带停掉还在跑的任务，别白烧算力 */
+  dropDraft(draftId: string): { ok: boolean; reason?: string } {
+    const draft = this.drafts.get(draftId);
+    if (!draft) return { ok: false, reason: `没有草稿 ${draftId}` };
+    if (draft.status === "running") this.abortTask(draft.taskId);
+    this.drafts.drop(draftId);
+    return { ok: true };
+  }
+
+  /** 草稿超期清理：挂在调度循环里顺带做，不另造定时器 */
+  expireDrafts(): number {
+    const gone = this.drafts.expire();
+    for (const draft of gone) {
+      if (draft.status === "running") this.abortTask(draft.taskId);
+    }
+    return gone.length;
+  }
+
   private notifyRouter(task: Task, source: "task" | "follow-up" = "task"): void {
     if (this.mode !== "llm") return;
     const session = this.routerSession ?? this.ensureRouterSession();
@@ -1019,6 +1174,7 @@ export class Router {
     // 每次调度顺带清一次超期的收尾期作业：调度本来就在动，不必再造一个定时器，
     // 也就不用担心测试里忘了 dispose 一个 interval。
     this.reapBackground();
+    this.expireDrafts();
     for (const task of this.tasks.values()) {
       if (task.status !== "queued") continue;
       // 同一会话内串行：前一个任务没结束就不发下一个
@@ -1029,8 +1185,52 @@ export class Router {
     }
   }
 
+  /**
+   * 同一会话串行的唯一入口。
+   *
+   * 队列路径（`pump`）本来就会跳过忙着的会话，但阻塞式入口 `ingest` 是直接调
+   * `runTask` 的，没有这道闸——实测 8 条连发会同时起 3 个任务跑同一个会话，
+   * 各自读同一份历史、各自写回去，最后只剩最后一份，用户看到的就是"发了六条，回得乱"。
+   *
+   * 所以串行放在这里，而不是各个调用点各写一遍：前一个没结束就排到它后面，
+   * 拿到 Worker 的时机也顺延到那时，不会白占一个 Worker 名额干等。
+   */
   private async runTask(task: Task, opts: RunOptions, preset?: WorkerHandle): Promise<void> {
-    const worker = preset ?? this.workers.find((w) => !this.workerBusy.has(w.id));
+    const prev = this.threadChain.get(task.threadId);
+    if (prev) {
+      task.status = "queued";
+      this.emit(task);
+    }
+    // 关键：先把队尾换成"我在前一个之后跑"，再等它。
+    // 若像先前那样各调用点自己 await 同一个 prev，六条同时到了就会一起放行。
+    const run = (prev ?? Promise.resolve()).then(async () => {
+      // 等的时候前一个任务可能刚把 Worker 名额用掉/释放，交给下面重新挑
+      return this.runTaskExclusive(task, opts, preset);
+    });
+    const settled = run.then(
+      () => {},
+      () => {},
+    );
+    this.threadChain.set(task.threadId, settled);
+    try {
+      await run;
+    } finally {
+      // 只清掉自己那一格：后面排队的任务可能已经把新的 promise 放进去了
+      if (this.threadChain.get(task.threadId) === settled) {
+        this.threadChain.delete(task.threadId);
+      }
+    }
+  }
+
+  private async runTaskExclusive(
+    task: Task,
+    opts: RunOptions,
+    preset?: WorkerHandle,
+  ): Promise<void> {
+    // 排队期间名额可能已被别人拿走：preset 只在还空着时才算数
+    const worker =
+      (preset && !this.workerBusy.has(preset.id) ? preset : undefined) ??
+      this.workers.find((w) => !this.workerBusy.has(w.id));
     if (!worker) {
       // 没抢到 Worker：回队列，等别人释放
       task.status = "queued";
@@ -1067,6 +1267,8 @@ export class Router {
       // 纠偏立即注入，不必等这一轮结束
       guidance,
       ownerId: task.id,
+      // 记忆作用域按会话推：先看事件带没带项目，再看会话名，最后落到全局
+      scope: this.scopeFor(task.threadId),
     };
     // 留痕：把原回调包一层，既不改变外部行为，又让监督者拿到事实
     const outerToolEvent = runOpts.onToolEvent;
@@ -1116,6 +1318,21 @@ export class Router {
       this.handOffJobs(task);
       this.maybeConvergeThread(task.threadId);
       if (task.groupId) this.settleGroup(task);
+      // 投机任务：结果进草稿区，只报一句"草稿好了"，绝不直接当结果交出去
+      else if (task.speculative && task.draftId) {
+        const draft = task.status === "done"
+          ? this.drafts.ready(task.draftId, task.result ?? "")
+          : (this.drafts.fail(task.draftId), undefined);
+        if (draft) {
+          this.ensureRouterSession().offer(
+            createEvent("callback", `我已经先做了一遍（草稿 ${draft.id}）：${task.goal.slice(0, 100)}
+这份结果还没被你确认，所以不算数。要采用就说一声，我把它转正；不要就丢掉。`, {
+              threadId: task.threadId,
+              meta: { draftId: draft.id, taskId: task.id, status: "draft_ready" },
+            }),
+          );
+        }
+      }
       // 子任务的结果先由聚合任务统一呈现，不单独惊动 Router
       else if (!task.hidden) this.notifyRouter(task);
       this.pump();

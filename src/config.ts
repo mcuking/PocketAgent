@@ -35,6 +35,11 @@ export interface PocketConfig {
    * program = 纯程序分发（按 threadId 派给空闲 Worker，不调模型）。
    */
   router: RouterSetting;
+  /**
+   * 状态后端地址（可选）。设了就表示"状态放远端，计算留本机"；
+   * 不设则写本地 `~/.pocketagent`。不做自动发现——算错一次状态就写到别人机器上了。
+   */
+  stateUrl?: string;
 }
 
 export const DEFAULT_CONFIG: PocketConfig = {
@@ -53,6 +58,7 @@ export const DEFAULT_CONFIG: PocketConfig = {
   jobTimeoutMs: 10 * 60_000,
   planner: "heuristic",
   router: "llm",
+  stateUrl: process.env.POCKETAGENT_STATE_URL?.trim() || undefined,
 };
 
 export function stateDir(): string {
