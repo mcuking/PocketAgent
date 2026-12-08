@@ -41,6 +41,12 @@ export interface Task {
   result?: string;
   createdAt: number;
   updatedAt: number;
+  /** 属于哪个拆分任务组（Router 聚合用）；子任务才有 */
+  groupId?: string;
+  /** 在任务组里的顺序，聚合时排序用 */
+  goalIndex?: number;
+  /** 是否对用户隐藏（子任务的中间态不单独播报） */
+  hidden?: boolean;
 }
 
 /**

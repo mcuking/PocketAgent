@@ -3,11 +3,13 @@
  *
  * 职责：
  *  1. 统一承接所有事件（用户/定时/回调）；
- *  2. 事件分发（两级 Filter）到该事件归属的 Thread；
- *  3. 把 Thread 里的意图转成 Task，分派给空闲 Worker 并发执行；
- *  4. 维护长短期记忆、并发上限（人的注意力 ~3-5 个活跃会话）。
+ *  2. 判断一句话是一个任务还是几件事（见 planner.ts）；
+ *  3. 把任务分派给空闲 Worker，并发执行，同时保证同一会话不自我踩踏；
+ *  4. 维护会话历史并落盘（连续性），维护活跃会话上限（人的注意力 3~5 个）。
  *
- * Router 自身常驻，不绑定任何单次会话。
+ * 两条并发规则，缺一不可：
+ *  - 不同会话之间并行：这是 Worker 池存在的意义；
+ *  - 同一会话内串行：否则两个任务同时读写同一份历史，上下文会互相污染。
  */
 
 import { EventBus, createEvent } from "./events.js";
@@ -15,6 +17,8 @@ import type { AgentEvent, Task } from "./types.js";
 import type { ChatMessage, LLM } from "./llm.js";
 import type { RunOptions, WorkerHandle } from "./worker.js";
 import type { LongTermMemory, WorkingMemory } from "./memory.js";
+import type { SessionStore } from "./sessions.js";
+import { planTasks, type PlannerMode, type TaskPlan } from "./planner.js";
 
 export interface RouterOptions {
   llm: LLM;
@@ -25,10 +29,31 @@ export interface RouterOptions {
   maxActiveThreads?: number;
   /** 默认下发给 Worker 的能力（工具/权限/步数），可被单次 submit 覆盖 */
   agentDefaults?: Omit<RunOptions, "onDelta" | "onToolEvent" | "history">;
+  /** 会话历史持久化；不传则只在内存里 */
+  sessions?: SessionStore;
+  /** 任务拆分策略，默认启发式（零成本） */
+  plannerMode?: PlannerMode;
 }
 
 /** 任务状态变化通知（供 CLI/UI 呈现） */
 export type TaskListener = (task: Task) => void;
+
+/** 一次拆分产生的并行任务组 */
+interface TaskGroup {
+  id: string;
+  parentThread: string;
+  /** 原始用户输入，聚合时写回父会话历史 */
+  sourceText: string;
+  goals: string[];
+  /** taskId -> 结果 */
+  results: Map<string, string>;
+  pending: Set<string>;
+}
+
+export interface PlanSubmitResult {
+  tasks: Task[];
+  plan: TaskPlan;
+}
 
 export class Router {
   readonly eventBus = new EventBus();
@@ -38,12 +63,20 @@ export class Router {
   private workers: WorkerHandle[];
   private maxActiveThreads: number;
   private agentDefaults: Omit<RunOptions, "onDelta" | "onToolEvent" | "history">;
+  private sessions?: SessionStore;
+  private plannerMode: PlannerMode;
+
   private tasks = new Map<string, Task>();
-  private threadToTask = new Map<string, string>();
-  private workerBusy = new Set<string>();
-  /** 每个会话的对话历史，用于保持上下文连续 */
+  /** 每个任务的下发参数，pump 时取用 */
+  private taskOpts = new Map<string, RunOptions>();
+  /** 每个会话的对话历史，懒加载自 sessions */
   private histories = new Map<string, ChatMessage[]>();
+  private workerBusy = new Set<string>();
+  /** 正在执行任务的会话：同一会话串行，避免历史互相污染 */
+  private threadBusy = new Set<string>();
   private listeners = new Set<TaskListener>();
+  private groups = new Map<string, TaskGroup>();
+  private groupSeq = 0;
 
   constructor(opts: RouterOptions) {
     this.llm = opts.llm;
@@ -52,6 +85,16 @@ export class Router {
     this.workers = opts.workers;
     this.maxActiveThreads = opts.maxActiveThreads ?? 5;
     this.agentDefaults = opts.agentDefaults ?? {};
+    this.sessions = opts.sessions;
+    this.plannerMode = opts.plannerMode ?? "heuristic";
+  }
+
+  setPlannerMode(mode: PlannerMode): void {
+    this.plannerMode = mode;
+  }
+
+  getPlannerMode(): PlannerMode {
+    return this.plannerMode;
   }
 
   /** 订阅任务状态变化 */
@@ -64,8 +107,28 @@ export class Router {
     for (const l of this.listeners) l(task);
   }
 
-  private createTask(text: string, threadId: string): Task {
-    if (this.threadToTask.size >= this.maxActiveThreads && !this.threadToTask.has(threadId)) {
+  /** 会话历史：首次访问时从磁盘恢复 */
+  private historyFor(threadId: string): ChatMessage[] {
+    let history = this.histories.get(threadId);
+    if (!history) {
+      history = this.sessions?.load(threadId) ?? [];
+      this.histories.set(threadId, history);
+    }
+    return history;
+  }
+
+  /** 读取某个会话的历史副本（CLI /resume 用） */
+  getHistory(threadId: string): ChatMessage[] {
+    return [...this.historyFor(threadId)];
+  }
+
+  private createTask(text: string, threadId: string, extra?: Partial<Task>): Task {
+    const isSubTask = Boolean(extra?.groupId);
+    if (
+      !isSubTask &&
+      this.countActiveThreads() >= this.maxActiveThreads &&
+      !this.hasActiveTask(threadId)
+    ) {
       throw new Error(`活跃会话已达上限 ${this.maxActiveThreads}，请先收敛部分任务`);
     }
     const task: Task = {
@@ -75,90 +138,210 @@ export class Router {
       status: "queued",
       createdAt: Date.now(),
       updatedAt: Date.now(),
+      ...extra,
     };
     this.tasks.set(task.id, task);
-    this.threadToTask.set(threadId, task.id);
-    if (!this.histories.has(threadId)) this.histories.set(threadId, []);
+    this.historyFor(threadId);
+    return task;
+  }
+
+  private hasActiveTask(threadId: string): boolean {
+    for (const t of this.tasks.values()) {
+      if (t.threadId === threadId && (t.status === "running" || t.status === "queued")) return true;
+    }
+    return false;
+  }
+
+  private countActiveThreads(): number {
+    const threads = new Set<string>();
+    for (const t of this.tasks.values()) {
+      if (t.groupId) continue; // 子任务不占会话名额
+      if (t.status === "running" || t.status === "queued") threads.add(t.threadId);
+    }
+    return threads.size;
+  }
+
+  /**
+   * 单任务提交：立刻返回 task，Worker 在后台推进。
+   * 需要拆分多件事时用 planAndSubmit。
+   */
+  submit(text: string, threadId = "default", opts: RunOptions = {}): Task {
+    const task = this.createTask(text, threadId);
+    this.taskOpts.set(task.id, opts);
+    this.pump();
     return task;
   }
 
   /**
-   * 非阻塞提交：立刻返回 task，Worker 在后台推进。
-   * 这是 CLI/UI 能边输入边看多个会话并行推进的关键。
+   * 规划后提交：先判断一句话里有几件事，再决定派几个 Worker。
+   * 拆出来的子任务各自独立会话上下文，跑完由 Router 聚合成一条回答。
    */
-  submit(text: string, threadId = "default", opts: RunOptions = {}): Task {
-    const task = this.createTask(text, threadId);
-    void this.dispatchToWorker(task, opts);
-    return task;
+  async planAndSubmit(
+    text: string,
+    threadId = "default",
+    opts: RunOptions = {},
+  ): Promise<PlanSubmitResult> {
+    const plan = await this.plan(text, opts.notes);
+    const tasks = this.submitPlan(plan, text, threadId, opts);
+    return { tasks, plan };
+  }
+
+  /** 只做规划，不派发；UI 需要先知道会拆成几个任务再决定怎么渲染 */
+  async plan(text: string, notes?: string[]): Promise<TaskPlan> {
+    return planTasks(text, { mode: this.plannerMode, llm: this.llm, notes });
+  }
+
+  /** 按已有规划派发（与 plan 配合使用） */
+  submitPlan(
+    plan: TaskPlan,
+    sourceText: string,
+    threadId = "default",
+    opts: RunOptions = {},
+  ): Task[] {
+    if (plan.goals.length <= 1) {
+      return [this.submit(plan.goals[0] ?? sourceText, threadId, opts)];
+    }
+
+    // 多任务：登记任务组，子任务各占一个独立会话名，才能真并行
+    const groupId = `grp_${++this.groupSeq}_${Date.now()}`;
+    const group: TaskGroup = {
+      id: groupId,
+      parentThread: threadId,
+      sourceText,
+      goals: plan.goals,
+      results: new Map(),
+      pending: new Set(),
+    };
+    this.groups.set(groupId, group);
+
+    const tasks = plan.goals.map((goal, i) => {
+      const subThread = `${threadId}·${i + 1}`;
+      const task = this.createTask(goal, subThread, { groupId, goalIndex: i, hidden: true });
+      this.taskOpts.set(task.id, opts);
+      group.pending.add(task.id);
+      return task;
+    });
+
+    this.pump();
+    return tasks;
   }
 
   /** 阻塞式入口（等 Worker 跑完再返回），供脚本/测试使用 */
   async ingest(event: AgentEvent): Promise<Task> {
     const threadId = event.threadId ?? `thread_${Date.now()}`;
     const task = this.createTask(event.text, threadId);
-    await this.dispatchToWorker(task);
+    await this.runTask(task, {});
     return task;
   }
 
-  private async dispatchToWorker(task: Task, opts: RunOptions = {}): Promise<void> {
-    const worker = this.workers.find((w) => !this.workerBusy.has(w.id));
+  /** 找空闲 Worker 并把队列里能跑的任务都发出去 */
+  private pump(): void {
+    for (const task of this.tasks.values()) {
+      if (task.status !== "queued") continue;
+      // 同一会话内串行：前一个任务没结束就不发下一个
+      if (this.threadBusy.has(task.threadId)) continue;
+      const worker = this.workers.find((w) => !this.workerBusy.has(w.id));
+      if (!worker) return;
+      void this.runTask(task, this.taskOpts.get(task.id) ?? {}, worker);
+    }
+  }
+
+  private async runTask(task: Task, opts: RunOptions, preset?: WorkerHandle): Promise<void> {
+    const worker = preset ?? this.workers.find((w) => !this.workerBusy.has(w.id));
     if (!worker) {
-      // 无空闲 Worker：留在队列，等后续事件释放后再派
+      // 没抢到 Worker：回队列，等别人释放
+      task.status = "queued";
       this.emit(task);
       return;
     }
 
     this.workerBusy.add(worker.id);
+    this.threadBusy.add(task.threadId);
     task.status = "running";
     task.workerId = worker.id;
     task.updatedAt = Date.now();
     this.emit(task);
 
-    const history = this.histories.get(task.threadId) ?? [];
+    const history = this.historyFor(task.threadId);
 
     try {
       task.result = await worker.run(task, this.llm, this.working, {
         ...this.agentDefaults,
         ...opts,
         history,
-        // Worker 内部会按 threadId 写工作记忆，这里保持会话隔离
       });
       task.status = "done";
 
-      // 把这一轮写回会话历史，保证后续追问有上下文
       history.push({ role: "user", content: task.goal });
       history.push({ role: "assistant", content: task.result });
-      this.histories.set(task.threadId, history.slice(-20));
+      const trimmed = history.slice(-24);
+      this.histories.set(task.threadId, trimmed);
+      // 子任务会话只是并行执行的内部切片，不落盘，避免污染 /sessions 列表
+      if (!task.hidden) this.sessions?.save(task.threadId, trimmed);
     } catch (err) {
       task.status = "failed";
       task.result = err instanceof Error ? err.message : String(err);
     } finally {
       task.updatedAt = Date.now();
       this.workerBusy.delete(worker.id);
+      this.threadBusy.delete(task.threadId);
+      this.taskOpts.delete(task.id);
       this.emit(task);
       this.maybeConvergeThread(task.threadId);
-      this.drainQueue();
+      if (task.groupId) this.settleGroup(task);
+      this.pump();
     }
   }
 
-  /** 有空闲 Worker 时，把队列里的任务接着派出去 */
-  private drainQueue(): void {
-    for (const t of this.tasks.values()) {
-      if (t.status !== "queued") continue;
-      if (this.workers.every((w) => this.workerBusy.has(w.id))) return;
-      void this.dispatchToWorker(t);
+  /** 子任务收尾：全部完成后聚合回父会话 */
+  private settleGroup(task: Task): void {
+    const group = task.groupId ? this.groups.get(task.groupId) : undefined;
+    if (!group) return;
+
+    group.results.set(task.id, task.result ?? "");
+    group.pending.delete(task.id);
+    if (group.pending.size > 0) return;
+
+    this.groups.delete(group.id);
+
+    const parts = group.goals.map((goal, i) => {
+      const key = [...group.results.keys()].find((id) => this.tasks.get(id)?.goalIndex === i);
+      const result = key ? group.results.get(key) ?? "" : "";
+      return group.goals.length > 1 ? `${i + 1}. ${goal}\n${indent(result)}` : result;
+    });
+
+    const aggregated = parts.join("\n\n");
+    const parentHistory = this.historyFor(group.parentThread);
+    parentHistory.push({ role: "user", content: group.sourceText });
+    parentHistory.push({ role: "assistant", content: aggregated });
+    const trimmed = parentHistory.slice(-24);
+    this.histories.set(group.parentThread, trimmed);
+    this.sessions?.save(group.parentThread, trimmed);
+
+    // 合成一个"聚合任务"事件，让 UI 只需处理一种形状
+    const summary: Task = {
+      id: `task_agg_${group.id}`,
+      threadId: group.parentThread,
+      goal: group.sourceText,
+      status: "done",
+      result: aggregated,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+    this.tasks.set(summary.id, summary);
+    this.emit(summary);
+
+    // 清掉子任务记录，避免 /threads 里长期堆积
+    for (const id of group.results.keys()) {
+      const sub = this.tasks.get(id);
+      if (sub) sub.status = "done";
     }
   }
 
   /** 会话收敛：该 thread 下任务都结束就清理工作记忆（历史保留用于连续对话） */
   private maybeConvergeThread(threadId: string): void {
-    const anyRunning = [...this.tasks.values()].some(
-      (t) => t.threadId === threadId && (t.status === "running" || t.status === "queued"),
-    );
-    if (!anyRunning) {
-      this.working.clearThread(threadId);
-      this.threadToTask.delete(threadId);
-    }
+    if (this.hasActiveTask(threadId)) return;
+    this.working.clearThread(threadId);
   }
 
   getTask(id: string): Task | undefined {
@@ -169,10 +352,11 @@ export class Router {
     return [...this.tasks.values()];
   }
 
-  /** 当前活跃会话列表 */
+  /** 当前活跃会话列表（不含子任务会话） */
   listThreads(): string[] {
     const ids = new Set<string>();
     for (const t of this.tasks.values()) {
+      if (t.groupId) continue;
       if (t.status === "running" || t.status === "queued") ids.add(t.threadId);
     }
     return [...ids];
@@ -182,4 +366,11 @@ export class Router {
   async ask(text: string, threadId?: string): Promise<Task> {
     return this.ingest(createEvent("user", text, threadId ? { threadId } : {}));
   }
+}
+
+function indent(text: string, prefix = "   "): string {
+  return text
+    .split("\n")
+    .map((line) => (line.trim() ? prefix + line : line))
+    .join("\n");
 }
