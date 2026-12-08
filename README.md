@@ -202,7 +202,8 @@ src/
 docs/
   ROADMAP.md    # P0..P7 plan and completion notes
   IMPLEMENTATION.md  # how it works, chapter by chapter (Chinese)
-test/           # 167 cases: events, memory, router, tools, permissions,
+  ALIGNMENT.md # point-by-point against two public Super-agent articles
+test/           # 169 cases: events, memory, router, tools, permissions,
                 # planning, sessions, compaction, scheduling, watching,
                 # recovery, HTTP entry, background jobs, intake gate and
                 # mandates, model watchdog

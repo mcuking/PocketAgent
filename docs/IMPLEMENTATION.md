@@ -507,3 +507,9 @@ Agent 接的是真实文件和真实命令，这是它区别于聊天机器人�
 
 - 路线与阶段取舍：[ROADMAP.md](ROADMAP.md)
 - 使用方式与命令表：[README.zh-CN.md](../README.zh-CN.md) / [README.md](../README.md)
+
+---
+
+## 附录：与两篇公开文章的对齐
+
+这套设计的坐标是两篇公开文章：DeepSeek Harness 的《Super-agent 设计探索》与腾讯技术工程的《Super Agent 到底「超级」在哪》。逐条对照（含两篇互相矛盾处我们怎么选、以及还没做的六项）单独放在 [ALIGNMENT.md](ALIGNMENT.md)，正文不重复。

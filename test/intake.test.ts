@@ -277,6 +277,38 @@ describe("现场信息：模型必须知道自己在什么处境里", () => {
     expect(seen).toContain(`${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`);
   });
 
+  it("定时触发要说清是系统触发，不是用户刚提的新需求", async () => {
+    const llm = new TalkerLLM();
+    const router = makeRouter(llm);
+    router.post(
+      createEvent("timer", "每天早上整理资讯简报", {
+        threadId: "brief",
+        meta: { channel: "terminal", sender: "定时器" },
+        triggerId: "t1",
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 60));
+    const seen = llm.seen[0] ?? "";
+    expect(seen).toContain("触发来源：定时触发");
+    expect(seen).toContain("不要从零重做");
+  });
+
+  it("群聊消息要给出「不需要就别出声」的许可", async () => {
+    const llm = new TalkerLLM();
+    const router = makeRouter(llm);
+    router.post(
+      createEvent("user", "这个接口又 500 了", {
+        threadId: "grp_1",
+        meta: { channel: "im", sender: "老王", groupName: "研发支持群" },
+        triggerId: "g1",
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 60));
+    const seen = llm.seen[0] ?? "";
+    expect(seen).toContain("群聊：研发支持群");
+    expect(seen).toContain("静默");
+  });
+
   it("同一会话做过的事会被带出来，免得反复问用户", async () => {
     const llm = new TalkerLLM();
     const router = makeRouter(llm);
