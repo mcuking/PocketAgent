@@ -16,20 +16,34 @@ import {
   InMemoryLongTerm,
   InMemoryWorking,
   Watchdog,
+  type LLM,
+  type ChatMessage,
 } from "./index.js";
+
+/** 无 API key 时的降级实现，保证 `pnpm start` 总能跑通 */
+class MockLLM implements LLM {
+  async complete(_messages: ChatMessage[]): Promise<string> {
+    return "DONE mock-task 已完成（未配置 DEEPSEEK_API_KEY，走模拟模型）";
+  }
+}
 
 async function main() {
   const apiKey = process.env.DEEPSEEK_API_KEY;
-  if (!apiKey) {
-    console.error("缺少 DEEPSEEK_API_KEY");
-    process.exit(1);
-  }
 
-  const llm = new DeepSeekLLM({
-    apiKey,
-    baseUrl: process.env.DEEPSEEK_BASE_URL,
-    model: process.env.DEEPSEEK_MODEL,
-  });
+  let llm: LLM;
+  if (apiKey) {
+    llm = new DeepSeekLLM({
+      apiKey,
+      baseUrl: process.env.DEEPSEEK_BASE_URL,
+      model: process.env.DEEPSEEK_MODEL,
+    });
+    console.log(
+      `→ 使用真实模型 ${process.env.DEEPSEEK_MODEL ?? "deepseek-chat"} @ ${process.env.DEEPSEEK_BASE_URL ?? "https://api.deepseek.com/v1"}`,
+    );
+  } else {
+    llm = new MockLLM();
+    console.log("！未找到 DEEPSEEK_API_KEY，降级为模拟模型（pnpm demo:real / pnpm start 仍可跑通）");
+  }
 
   const router = new Router({
     llm,
