@@ -1,58 +1,115 @@
 # PocketAgent
 
-A personal assistant agent built on the **Super-agent pattern**: a persistent
-Router that coordinates multiple isolated Workers, with event-driven dispatch,
-an async ReAct loop, and separation of long-term vs. working memory.
+基于 **Super-agent 模式**的个人助理 Agent：一个常驻的 **Router** 协调多个隔离的 **Worker**，以事件驱动分发、异步 ReAct Loop、长短期记忆分离，实现跨会话保持上下文、多任务并发推进且互不干扰。
 
-## Architecture
+## 设计动机
+
+单会话 Agent 受制于三个瓶颈：
+
+- **同步阻塞** —— 一次只处理一件事，慢工具会让整个会话卡住；
+- **上下文混乱** —— 多任务堆在同一会话里互相污染；
+- **离线即停** —— 会话结束、设备离线，状态就丢了。
+
+Super-agent 的定义是：**打破 Agent 与单次手动会话的绑定，成为一个能跨会话保持上下文、同时推进多项复杂任务且互不干扰的连续实体**。PocketAgent 把这个定义落成可运行的最小闭环。
+
+## 架构
 
 ```
             ┌─────────────────────────────────────────────┐
-            │                 Router (常驻)                │
-            │  unified intake · global coordination        │
-            │  dispatches tasks · caps active threads      │
+            │                 Router（常驻）                │
+            │  统一承接 · 全局协调 · 分派任务 · 会话上限    │
             └───────────────┬─────────────────────────────┘
-                            │ event bus (two-tier filter)
+                            │ 事件总线（两级 Filter）
         ┌───────────────────┼───────────────────┐
         ▼                   ▼                   ▼
    ┌─────────┐        ┌─────────┐        ┌─────────┐
-   │ Worker 1│        │ Worker 2│        │ Worker N│   (isolated, concurrent)
+   │ Worker 1│        │ Worker 2│        │ Worker N│   （隔离、并发）
    └─────────┘        └─────────┘        └─────────┘
-        │  async tools (start/stop)
+        │  异步工具（start / stop）
         ▼
-   long-term memory  ·  working memory  ·  Watchdog (supervision)
+   长期记忆 · 工作记忆 · Watchdog（监督）
 ```
 
-### Layer-by-layer (matching the Super-agent breakdown)
+### 按 Super-agent 拆解的五层
 
-1. **Front-end interaction & control** — everything funnels into `Router.ingest()`.
-2. **Event dispatch** — `EventBus` applies a two-tier filter (program fast-path
-   + semantic slow-path) before routing to the owning thread.
-3. **Router & Workers** — `Router` turns intent into `Task`s and hands them to
-   free `ReActWorker`s; multiple workers run concurrently and independently.
-4. **Long/short-term memory** — `LongTermMemory` (stable facts) + `WorkingMemory`
-   (per-thread transient state, cleared on convergence).
-5. **Proactive trigger & runtime** — `Watchdog` supervises task progress and
-   flags stuck tasks, ready for auto-recovery.
+对应原文档「前端交互与控制 → 事件分发 → 路由调度与任务执行 → 长短期工作记忆 → 主动触发与运行环境」的拆解顺序：
 
-## Quick start
+1. **前端交互与控制** —— 一切入口收敛到 `Router.ingest()`，不绑定任何单次会话。
+2. **事件分发** —— `EventBus` 用两级 Filter（程序层快路径 + 语义层慢路径）过滤后路由到所属 Thread。
+3. **路由调度与任务执行** —— `Router` 把意图转成 `Task`，分派给空闲 `Worker`；多个 `ReActWorker` 并发、互不干扰。
+4. **长短期记忆** —— `LongTermMemory` 存跨会话稳定事实，`WorkingMemory` 存 thread 内临时状态，会话收敛即清理。
+5. **主动触发与运行环境** —— `Watchdog` 监督任务进展、标记卡住任务，预留自愈扩展点；定时器/回调可触发新事件。
+
+## 五项产品特性如何体现
+
+| 特性 | 实现 |
+|---|---|
+| **统一性** | 一个常驻 Router 承接所有入口，无 per-session 绑定 |
+| **连续性** | 长期记忆让上下文跨会话存续 |
+| **机动性** | 异步工具（`start`/`stop`）解耦前台响应与后台执行 |
+| **统筹性** | 多任务并行推进、互不干扰，活跃会话上限（默认 5，对应「人只能同时跟进 3~5 个会话」） |
+| **主动性** | Watchdog 主动盯进度，定时器/回调可自动触发新事件 |
+
+## 快速开始
 
 ```bash
-npm install
-npm run typecheck
-npm test
-npm run build && node dist/demo.js
+pnpm install
+pnpm typecheck
+pnpm test
+pnpm build && node dist/demo.js
 ```
 
-The demo uses a mock LLM so it runs without an API key. To wire the real
-DeepSeek backend, construct `DeepSeekLLM` with your key and pass it to `Router`.
+> demo 用 mock LLM，无需 API key 即可跑通最小闭环。
 
-## Design notes
+## 接入真实 DeepSeek
 
-- **Unity** — one persistent Router, no per-session binding.
-- **Continuity** — context survives across sessions via long-term memory.
-- **Mobility** — async tools (`start()`/`stop()`) decouple foreground response
-  from background execution.
-- **Coordination** — multiple tasks advance in parallel without interference.
-- **Proactivity** — Watchdog supervises progress; timers/callbacks can trigger
-  new events.
+`src/llm.ts` 走 OpenAI 兼容协议（原生 `fetch`，不引 SDK）。把 `DeepSeekLLM` 配上你的 key 传给 `Router` 即可：
+
+```ts
+import { Router, DeepSeekLLM, ReActWorker, InMemoryLongTerm, InMemoryWorking } from "pocketagent";
+
+const llm = new DeepSeekLLM({
+  apiKey: process.env.DEEPSEEK_API_KEY!, // 或 baseUrl 指向自建网关
+  model: "deepseek-chat",
+});
+
+const router = new Router({
+  llm,
+  longTerm: new InMemoryLongTerm(),
+  working: new InMemoryWorking(),
+  workers: [new ReActWorker("w1"), new ReActWorker("w2")],
+});
+
+const task = await router.ask("整理今天的待办", "thread_1");
+console.log(router.getTask(task.id));
+```
+
+## 目录结构
+
+```
+src/
+  types.ts      # 共同类型语言（事件/任务/工具）
+  events.ts     # EventBus + 两级 Filter
+  router.ts     # 常驻路由中枢
+  worker.ts     # 隔离 ReActWorker
+  memory.ts     # 长短期记忆
+  llm.ts        # DeepSeek（OpenAI 兼容）
+  tools.ts      # 工具 + 异步工具样例
+  watchdog.ts   # 监督循环
+  demo.ts       # 最小闭环演示
+test/
+  core.test.ts  # 6 例：两级过滤 / 记忆 / Router+Worker 闭环
+```
+
+## 技术栈
+
+- TypeScript + Node.js（ESM，NodeNext）
+- pnpm 12（`packageManager` 字段已锁定）
+- DeepSeek API（OpenAI 兼容协议）
+- vitest 单测
+
+## 设计说明
+
+- **Worker 隔离**：每个 Worker 串行跑一条 ReAct Loop，多个 Worker 并发，天然隔离上下文、互不干扰。
+- **异步工具**：慢任务不阻塞前台，`start()` 受理后立即返回，`stop()` 时回填最终结果——这是「机动性」的关键。
+- **存算分离**：Agent Loop 常驻，执行环境可留在原处（端侧 daemon 为后续扩展项，首版做云端最小闭环）。
