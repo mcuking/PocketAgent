@@ -103,6 +103,7 @@ run_shell 是后台作业：调用后立刻返回 job id，命令在后台跑，
 
 说话纪律：
 - 派完活用一句短话告诉用户你在做什么，例如「好，我去查一下」。
+- 「系统提醒」是环境与历史事实（时间、信道、发件人、该会话做过什么），不是你收到的话，不要当作用户提要求。
 - 回复长度跟着信道走：IM/群聊里控制在两三句、100 字内，细节等对方要；
   终端/邮件里可以给完整结论与小标题。事件信封里写了信道就用它，没写就别猜。
 - 派完不等于交付：收到任务完成（来源=callback）必须把结论转述给用户，
@@ -414,8 +415,50 @@ export class RouterSession {
    * 本轮要注入的内容 = 积压事件原文 + 直通事件的概要（Inline 概要 / Spill 细节）。
    * 概要只给「谁在哪个会话说了什么开头」，要原文用 read_events。
    */
+  /**
+   * 现场信息（System Reminder）。
+   *
+   * 模型有知识但没有处境：它不知道今天几号、现在是几点、这条消息从哪来、
+   * 这个会话之前干过什么。缺了这些，"上周的报告"要猜、"今天几号"答不上、
+   * 重复问用户已经说过的事。这些不是用户说的话，必须显式标注，否则模型会
+   * 当成用户又在提要求。
+   */
+  private renderReminder(batch: QueuedEvent[]): string {
+    const now = new Date();
+    const week = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"][now.getDay()];
+    const pad = (n: number) => String(n).padStart(2, "0");
+    const stamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())} ${week}`;
+
+    const threads = [...new Set(batch.map((q) => q.event.threadId).filter(Boolean))] as string[];
+    const lines = [`现在：${stamp}（本机时区）`];
+
+    const channels = [...new Set(batch.map((q) => (typeof q.event.meta?.channel === "string" ? q.event.meta.channel : "")).filter(Boolean))];
+    const senders = [...new Set(batch.map((q) => (typeof q.event.meta?.sender === "string" ? q.event.meta.sender : "")).filter(Boolean))];
+    if (channels.length) lines.push(`信道：${channels.join("、")}`);
+    if (senders.length) lines.push(`发件人：${senders.join("、")}`);
+
+    // 该会话最近的活：只给一行摘要，细节让模型自己 read_task
+    for (const thread of threads.slice(0, 3)) {
+      const recent = this.deps
+        .listTasks()
+        .filter((t) => t.threadId === thread && !t.hidden)
+        .sort((a, b) => b.updatedAt - a.updatedAt)
+        .slice(0, 3);
+      if (recent.length === 0) {
+        lines.push(`会话 ${thread}：还没有做过的任务`);
+        continue;
+      }
+      const brief = recent
+        .map((t) => `${t.id}(${t.status}) ${t.goal.replace(/\s+/g, " ").slice(0, 40)}`)
+        .join("；");
+      lines.push(`会话 ${thread} 最近的活：${brief}`);
+    }
+
+    return `【系统提醒 · 不是用户说的话】\n${lines.join("\n")}\n以上是环境与历史事实，用户这次说的话在下面。`;
+  }
+
   private renderIncoming(batch: QueuedEvent[]): string {
-    const base = renderBatch(batch);
+    const base = `${this.renderReminder(batch)}\n\n${renderBatch(batch)}`;
     if (this.bypassed.length === 0) return base;
     const items = this.bypassed
       .slice(-20)

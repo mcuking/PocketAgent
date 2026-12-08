@@ -258,3 +258,34 @@ describe("续接：已结束的任务可以被一句话叫起来，但不能被 
     expect(after.version).not.toBe(before.version);
   });
 });
+
+describe("现场信息：模型必须知道自己在什么处境里", () => {
+  it("进门的事件带当前时间、信道、发件人，且标明不是用户说的话", async () => {
+    const llm = new TalkerLLM();
+    const router = makeRouter(llm);
+    router.post(
+      createEvent("user", "今天几号", { threadId: "im_a", meta: { sender: "老王", channel: "im" }, triggerId: "m1" }),
+    );
+    await new Promise((r) => setTimeout(r, 60));
+    const seen = llm.seen[0] ?? "";
+    expect(seen).toContain("【系统提醒 · 不是用户说的话】");
+    expect(seen).toContain("信道：im");
+    expect(seen).toContain("发件人：老王");
+    // 日期必须是今天，不能靠模型猜
+    const now = new Date();
+    const pad = (n: number) => String(n).padStart(2, "0");
+    expect(seen).toContain(`${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`);
+  });
+
+  it("同一会话做过的事会被带出来，免得反复问用户", async () => {
+    const llm = new TalkerLLM();
+    const router = makeRouter(llm);
+    await router.ingest(createEvent("user", "统计 src 行数", { threadId: "work", meta: { sender: "老王", mention: true } }));
+    await settle(router, "work");
+    router.post(createEvent("user", "刚才那个再算一遍", { threadId: "work", meta: { sender: "老王", channel: "terminal" }, triggerId: "m2" }));
+    await new Promise((r) => setTimeout(r, 80));
+    const last = llm.seen[llm.seen.length - 1] ?? "";
+    expect(last).toContain("会话 work 最近的活");
+    expect(last).toContain("统计 src 行数");
+  });
+});
