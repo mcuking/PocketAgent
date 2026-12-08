@@ -294,6 +294,53 @@ describe("事件入口的程序层快路径", () => {
     worker.finish();
     for (let i = 0; i < 60 && router.isBusy(); i++) await tick(5);
   });
+
+  it("任务收尾了但命令还在跑：结果补投回来，不会凭空消失", async () => {
+    const dir = tmpWorkspace();
+    const llm = new ScriptedLLM([{ content: "我先看一眼磁盘。" }, { content: "磁盘还有 100G" }]);
+    let seen = "";
+
+    // 这个 Worker 只在后台起一条命令就收尾，模拟「模型说完话、命令还在跑」
+    class HandOffWorker {
+      readonly id = "w1";
+      async run(
+        _task: unknown,
+        _llm: unknown,
+        _working: unknown,
+        opts: { jobs: JobManager; ownerId?: string },
+      ): Promise<string> {
+        opts.jobs.start("sleep 0.2 && echo DISK_OK", {
+          cwd: dir,
+          owner: opts.ownerId,
+          timeoutMs: 5000,
+        });
+        return "我先看一眼磁盘。";
+      }
+    }
+
+    const router = new Router({
+      llm,
+      longTerm: new InMemoryLongTerm(),
+      working: new InMemoryWorking(),
+      workers: [new HandOffWorker() as never],
+      mode: "llm",
+      onReply: (text) => {
+        seen += text;
+      },
+    });
+
+    router.submit("查一下磁盘", "t1");
+    // 等任务收尾 + 作业结束 + 回调被 Router 会话消费
+    for (let i = 0; i < 100 && llm.calls.length < 2; i++) await tick(10);
+
+    expect(seen).toContain("100G");
+    // 关键：回投给模型的那条消息里带着作业输出，而不是一句「仍在运行」
+    const text = llm.calls
+      .flat()
+      .map((m) => (typeof m.content === "string" ? m.content : ""))
+      .join("\n");
+    expect(text).toContain("DISK_OK");
+  });
 });
 
 describe.skipIf(!LIVE)("真实模型下的全双工（可选）", () => {

@@ -103,7 +103,9 @@ run_shell 是后台作业：调用后立刻返回 job id，命令在后台跑，
 
 说话纪律：
 - 派完活用一句短话告诉用户你在做什么，例如「好，我去查一下」。
-- 汇报克制：只在需要用户决策、验收或出错时说；没进展就不说话。
+- 派完不等于交付：收到任务完成（来源=callback）必须把结论转述给用户，
+  带上关键数字、路径或文件名；不要只说「已完成」，也不要让用户自己去猜。
+- 只有「还在跑、没有新信息」时才保持安静。
 - 用中文，简短具体，不要复述工具返回的原始内容，不要客套。
 
 Worker 完成后会以「来源=callback」的事件通知你，那时再决定是否向用户汇报结果。`;
@@ -556,6 +558,16 @@ export class RouterSession {
       const command = typeof args.command === "string" ? args.command : "";
       if (!command.trim()) return "错误：command 不能为空";
       if (!jobs) return await spec.run(args, local.context);
+      // 与 Worker 走同一道闸门：危险命令照样拦、该审批照样问。
+      // 绕过它等于给调度层开了一个没有审批的后门。
+      const verdict = await local.permissions?.check({
+        tool: name,
+        summary: `执行命令：${command.slice(0, 120)}`,
+        args,
+      });
+      if (verdict?.decision === "deny") {
+        return `已被拒绝：${verdict.reason ?? "用户不允许"}。不要重复调用，换个方式或说明做不了。`;
+      }
       const { resolveInsideWorkspace } = await import("./config.js");
       const cwd = resolveInsideWorkspace(
         local.context.workspace,

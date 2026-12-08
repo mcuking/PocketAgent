@@ -179,7 +179,11 @@ export const runShellTool: ToolSpec = {
       return `$ ${command}  (${displayPath(ctx.workspace, cwd)})\n${out || "（无输出）"}`;
     } catch (err) {
       const e = err as { stdout?: string; stderr?: string; code?: number; killed?: boolean };
-      if (e.killed) throw new Error(`命令超时（${ctx.commandTimeoutMs}ms）已终止`);
+      if (e.killed)
+        throw new Error(
+          `命令超时（${ctx.commandTimeoutMs}ms）已终止。不要原样重试：` +
+            "缩小范围、分批执行，或换一条更快的命令；也可以先给出目前掌握的部分结论。",
+        );
       const body = [e.stdout?.trim(), e.stderr?.trim()].filter(Boolean).join("\n");
       throw new Error(`命令退出码 ${e.code ?? "未知"}\n${body.slice(0, 2000)}`);
     }

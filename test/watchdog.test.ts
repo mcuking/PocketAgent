@@ -235,6 +235,29 @@ describe("Watchdog 模型化", () => {
     expect(calls).toBeLessThanOrEqual(2);
   });
 
+  it("复审用尽不谎报「无进展」，也不诱导用户中止", async () => {
+    const t = task();
+    const { router } = fakeRouter(t);
+    const judge: WatchdogJudge = async () => ({ verdict: "continue", reason: "在抓网页" });
+    const stuck: string[] = [];
+    const exhausted: string[] = [];
+    const w = new Watchdog({
+      router,
+      intervalMs: 0,
+      stuckMs: 1000,
+      judge,
+      reviewCooldownMs: 0,
+      maxReviews: 1,
+      onStuck: (task) => stuck.push(task.id),
+      onReviewExhausted: (task, reviews) => exhausted.push(`${task.id}:${reviews}`),
+    });
+    w.start();
+    await tick(40);
+    w.stop();
+    expect(exhausted).toEqual([`${t.id}:1`]);
+    expect(stuck).toEqual([]); // 关键：不能再喊「无进展，可 /cancel」
+  });
+
   it("硬阈值是兜底：再久也中止，不受模型影响", async () => {
     const t = task({ updatedAt: Date.now() - 700_000, createdAt: Date.now() - 800_000 });
     const { router, aborted } = fakeRouter(t);

@@ -33,6 +33,8 @@ export interface JobInfo {
   endedAt?: number;
   /** 是否因超时被终止 */
   timedOut?: boolean;
+  /** 结果是否已被发起方取走（没取走的要由上层补投，不能烂在内存里） */
+  consumed?: boolean;
 }
 
 export interface StartJobOptions {
@@ -52,16 +54,21 @@ interface JobRecord extends JobInfo {
   timer?: NodeJS.Timeout;
   maxOutput: number;
   onOutput?: (chunk: string) => void;
-  waiters: ((job: JobInfo) => void)[];
 }
 
 const DEFAULT_MAX_OUTPUT = 20_000;
+
+/** 一个等待者：match 决定「这个作业关不关我事」，不匹配的要留着继续等 */
+interface Waiter {
+  match?: (job: JobInfo) => boolean;
+  resolve: (job: JobInfo | undefined) => void;
+}
 
 export class JobManager {
   private jobs = new Map<string, JobRecord>();
   private seq = 0;
   /** 有作业结束时唤醒等待者（worker 的「等结果」分支靠它） */
-  private waiters: ((job: JobInfo) => void)[] = [];
+  private waiters: Waiter[] = [];
   /** 作业结束的全局订阅（Router 用它把结果变成一条事件） */
   private settleListeners = new Set<(job: JobInfo) => void>();
 
@@ -85,7 +92,7 @@ export class JobManager {
       startedAt: Date.now(),
       maxOutput: opts.maxOutput ?? DEFAULT_MAX_OUTPUT,
       onOutput: opts.onOutput,
-      waiters: [],
+      consumed: false,
     };
     this.jobs.set(id, record);
 
@@ -165,6 +172,12 @@ export class JobManager {
     return 0;
   }
 
+  /** 标记「这个结果已经被发起方消费」，避免上层重复汇报 */
+  claim(id: string): void {
+    const record = this.jobs.get(id);
+    if (record) record.consumed = true;
+  }
+
   get runningCount(): number {
     let n = 0;
     for (const record of this.jobs.values()) if (record.status === "running") n++;
@@ -174,23 +187,32 @@ export class JobManager {
   /**
    * 等下一个作业结束。用于「模型没有别的活可干，只能等后台结果」的分支。
    * 传 timeoutMs 时到点返回 undefined，避免无限挂住。
+   *
+   * match 是必须的语义：多个任务并行时，任何作业结束都会走到这里，
+   * 不筛就会「别人的命令结束把我叫醒」，醒来发现没有自己的结果，于是
+   * 提前收尾——任务标成完成、自己的命令还在后台跑、结果永远没人收。
    */
-  waitNext(timeoutMs?: number): Promise<JobInfo | undefined> {
+  waitNext(
+    timeoutMs?: number,
+    match?: (job: JobInfo) => boolean,
+  ): Promise<JobInfo | undefined> {
     if (this.runningCount === 0) return Promise.resolve(undefined);
     return new Promise((resolve) => {
-      let done = false;
-      const settle = (job: JobInfo) => {
-        if (done) return;
-        done = true;
-        if (timer) clearTimeout(timer);
-        this.waiters = this.waiters.filter((w) => w !== settle);
-        resolve(job);
+      const waiter: Waiter = {
+        match,
+        resolve: (job) => {
+          if (timer) clearTimeout(timer);
+          resolve(job);
+        },
       };
-      this.waiters.push(settle);
-      const timer =
-        timeoutMs && timeoutMs > 0
-          ? setTimeout(() => settle(undefined as unknown as JobInfo), timeoutMs)
-          : undefined;
+      this.waiters.push(waiter);
+      const timer = timeoutMs && timeoutMs > 0
+        ? setTimeout(() => {
+            // 到点只摘掉自己，别人的等待不能受影响
+            this.waiters = this.waiters.filter((w) => w !== waiter);
+            resolve(undefined);
+          }, timeoutMs)
+        : undefined;
       timer?.unref?.();
     });
   }
@@ -219,9 +241,14 @@ export class JobManager {
 
   private settle(record: JobRecord): void {
     const snapshot = this.info(record)!;
-    const waiters = [...this.waiters, ...record.waiters];
-    this.waiters = [];
-    record.waiters = [];
+    // 只唤醒「关心这个作业」的等待者；其余原样留着，等自己的作业结束
+    const hit: Waiter[] = [];
+    const rest: Waiter[] = [];
+    for (const w of this.waiters) {
+      if (!w.match || w.match(snapshot)) hit.push(w);
+      else rest.push(w);
+    }
+    this.waiters = rest;
     for (const listener of this.settleListeners) {
       try {
         listener(snapshot);
@@ -229,7 +256,7 @@ export class JobManager {
         // 订阅方异常不能影响作业收尾
       }
     }
-    for (const w of waiters) w(snapshot);
+    for (const w of hit) w.resolve(snapshot);
   }
 
   private info(record: JobRecord): JobInfo | undefined {
@@ -244,6 +271,7 @@ export class JobManager {
       startedAt: record.startedAt,
       endedAt: record.endedAt,
       timedOut: record.timedOut,
+      consumed: record.consumed,
     };
   }
 }

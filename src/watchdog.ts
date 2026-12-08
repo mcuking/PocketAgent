@@ -39,6 +39,12 @@ export interface WatchdogOptions {
   maxConcurrentReviews?: number;
   /** 判决出来后的通知（CLI 打印一行） */
   onVerdict?: (task: Task, verdict: WatchdogVerdict) => void;
+  /**
+   * 复审次数用尽时的通知。
+   * 与「无进展提醒」必须分开：这种情况是任务一直在动、判官也一直在说在推进，
+   * 只是我们不再继续花钱审了，不该诱导用户去中止一个正常任务。
+   */
+  onReviewExhausted?: (task: Task, reviews: number, idleMs: number) => void;
 }
 
 export class Watchdog {
@@ -53,6 +59,7 @@ export class Watchdog {
   private maxReviews: number;
   private maxConcurrentReviews: number;
   private onVerdict?: (task: Task, verdict: WatchdogVerdict) => void;
+  private onReviewExhausted?: (task: Task, reviews: number, idleMs: number) => void;
   /** 已经提醒过的任务，避免每次巡检都刷屏 */
   private warned = new Set<string>();
   /** 每个任务复审了多少次、上次什么时候 */
@@ -72,6 +79,7 @@ export class Watchdog {
     this.maxReviews = opts.maxReviews ?? 3;
     this.maxConcurrentReviews = opts.maxConcurrentReviews ?? 2;
     this.onVerdict = opts.onVerdict;
+    this.onReviewExhausted = opts.onReviewExhausted;
   }
 
   get modelDriven(): boolean {
@@ -138,8 +146,22 @@ export class Watchdog {
     if (this.reviewing.has(task.id)) return;
     const record = this.reviews.get(task.id) ?? { count: 0, lastAt: 0 };
     if (record.count >= this.maxReviews) {
-      // 审过几次都判「继续」，就不再花钱了，回到阈值提醒
-      this.remindOnce(task, idleMs);
+      // 审过几次都判「继续」：不再花钱复审，但也别谎报「无进展」
+      if (this.warned.has(task.id)) return;
+      this.warned.add(task.id);
+      if (this.onReviewExhausted) {
+        this.onReviewExhausted(task, record.count, idleMs);
+        return;
+      }
+      // 没有专门的通知口时退回阈值提醒（保持旧行为，不静默）
+      if (this.onStuck) {
+        this.onStuck(task, idleMs);
+        return;
+      }
+      // eslint-disable-next-line no-console
+      console.warn(
+        `[watchdog] task ${task.id} 已复审 ${record.count} 次仍判为推进，暂停复审（idle ${idleMs}ms）`,
+      );
       return;
     }
     if (now - record.lastAt < this.reviewCooldownMs) return;
