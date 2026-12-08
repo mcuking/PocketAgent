@@ -525,6 +525,7 @@ function main() {
               C.dim("  /retry <序号> 重跑中断的任务"),
               C.dim("  /cancel [序号] 中止正在跑的任务"),
               C.dim("  /steer <序号> <一句话>  立即纠正正在跑的任务（下一步生效）"),
+              C.dim("  /intake       查看最近的事件准入判定（哪条被收了、哪条被挡了、为什么）"),
               C.dim("  /exit         退出（等未完成任务收尾）"),
               C.dim("  提示：↑/↓ 翻历史；行尾 \\ 可续行；Ctrl+C 清空当前行"),
               C.dim("  换个入口：pocketagent serve --port 4318（HTTP / SSE / webhook）"),
@@ -878,6 +879,28 @@ function main() {
               ? C.green(`  已注入给 ${pick.id.slice(0, 16)}…（下一步生效）`) + "\n"
               : C.red("  该任务已结束，没赶上") + "\n",
           );
+          return prompt();
+        }
+
+        case "/intake": {
+          const rows = router.recentIntake(12);
+          if (rows.length === 0) {
+            out(C.dim("  还没有事件经过准入闸（CLI 里直接输入的内容不经过它）") + "\n");
+            return prompt();
+          }
+          const mark: Record<string, string> = {
+            accept: C.green("收下"),
+            stop: C.yellow("只记"),
+            ignore: C.dim("丢弃"),
+            unavailable: C.red("不可用"),
+          };
+          rows.forEach((d) => {
+            const when = new Date(d.at).toLocaleTimeString("zh-CN", { hour12: false });
+            const tag = mark[d.decision] ?? d.decision;
+            const who = d.threadId ? ` @${d.threadId}` : "";
+            const would = d.wouldAccept ? C.dim("（本会接受）") : "";
+            out(`  ${C.dim(when)} ${tag}${would}${who} ${C.dim(d.strength)} ${d.reason}\n`);
+          });
           return prompt();
         }
 

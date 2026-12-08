@@ -1,0 +1,260 @@
+/**
+ * 准入闸的验收
+ *
+ * 单机 CLI 不需要它（只有一个人在说话）；接上群聊/邮件/CI 之后它才是第一道成本闸：
+ * 绝大多数事件不该让助理思考。这里锁四件事：
+ *  1. 白名单外的消息不进模型，且判定有依据可查；
+ *  2. 候选（inferred）在 off/observe 模式下不真的派活，observe 留下"本会接受"；
+ *  3. 同一条来源消息重投只产生一个任务（幂等靠 triggerId，不靠模型）；
+ *  4. 没设白名单时行为与不设准入完全一致（不能因为加了闸就改变单机体验）。
+ */
+
+import { describe, it, expect } from "vitest";
+import { DEFAULT_INTAKE, IntakeLedger, gate, policyVersion, revalidate } from "../src/intake.js";
+import { Router } from "../src/router.js";
+import { ReActWorker } from "../src/worker.js";
+import { InMemoryLongTerm, InMemoryWorking } from "../src/memory.js";
+import { createEvent } from "../src/events.js";
+import type { AgentEvent } from "../src/types.js";
+import type { ChatMessage, ChatOptions, ChatResponse, LLM, ToolCall } from "../src/llm.js";
+
+function ev(text: string, meta?: Record<string, unknown>, extra?: Partial<AgentEvent>): AgentEvent {
+  return createEvent("user", text, { meta, ...extra });
+}
+
+describe("程序层准入：纯规则，不花模型调用", () => {
+  it("空文本与静默消息连候选都不是", () => {
+    expect(gate(ev("   "), DEFAULT_INTAKE).strength).toBe("none");
+    expect(gate(ev("收到", { mute: true }), DEFAULT_INTAKE).strength).toBe("none");
+  });
+
+  it("没设白名单时，谁说话都算明确请求", () => {
+    const v = gate(ev("帮我看下磁盘"), DEFAULT_INTAKE);
+    expect(v.strength).toBe("explicit");
+    expect(v.reason).toContain("白名单");
+  });
+
+  it("陌生人没 @ 助理 → 丢弃；@ 了 → 按准入表", () => {
+    const policy = { ...DEFAULT_INTAKE, allowedSenders: ["老王"] };
+    expect(gate(ev("今天天气不错", { sender: "路人" }), policy).strength).toBe("none");
+    expect(gate(ev("助理看下这个", { sender: "路人", mention: true }), policy).strength).toBe("none");
+    const permissive = {
+      ...policy,
+      admission: { ...DEFAULT_INTAKE.admission, mentionedByStranger: "inferred" as const },
+    };
+    const v = gate(ev("助理看下这个", { sender: "路人", mention: true }), permissive);
+    expect(v.strength).toBe("inferred");
+  });
+
+  it("白名单用户发言：有在办的活算跟进，没有算候选", () => {
+    const policy = { ...DEFAULT_INTAKE, allowedSenders: ["老王"] };
+    const follow = gate(ev("顺便也看看内存", { sender: "老王" }), policy, { hasOpenTicket: true });
+    expect(follow.strength).toBe("explicit");
+    expect(follow.reason).toContain("跟进");
+    const fresh = gate(ev("今天几号", { sender: "老王" }), policy, { hasOpenTicket: false });
+    expect(fresh.strength).toBe("inferred");
+  });
+
+  it("未授权的 bot 一律丢弃，白名单 bot 只能当候选", () => {
+    const policy = { ...DEFAULT_INTAKE, botSenders: ["ci[bot]"] };
+    expect(gate(ev("构建失败", { sender: "spam[bot]" }), policy).strength).toBe("none");
+    expect(gate(ev("构建失败", { sender: "ci[bot]" }), policy).strength).toBe("inferred");
+  });
+
+  it("系统自己的触发不需要任何人授权", () => {
+    const policy = { ...DEFAULT_INTAKE, allowedSenders: ["老王"] };
+    const timer = createEvent("timer", "该喝水了");
+    expect(gate(timer, policy).strength).toBe("explicit");
+  });
+});
+
+describe("决定台账：幂等、可复查", () => {
+  it("同一条来源消息只 claim 一次", () => {
+    const ledger = new IntakeLedger();
+    expect(ledger.claim("msg_1")).toBe(true);
+    expect(ledger.claim("msg_1")).toBe(false);
+    expect(ledger.claim("msg_2")).toBe(true);
+  });
+
+  it("记录下判定依据，事后能按 id 找回", () => {
+    const ledger = new IntakeLedger();
+    ledger.record({ triggerId: "msg_9", strength: "inferred", decision: "stop", reason: "候选处置为 off" });
+    const found = ledger.find("msg_9");
+    expect(found?.reason).toBe("候选处置为 off");
+    expect(found?.at).toBeGreaterThan(0);
+  });
+});
+
+/** 只回一句话的假模型：Router 一说话就说明"事件进了模型" */
+class TalkerLLM implements LLM {
+  seen: string[] = [];
+  async complete(messages: ChatMessage[]): Promise<string> {
+    this.seen.push(messages.map((m) => String(m.content ?? "")).join("\n"));
+    return "知道了";
+  }
+  async chat(messages: ChatMessage[], _o?: ChatOptions): Promise<ChatResponse> {
+    this.seen.push(messages.map((m) => String(m.content ?? "")).join("\n"));
+    return { content: "知道了", toolCalls: [] as ToolCall[] };
+  }
+}
+
+function makeRouter(llm: LLM, intake?: Parameters<typeof Router>[0]["intake"]) {
+  return new Router({
+    llm,
+    workers: [new ReActWorker("w1")],
+    working: new InMemoryWorking(),
+    longTerm: new InMemoryLongTerm(),
+    mode: "llm",
+    intake,
+    routerMaxSteps: 1,
+  });
+}
+
+describe("接入 Router 后：闸与幂等真的生效", () => {
+  it("白名单外的消息不会叫醒模型", async () => {
+    const llm = new TalkerLLM();
+    const router = makeRouter(llm, { ...DEFAULT_INTAKE, allowedSenders: ["老王"] });
+    router.post(ev("群里闲聊一句", { sender: "路人" }));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(llm.seen.length).toBe(0);
+    expect(router.recentIntake(1)[0].decision).toBe("ignore");
+  });
+
+  it("同一条消息重投两次，只产生一次处理", async () => {
+    const llm = new TalkerLLM();
+    const router = makeRouter(llm);
+    const one = ev("帮我看下磁盘", undefined, { triggerId: "im_msg_42" });
+    router.post(one);
+    router.post({ ...one, id: "evt_retry" });
+    await new Promise((r) => setTimeout(r, 80));
+    expect(llm.seen.length).toBe(1);
+    const rows = router.recentIntake(5);
+    expect(rows.some((d) => d.reason.includes("重复投递"))).toBe(true);
+  });
+
+  it("放行的任务带授权凭据：谁、凭什么是它、按什么规则", async () => {
+    const router = makeRouter(new TalkerLLM(), { ...DEFAULT_INTAKE, allowedSenders: ["老王"] });
+    // 走 planAndSubmit 太绕，这里直接看 post 之后的派活路径：用到 ingest 的同步入口
+    const task = await router.ingest(
+      ev("看一下磁盘", { sender: "老王", channel: "im", mention: true }, { threadId: "im_room" }),
+    );
+    expect(task.mandate?.strength).toBe("explicit");
+    expect(task.mandate?.sender).toBe("老王");
+    expect(task.mandate?.mode).toBe("auto");
+    expect(task.mandate?.at).toBeGreaterThan(0);
+  });
+
+  it("终端直接下达的任务也有凭据，不会在任务表里留半截", async () => {
+    const router = makeRouter(new TalkerLLM());
+    const task = await router.ingest(ev("帮我看看", undefined, { threadId: "local" }));
+    expect(task.mandate?.via).toBe("user");
+    expect(task.mandate?.strength).toBe("explicit");
+  });
+
+  it("候选在 off 模式不派活，在 observe 模式记下「本会接受」", async () => {
+    const policy = { ...DEFAULT_INTAKE, allowedSenders: ["老王"] };
+    const off = new TalkerLLM();
+    const r1 = makeRouter(off, { ...policy, mode: "off" });
+    r1.post(ev("今天几号", { sender: "老王" }));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(off.seen.length).toBe(0);
+
+    const observe = new TalkerLLM();
+    const r2 = makeRouter(observe, { ...policy, mode: "observe" });
+    r2.post(ev("今天几号", { sender: "老王" }));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(observe.seen.length).toBe(0);
+    const row = r2.recentIntake(1)[0];
+    expect(row.decision).toBe("accept");
+    expect(row.wouldAccept).toBe(true);
+  });
+});
+
+describe("策略版本与凭据复核：改规则不能悄悄继承，也不能无故打断", () => {
+  it("改任何一条规则，版本都会变", () => {
+    const base = { ...DEFAULT_INTAKE };
+    const v1 = policyVersion(base);
+    expect(policyVersion({ ...base })).toBe(v1);
+    expect(policyVersion({ ...base, mode: "off" })).not.toBe(v1);
+    expect(policyVersion({ ...base, allowedSenders: ["老王"] })).not.toBe(v1);
+    expect(policyVersion({ ...base, rules: [{ id: "r1", name: "值班", instruction: "线上告警" }] })).not.toBe(v1);
+  });
+
+  it("候选凭据要求 auto 模式；规则停用即失效", () => {
+    const policy = {
+      ...DEFAULT_INTAKE,
+      mode: "auto" as const,
+      rules: [{ id: "r1", name: "值班", instruction: "线上告警", enabled: true }],
+    };
+    const mandate = { strength: "inferred", ruleIds: ["r1"] };
+    expect(revalidate(mandate, policy).ok).toBe(true);
+    expect(revalidate(mandate, { ...policy, mode: "observe" }).ok).toBe(false);
+    expect(
+      revalidate(mandate, {
+        ...policy,
+        rules: [{ id: "r1", name: "值班", instruction: "线上告警", enabled: false }],
+      }).ok,
+    ).toBe(false);
+  });
+
+  it("人移出名单后，旧凭据不再成立", () => {
+    const mandate = { strength: "explicit", sender: "老王" };
+    expect(revalidate(mandate, { ...DEFAULT_INTAKE, allowedSenders: ["老王"] }).ok).toBe(true);
+    expect(revalidate(mandate, { ...DEFAULT_INTAKE, allowedSenders: ["小张"] }).ok).toBe(false);
+  });
+});
+
+/** 等到该会话没有在办的活（任务跑完） */
+async function settle(router: Router, threadId: string): Promise<void> {
+  for (let i = 0; i < 100; i++) {
+    if (!router.isBusy() && !router.listTasks().some((t) => t.threadId === threadId && (t.status === "queued" || t.status === "running"))) {
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
+describe("续接：已结束的任务可以被一句话叫起来，但不能被 bot 或失效凭据叫起来", () => {
+  it("任何人在这条会话里补话都能续上（不看是不是当初那个人）", async () => {
+    const router = makeRouter(new TalkerLLM(), { ...DEFAULT_INTAKE, allowedSenders: ["老王"] });
+    const first = await router.ingest(
+      createEvent("user", "查一下磁盘", { threadId: "ops", meta: { sender: "老王", mention: true } }),
+    );
+    await settle(router, "ops");
+    expect(router.listTasks().find((t) => t.id === first.id)?.status).toBe("done");
+
+    // 路人（不在名单里、也没 @）在同一会话补话：靠"续接"通过，而不是靠白名单
+    router.post(createEvent("user", "那内存呢", { threadId: "ops", meta: { sender: "路人" }, triggerId: "im_2" }));
+    await new Promise((r) => setTimeout(r, 80));
+    expect(router.recentIntake(3).some((d) => d.reason.includes("续接该会话已结束的任务"))).toBe(true);
+  });
+
+  it("bot 补话不唤醒已结束的任务", async () => {
+    const router = makeRouter(new TalkerLLM(), { ...DEFAULT_INTAKE, allowedSenders: ["老王"] });
+    await router.ingest(createEvent("user", "查一下磁盘", { threadId: "ops2", meta: { sender: "老王", mention: true } }));
+    await settle(router, "ops2");
+    router.post(createEvent("user", "构建又红了", { threadId: "ops2", meta: { sender: "ci[bot]" }, triggerId: "ci_1" }));
+    await new Promise((r) => setTimeout(r, 60));
+    expect(router.recentIntake(2).every((d) => !d.reason.includes("续接"))).toBe(true);
+  });
+
+  it("本人叫停过的任务不会被后一句话自己复活", async () => {
+    const router = makeRouter(new TalkerLLM(), { ...DEFAULT_INTAKE, allowedSenders: ["老王"] });
+    const task = await router.ingest(
+      createEvent("user", "查一下磁盘", { threadId: "ops3", meta: { sender: "老王", mention: true } }),
+    );
+    await settle(router, "ops3");
+    router.abortTask(task.id, "本人叫停");
+    router.post(createEvent("user", "继续刚才那个", { threadId: "ops3", meta: { sender: "老王" }, triggerId: "im_3" }));
+    await new Promise((r) => setTimeout(r, 60));
+    expect(router.recentIntake(2).every((d) => !d.reason.includes("续接"))).toBe(true);
+  });
+
+  it("换策略后版本变化，并点名受影响的在办任务", async () => {
+    const router = makeRouter(new TalkerLLM(), { ...DEFAULT_INTAKE, allowedSenders: ["老王"] });
+    const before = router.setIntake({ ...DEFAULT_INTAKE, allowedSenders: ["老王"] });
+    expect(before.affected.length).toBe(0);
+    const after = router.setIntake({ ...DEFAULT_INTAKE, allowedSenders: ["小张"] });
+    expect(after.version).not.toBe(before.version);
+  });
+});

@@ -19,7 +19,15 @@
  */
 
 import { EventBus, createEvent, type Admission } from "./events.js";
-import type { AgentEvent, Task } from "./types.js";
+import {
+  DEFAULT_INTAKE,
+  IntakeLedger,
+  gate,
+  policyVersion,
+  revalidate,
+  type IntakePolicy,
+} from "./intake.js";
+import type { AgentEvent, Mandate, Task } from "./types.js";
 import type { ChatMessage, LLM } from "./llm.js";
 import type { RunOptions, WorkerHandle } from "./worker.js";
 import type { LongTermMemory, WorkingMemory } from "./memory.js";
@@ -73,6 +81,12 @@ export interface RouterOptions {
    * 其余进入语义层。要做来源白名单/群组范围就在这里覆盖。
    */
   admit?: (event: AgentEvent) => Admission;
+  /**
+   * 准入策略：谁说的话算明确请求、谁的只算候选（inferred）、以及候选要不要真的派活。
+   * 与 admit 的分工：admit 决定单条事件的处置，intake 决定"多大资格"。
+   * 单机场景全部默认值即"谁说话都算明确请求"，行为与不设准入完全一致。
+   */
+  intake?: IntakePolicy;
 }
 
 export interface CompactInfo {
@@ -137,6 +151,18 @@ export class Router {
   /** 会话还没建起来时先攒着，建好后一次交给它 */
   private pendingBypassed: ObservedEvent[] = [];
   private admit: (event: AgentEvent) => Admission;
+  private intake: IntakePolicy;
+  /**
+   * 每个会话最近一次放行的授权凭据。任务创建时把当时的快照挂到 task 上，
+   * 于是"这个任务凭什么可以做"变成可查的事实，而不是事后推理。
+   */
+  private mandates = new Map<string, Mandate>();
+  /** 来源消息 id → 任务 id：同一来源重投要能找到原来那个任务，而不是再造一个 */
+  private triggerTasks = new Map<string, string>();
+  /** 当前策略版本：凭据里记的值与它不同，说明放行之后规则改过 */
+  private intakeVersion = "";
+  /** 每条事件被判成了什么。幂等、observe 观察、事后追问三件事都靠它 */
+  readonly ledger = new IntakeLedger();
   /** 每个任务的进展留痕：监督者靠它判断「有没有实质进展」 */
   private traces = new Map<string, TaskTrace>();
   /** 每个任务的立即指示通道：纠偏下一步生效，不排队等这一轮结束 */
@@ -181,6 +207,8 @@ export class Router {
     this.onRouterTurn = opts.onRouterTurn;
     this.interrupted = opts.tasks?.loadInterrupted() ?? [];
     this.admit = opts.admit ?? defaultAdmission;
+    this.intake = { ...DEFAULT_INTAKE, ...(opts.intake ?? {}) };
+    this.intakeVersion = policyVersion(this.intake);
 
     // Router 自己起的后台命令（owner=router）跑完后作为事件回到调度会话；
     // Worker 内部的命令由它自己的循环等结果，不往 Router 这里搅。
@@ -273,6 +301,7 @@ export class Router {
   abortTask(id: string, reason = "任务被中止"): boolean {
     const task = this.tasks.get(id);
     const controller = this.aborts.get(id);
+    if (task) task.stoppedByPerson = true;
     if (controller) {
       controller.abort(reason);
       return true;
@@ -302,8 +331,61 @@ export class Router {
    * 这是文章对「绕开 Router 会丢全局状态」那一处批评的补丁。
    */
   post(event: AgentEvent): void {
+    // 先过来源闸：这条事件有多大资格当"工作依据"。
+    // 闸在程序层，不花模型调用——群消息里 90% 的内容不该让助理思考一遍。
+    // 已结束的任务能不能被这句话续起来。规则：人说话可以，bot/CI 不行；
+    // 而且必须按**今天的**规则重新核对凭据——放宽过的条件不该被永久继承。
+    const resume = this.findResumable(event);
+    const verdict = resume
+      ? { strength: "explicit" as const, reason: resume.reason }
+      : gate(event, this.intake, {
+          hasOpenTicket: event.threadId ? this.hasActiveTask(event.threadId) : false,
+        });
+    if (verdict.strength === "none") {
+      this.ledger.record({
+        triggerId: event.triggerId ?? event.id,
+        threadId: event.threadId,
+        strength: verdict.strength,
+        decision: "ignore",
+        reason: verdict.reason,
+      });
+      return;
+    }
+    // 推断型候选先看开关：没建立信任时连评估都不做，免得"本会接受"变成实际动作
+    if (verdict.strength === "inferred" && this.intake.mode === "off") {
+      this.ledger.record({
+        triggerId: event.triggerId ?? event.id,
+        threadId: event.threadId,
+        strength: verdict.strength,
+        decision: "stop",
+        reason: `${verdict.reason}；候选处置为 off`,
+      });
+      return;
+    }
+    // 幂等：同一来源消息被重连/webhook 重投时只能产生一个任务。
+    // 交给模型判断是不可靠的——它每次都认为"这是个新请求"。
+    if (!this.ledger.claim(event.triggerId ?? event.id)) {
+      this.ledger.record({
+        triggerId: event.triggerId ?? event.id,
+        threadId: event.threadId,
+        strength: verdict.strength,
+        decision: "ignore",
+        reason: "重复投递，已处理过",
+      });
+      return;
+    }
+
     const admission = this.admit(event);
-    if (admission === "ignore") return;
+    if (admission === "ignore") {
+      this.ledger.record({
+        triggerId: event.triggerId ?? event.id,
+        threadId: event.threadId,
+        strength: verdict.strength,
+        decision: "ignore",
+        reason: "被程序层判为噪音",
+      });
+      return;
+    }
 
     if (this.mode !== "llm") {
       if (admission === "observe") {
@@ -314,11 +396,129 @@ export class Router {
       return;
     }
 
+    // 观察模式下的推断候选：只记"本会接受"，不真的派活。
+    // 这是它有意义的唯一方式——否则观察模式和关闭没有区别，什么也看不到。
+    if (verdict.strength === "inferred" && this.intake.mode === "observe") {
+      this.ledger.record({
+        triggerId: event.triggerId ?? event.id,
+        threadId: event.threadId,
+        strength: verdict.strength,
+        decision: "accept",
+        wouldAccept: true,
+        reason: `${verdict.reason}；候选处置为 observe，仅记录不派活`,
+      });
+      return;
+    }
+
+    this.recordMandate(event, verdict);
+
     const delivered = admission === "observe" ? 0 : this.deliverToSubscribers(event);
+    if (delivered === 0) {
+      this.ledger.record({
+        triggerId: event.triggerId ?? event.id,
+        threadId: event.threadId,
+        strength: verdict.strength,
+        decision: admission === "observe" ? "stop" : "accept",
+        reason: verdict.reason,
+      });
+    }
     this.record(event, delivered);
     if (delivered > 0) return; // Fast Path：程序已经送到，不再花一次模型调用
     if (admission === "observe") return; // 只记录，不打扰模型
     this.ensureRouterSession().offer(event);
+  }
+
+  /**
+   * 这句话是不是在续一个已经结束的任务。
+   *
+   * 三个条件缺一不可：同一个会话里有过任务、那句话是人说的（bot/CI 不唤醒
+   * 已结束的活）、凭据按今天的规则仍然成立。被本人叫停过的不算——那是明确
+   * 不想干了，不能因为他又说了一句话就自己复活。
+   */
+  private findResumable(event: AgentEvent): { reason: string } | undefined {
+    if (!event.threadId) return undefined;
+    if (event.meta?.bot === true) return undefined;
+    const sender = typeof event.meta?.sender === "string" ? event.meta.sender : undefined;
+    if (sender && /\[bot\]$/i.test(sender)) return undefined;
+    if (event.source === "timer" || event.source === "watchdog" || event.source === "callback") return undefined;
+
+    let found: Task | undefined;
+    for (const task of this.tasks.values()) {
+      if (task.threadId !== event.threadId || task.hidden) continue;
+      if (task.status !== "done" && task.status !== "failed") continue;
+      if (task.stoppedByPerson) continue;
+      if (!task.mandate) continue;
+      if (!found || task.updatedAt > found.updatedAt) found = task;
+    }
+    if (!found?.mandate) return undefined;
+
+    const check = revalidate(found.mandate, this.intake);
+    if (!check.ok) {
+      // 续不上要说清为什么，否则用户只会看到"消息被无视了"
+      this.ledger.record({
+        triggerId: event.triggerId ?? event.id,
+        threadId: event.threadId,
+        strength: "none",
+        decision: "stop",
+        reason: `想续接 ${found.id} 但凭据复核失败：${check.reason}`,
+      });
+      return undefined;
+    }
+    return { reason: `续接该会话已结束的任务 ${found.id}（${check.reason}）` };
+  }
+
+  /**
+   * 换一套准入策略。版本变了要告诉常驻会话哪些在办的活受影响——
+   * 不是立刻撤销它们（正在干的事不该被无故打断），而是让它知道
+   * "这条活是按旧规则放的，规则改过了"。
+   */
+  setIntake(policy: IntakePolicy): { version: string; affected: string[] } {
+    const next = { ...DEFAULT_INTAKE, ...policy };
+    const nextVersion = policyVersion(next);
+    const changed = nextVersion !== this.intakeVersion;
+    this.intake = next;
+    this.intakeVersion = nextVersion;
+    if (!changed) return { version: nextVersion, affected: [] };
+
+    const affected: string[] = [];
+    for (const task of this.tasks.values()) {
+      if (task.status !== "queued" && task.status !== "running") continue;
+      if (!task.mandate) continue;
+      const check = revalidate(task.mandate, next);
+      if (!check.ok) affected.push(`${task.id}（${check.reason}）`);
+    }
+    if (affected.length > 0) {
+      this.ensureRouterSession().offer(
+        createEvent("user", `[策略变更] 以下在办任务的授权凭据已不成立：${affected.join("；")}。它们可以继续做完，但不要据此派生新的动作。`, {
+          meta: { policyChange: true, mute: false },
+        }),
+      );
+    }
+    return { version: nextVersion, affected };
+  }
+
+  /** 放行即留凭据：任务创建时取这份快照，事后能回答"凭什么" */
+  private recordMandate(event: AgentEvent, verdict: { strength: string; reason: string }): void {
+    this.mandates.set(event.threadId ?? "default", {
+      triggerId: event.triggerId ?? event.id,
+      strength: verdict.strength === "inferred" ? "inferred" : "explicit",
+      reason: verdict.reason,
+      via: event.source,
+      sender: typeof event.meta?.sender === "string" ? event.meta.sender : undefined,
+      mode: this.intake.mode,
+      policyVersion: this.intakeVersion,
+      at: Date.now(),
+    });
+  }
+
+  /** 该会话是不是已有在办的活（准入表用它区分"跟进"和"新话题"） */
+  hasOpenTicket(threadId: string): boolean {
+    return this.hasActiveTask(threadId);
+  }
+
+  /** 最近的准入判定（CLI /intake、排查"这条为什么没理"用） */
+  recentIntake(limit = 12) {
+    return this.ledger.list(limit);
   }
 
   /**
@@ -616,6 +816,15 @@ export class Router {
       status: "queued",
       createdAt: Date.now(),
       updatedAt: Date.now(),
+      // 终端/脚本直接输入的没有外部事件，按"本人直接下达"记一份凭据，
+      // 免得同一份任务表里一半有授权、一半没有，读的时候还得猜
+      mandate: this.mandates.get(threadId) ?? {
+        strength: "explicit",
+        reason: "本人直接下达",
+        via: "terminal",
+        mode: this.intake.mode,
+        at: Date.now(),
+      },
       ...extra,
     };
     this.tasks.set(task.id, task);
@@ -659,9 +868,32 @@ export class Router {
     text: string,
     threadId = "default",
     opts: RunOptions = {},
+    origin?: AgentEvent,
   ): Promise<PlanSubmitResult> {
+    // 带来源事件时先走去重与凭据登记：program 形态没有常驻会话，
+    // 但不能因此变成"谁发来的都不知道"的入口。
+    const triggerId = origin ? origin.triggerId ?? origin.id : undefined;
+    if (origin && triggerId && !this.ledger.claim(triggerId)) {
+      const existing = this.triggerTasks.get(triggerId);
+      const task = existing ? this.tasks.get(existing) : undefined;
+      this.ledger.record({
+        triggerId,
+        threadId,
+        strength: "explicit",
+        decision: task ? "stop" : "ignore",
+        reason: "重复投递，已处理过",
+      });
+      // 重投不产生新计划，回一个单任务计划让调用方能照常渲染
+      const plan: TaskPlan = { goals: [task?.goal ?? text], from: "single" };
+      return { tasks: task ? [task] : [], plan };
+    }
+    if (origin) {
+      const verdict = gate(origin, this.intake, { hasOpenTicket: this.hasActiveTask(threadId) });
+      if (verdict.strength !== "none") this.recordMandate(origin, verdict);
+    }
     const plan = await this.plan(text, opts.notes);
     const tasks = this.submitPlan(plan, text, threadId, opts);
+    if (origin && triggerId && tasks[0]) this.triggerTasks.set(triggerId, tasks[0].id);
     return { tasks, plan };
   }
 
@@ -708,7 +940,29 @@ export class Router {
   /** 阻塞式入口（等 Worker 跑完再返回），供脚本/测试使用 */
   async ingest(event: AgentEvent): Promise<Task> {
     const threadId = event.threadId ?? `thread_${Date.now()}`;
+    const triggerId = event.triggerId ?? event.id;
+
+    // 同步入口也要去重：webhook 重投、脚本重试都会把同一条消息再送一遍，
+    // 再造一个任务等于让同一件事并行干两遍（还会互相覆盖同一份会话历史）。
+    if (!this.ledger.claim(triggerId)) {
+      const existing = this.triggerTasks.get(triggerId);
+      const task = existing ? this.tasks.get(existing) : undefined;
+      this.ledger.record({
+        triggerId,
+        threadId,
+        strength: "explicit",
+        decision: task ? "stop" : "ignore",
+        reason: task ? `重复投递，返回已有任务 ${task.id}` : "重复投递，已处理过",
+      });
+      if (task) return task;
+    }
+
+    // 同步入口也过一遍准入：否则从 HTTP / 脚本进来的任务会缺授权凭据，
+    // 任务表里一半有据可查、一半查无实据。
+    const verdict = gate(event, this.intake, { hasOpenTicket: this.hasActiveTask(threadId) });
+    if (verdict.strength !== "none") this.recordMandate(event, verdict);
     const task = this.createTask(event.text, threadId);
+    this.triggerTasks.set(triggerId, task.id);
     await this.runTask(task, {});
     return task;
   }

@@ -87,6 +87,31 @@ describe("HTTP 入口", () => {
     expect(body.threadId).toBe("ci");
   });
 
+  it("webhook 带上发件人与 messageId：字段归一，重投只算一次", async () => {
+    const router = makeRouter();
+    server = await startServer({ router, port: 0 });
+    const body = JSON.stringify({
+      text: "构建失败了，帮我看看",
+      messageId: "gh_delivery_1",
+      sender: { login: "octocat" },
+      source: "github",
+    });
+    const send = () =>
+      fetch(`${server.url}/webhook/ci`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body,
+      });
+    expect((await send()).status).toBe(202);
+    expect((await send()).status).toBe(202);
+    // 同一条 messageId 重投：Router 只接一次，另一次记成重复投递
+    const rows = router.recentIntake(5);
+    expect(rows.some((d) => d.reason.includes("重复投递"))).toBe(true);
+    const task = router.listTasks()[0];
+    expect(task.mandate?.sender).toBe("octocat");
+    expect(task.mandate?.via).toBe("user");
+  });
+
   it("内容为空时返回 400，不无脑派任务", async () => {
     const router = makeRouter();
     server = await startServer({ router, port: 0 });

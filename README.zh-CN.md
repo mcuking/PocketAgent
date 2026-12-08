@@ -37,7 +37,7 @@ Super-agent 的定义是：**打破 Agent 与单次手动会话的绑定，成�
 对应原文档「前端交互与控制 → 事件分发 → 路由调度与任务执行 → 长短期工作记忆 → 主动触发与运行环境」的拆解顺序：
 
 1. **前端交互与控制** —— 一切入口收敛到 `Router.ingest()`，不绑定任何单次会话。
-2. **事件分发** —— `EventBus` 用两级 Filter（程序层快路径 + 语义层慢路径）过滤后路由到所属 Thread。
+2. **事件分发** —— 进门先过 `src/intake.ts` 的准入闸：谁说的、有没有 @、是不是 bot、该会话是否已有在办的活，纯规则零成本判出 `explicit` / `inferred` / `none`，并留一份 `Mandate`（谁、凭什么、按哪条规则放行）。过了闸的事件再由 `EventBus` 两级 Filter（程序层快路径 + 语义层慢路径）路由到所属 Thread。
 3. **路由调度与任务执行** —— `Router` 有两种形态。`llm`（默认）是一个常驻模型会话，读一批事件后自己决定：直接回答、派 `dispatch_worker`、还是给在跑的任务 `steer_task`；用户只听到它一个声音。`program` 则纯按 `threadId` 分派，用词表判拆分，不调模型。两者共用同一套 Worker 池；多个 `ReActWorker` 并发、互不干扰。
 4. **长短期记忆** —— `LongTermMemory` 存跨会话稳定事实，`WorkingMemory` 存 thread 内临时状态，会话收敛即清理。
 5. **主动触发与运行环境** —— `Watchdog` 监督任务进展：2 分钟没进展时先请一个独立模型会话判断「在推进 / 方向偏了 / 卡死」，偏了就注入一句具体纠正，真卡死才中止；10 分钟硬中止兜底，不交给模型。任务快照让崩溃后能接着干；定时器与文件监听可主动触发新事件。
@@ -50,7 +50,8 @@ Super-agent 的定义是：**打破 Agent 与单次手动会话的绑定，成�
 | **连续性** | 长期记忆跨会话存续；会话内超长时自动压成摘要，不会聊着聊着失忆或爆窗口 |
 | **机动性** | 异步工具（`start`/`stop`）解耦前台响应与后台执行；`serve` 模式让手机/脚本也能投任务 |
 | **统筹性** | 多任务并行推进、互不干扰，活跃会话上限（默认 5，对应「人只能同时跟进 3~5 个会话」） |
-| **主动性** | Watchdog 主动盯进度，定时器/回调可自动触发新事件 |
+| **主动性** | Watchdog 主动盯进度，定时器/回调可自动触发新事件；群聊/CI 事件先过准入闸，值得动手的才叫模型 |
+| **可解释性** | 每个任务都带 `Mandate` 授权凭据（谁、凭什么是它、按哪条规则），`/intake` 能查每条事件被收下或挡下的原因 |
 
 ## 快速开始
 
@@ -150,6 +151,7 @@ default › 已创建 notes/todo.md，三条待办分别是……
 | `/retry 1` | 重跑中断的任务 |
 | `/cancel [序号]` | 中止正在跑的任务 |
 | `/steer <序号> <一句话>` | 立即纠正正在跑的任务，下一步就生效 |
+| `/intake` | 查看最近的事件准入判定：哪条被收下、哪条被挡下、依据是什么 |
 | `/exit` | 退出（会等未完成任务收尾） |
 
 **崩了也不丢活**：正在跑的任务会不断写快照到 `~/.pocketagent/tasks.json`，进程被杀后重启会先说一声：
@@ -207,7 +209,7 @@ default › ⏰ [default] 提醒：起来喝口水
 
 ```bash
 pnpm typecheck        # 类型检查
-pnpm test             # 132 个单测（事件/记忆/Router/工具/权限/沙箱/定时/规划/会话/监听/恢复/压缩/HTTP/调度会话/全双工与作业/模型化巡检）
+pnpm test             # 153 个单测（事件/记忆/Router/工具/权限/沙箱/定时/规划/会话/监听/恢复/压缩/HTTP/调度会话/全双工与作业/准入闸与授权/模型化巡检）
 pnpm build            # 只编译到 dist/
 pnpm demo             # 无人交互的 mock 闭环（不读 .env，不花钱）
 ```
@@ -318,14 +320,14 @@ console.log(router.getTask(task.id));
 
 ```
 src/
-  types.ts      # 共同类型语言（事件/任务/工具）
+  types.ts      # 共同类型语言（事件/任务/工具/授权凭据）
+  intake.ts     # 准入闸：判强度、按 triggerId 去重、判定台账
   events.ts     # EventBus + 两级 Filter
   config.ts     # 配置、状态目录、路径沙箱
   permissions.ts# 权限三态 + 命令黑名单 + 审计
   router.ts     # 常驻路由中枢（并发调度 + 会话聚合）
   router-session.ts # 常驻模型调度会话（判意图 / 判归属 / 批处理 / 只留主干）
   planner.ts    # 任务拆分（启发式 + 可选模型规划，program 形态用）
-  planner.ts    # 任务拆分（启发式 + 可选模型规划）
   sessions.ts   # 会话落盘（~/.pocketagent/sessions/）
   context.ts    # 上下文压缩（超预算压成摘要内联，幂等）
   scheduler.ts  # 定时触发（主动性：一次性 + 每天重复）
@@ -337,21 +339,27 @@ src/
   llm.ts        # DeepSeek（OpenAI 兼容，支持 tool_calls 流式）
   tools.ts      # 工具注册表：文件/目录/命令/记忆
   watchdog.ts   # 监督循环
+  watchdog-judge.ts # 监督判官（continue / steer / abort）
+  trace.ts      # 任务进展留痕（区分「在动」与「在推进」）
+  guidance.ts   # 中途纠偏（下一步生效的注入队列）
+  jobs.ts       # 后台作业（run_shell 的异步底座）
   server.ts     # HTTP 入口（POST /ingest、SSE /events、webhook）
   serve.ts      # `pocketagent serve`：无人值守模式
   cli.ts        # 交互式对话终端（pnpm start 入口）
   demo.ts       # 最小闭环演示（mock LLM）
   demo-real.ts  # 真实 DeepSeek 闭环演示
 docs/
-  ROADMAP.md    # 功能开发计划（P0~P6）
+  ROADMAP.md    # 功能开发计划（P0~P7）
+  IMPLEMENTATION.md # 实现原理（按章讲「为什么这么写」）
 test/
   core.test.ts  # 6 例：两级过滤 / 记忆 / Router+Worker 闭环
+  intake.test.ts # 20 例：准入强度 / 幂等去重 / observe 只记不派 / 授权凭据 / 策略版本 / 续接边界
   agent.test.ts # 11 例：路径沙箱 / 权限三态 / ReAct 工具循环
   scheduler.test.ts # 12 例：时间解析 / 定时触发 / 每日重复 / 取消
   planner.test.ts   # 17 例：任务拆分 / 并发与串行 / 会话落盘
   watcher.test.ts   # 4 例：文件监听 / 去抖 / 取消
   tasks.test.ts     # 10 例：任务快照 / 中断恢复 / 中止 / Watchdog 硬超时
-  duplex.test.ts    # 12 例：后台作业 / 前台不阻塞 / 订阅直通 / Router 动手能力 / 作业结果补投
+  duplex.test.ts    # 13 例：后台作业 / 前台不阻塞 / 订阅直通 / Router 动手能力 / 作业结果补投
   watchdog.test.ts  # 17 例：判官输出解析 / 进展留痕 / 立即注入 / 硬阈值兜底
   jobs.test.ts      # 4 例：等结果只等自己的作业 / 超时不牵连别人
   server.test.ts    # 11 例：HTTP 投递 / webhook / 口令 / 重跑 / SSE

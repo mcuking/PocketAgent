@@ -11,6 +11,12 @@ export type EventSource = "user" | "watchdog" | "timer" | "callback";
 export interface AgentEvent {
   /** 全系统唯一的事件 id */
   id: string;
+  /**
+   * 来源系统的原始消息 id（IM messageId、邮件 Message-ID、webhook delivery id）。
+   * 与 id 的区别：id 是本进程生成的，重连/重投会换一个；triggerId 是对方给的，
+   * 重复投递时不变——幂等去重只能靠它。
+   */
+  triggerId?: string;
   source: EventSource;
   /** 事件携带的正文（用户消息文本 / 触发说明） */
   text: string;
@@ -27,6 +33,35 @@ export interface AgentEvent {
  * Router 只负责创建与分派，不关心它的内部执行细节。
  */
 export type TaskStatus = "queued" | "running" | "blocked" | "done" | "failed" | "interrupted";
+
+/**
+ * 授权凭据 —— "这件事凭什么可以做"
+ *
+ * 没有这层记录，系统事后无法回答两类问题：这个人有没有资格让助理动手？
+ * 当时是按哪条规则放行的？而一旦出问题，这两句话就是全部的解释。
+ *
+ * 关键点：它是**快照**，不是引用。规则后来改了，也不影响当初那次放行的合法性，
+ * 但下一个任务必须按新规则重新判。
+ */
+export interface Mandate {
+  /** 放行它的那条来源消息（幂等去重用的同一个 id） */
+  triggerId?: string;
+  /** explicit = 明确请求，inferred = 推断候选 */
+  strength: "explicit" | "inferred";
+  /** 程序层判定给出的依据，原样保存 */
+  reason: string;
+  /** 从哪个入口进来的：terminal / http / im / timer / watchdog */
+  via: string;
+  /** 该来源上的发件人标识（不同来源的身份不互相对应） */
+  sender?: string;
+  /** 放行时生效的候选处置（off/observe/auto），事后可核对 */
+  mode: string;
+  /** 放行时生效的策略版本：改规则后据此算出哪些凭据该重新核对 */
+  policyVersion?: string;
+  /** 推断型凭据命中的规则 id（续做前要确认这些规则还开着） */
+  ruleIds?: string[];
+  at: number;
+}
 
 export interface Task {
   id: string;
@@ -47,6 +82,13 @@ export interface Task {
   goalIndex?: number;
   /** 是否对用户隐藏（子任务的中间态不单独播报） */
   hidden?: boolean;
+  /** 授权凭据：这次任务是被谁、按什么依据放行的 */
+  mandate?: Mandate;
+  /**
+   * 是人主动叫停的（`/cancel`）。只有这种情况"这一摊活结束了"，
+   * 后来的消息不该自动把它续起来；系统失败/正常结束都可以续。
+   */
+  stoppedByPerson?: boolean;
 }
 
 /**

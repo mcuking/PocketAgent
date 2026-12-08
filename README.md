@@ -33,12 +33,22 @@ stepping on itself, and pick up where it left off.
 
 1. **Front-end interaction** — every surface (terminal, HTTP, webhook) funnels
    into one persistent `Router`; nothing is bound to a single session.
-2. **Event dispatch** — `EventBus` applies a two-tier filter (program fast-path
+2. **Intake gate** — before anything costs a model call, `src/intake.ts`
+   decides how much authority an event carries: who sent it, whether it mentions
+   the agent, whether it is a bot, whether that thread already has work open.
+   Pure rules, zero cost, three outcomes (`explicit` / `inferred` / `none`), plus
+   a `Mandate` snapshot recording who authorized the work and under which rule.
+   Candidates can be `off` / `observe` / `auto` — observe records "would accept"
+   without acting, which is the only way that mode is worth having. A policy
+   fingerprint (`policyVersion`) plus `revalidate()` mean a finished task can be
+   resumed by one human sentence on its thread, but never by a bot, never after
+   the person stopped it, and never on a mandate that no longer holds today.
+3. **Event dispatch** — `EventBus` applies a two-tier filter (program fast-path
    + semantic slow-path) before routing to the owning thread. Workers subscribe
    to their thread, so follow-ups go straight to them (many-to-many, no model
    call) — but every bypassed event still lands in the Router's observation
    ring, so the coordinator never goes blind.
-3. **Routing & execution** — `Router` runs in one of two modes. In `llm` mode
+4. **Routing & execution** — `Router` runs in one of two modes. In `llm` mode
    (default) a persistent model session reads each batch of events and decides:
    answer directly, `dispatch_worker`, or `steer_task` an in-flight job; it is the
    only voice the user hears. In `program` mode it dispatches purely by
@@ -47,17 +57,17 @@ stepping on itself, and pick up where it left off.
    serialized so two tasks never mutate one history at once. The Router also
    keeps a few read-only tools (`read_file` / `list_dir` / `run_shell`) for
    one-look questions; anything multi-step is delegated.
-4. **Memory** — `LongTermMemory` holds stable facts across sessions,
+5. **Memory** — `LongTermMemory` holds stable facts across sessions,
    `WorkingMemory` holds per-thread transient state. When a thread grows past its
    character budget, older turns are summarized inline instead of being dropped.
-5. **Proactive trigger & runtime** — when a task stops making progress, the
+6. **Proactive trigger & runtime** — when a task stops making progress, the
    `Watchdog` does not just count seconds: it hands the evidence (tool trace,
    artifacts, running jobs) to a separate judge session that answers
    `continue` / `steer` / `abort`. A steer is injected before the next model
    step, so the correction lands while it still matters. The hard timeout stays
    outside the model as a backstop. Schedulers and file watchers can start work
    on their own; task snapshots survive a crash, so nothing in flight is lost.
-6. **Full-duplex execution** — `run_shell` starts a `JobManager` job and returns
+7. **Full-duplex execution** — `run_shell` starts a `JobManager` job and returns
    `Started` immediately, so a three-minute build no longer blocks the
    conversation. Output accumulates in the background; when it settles it comes
    back as a new message and the loop continues. `list_jobs` / `job_output` /
@@ -96,6 +106,7 @@ OpenAI-compatible protocol over native `fetch`.
 | `/retry 1` | Re-run an interrupted task |
 | `/cancel [n]` | Abort a running task |
 | `/steer <n> <note>` | Correct a running task; takes effect on its next step |
+| `/intake` | Recent intake verdicts: what was accepted, what was dropped, and why |
 | `/exit` | Exit (waits for in-flight tasks) |
 
 ### Crash safety
@@ -163,6 +174,7 @@ function references).
 ```
 src/
   types.ts      # shared vocabulary (events/tasks/tools)
+  intake.ts     # intake gate: authority, dedupe by triggerId, decision ledger
   events.ts     # EventBus + two-tier filter
   config.ts     # config, state dir, path sandboxing
   permissions.ts# allow/ask/deny, command blacklist, audit log
@@ -190,7 +202,8 @@ src/
 docs/
   ROADMAP.md    # P0..P7 plan and completion notes
   IMPLEMENTATION.md  # how it works, chapter by chapter (Chinese)
-test/           # 132 cases: events, memory, router, tools, permissions,
+test/           # 153 cases: events, memory, router, tools, permissions,
                 # planning, sessions, compaction, scheduling, watching,
-                # recovery, HTTP entry, background jobs, model watchdog
+                # recovery, HTTP entry, background jobs, intake gate and
+                # mandates, model watchdog
 ```
