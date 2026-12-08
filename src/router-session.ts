@@ -18,7 +18,11 @@
 import type { ChatMessage, ChatOptions, ChatResponse, LLM, OpenAITool, ToolCall } from "./llm.js";
 import type { AgentEvent, Task } from "./types.js";
 import type { SessionStore } from "./sessions.js";
+import type { PermissionManager } from "./permissions.js";
+import type { ToolContext, ToolRegistry } from "./tools.js";
 import { compactHistory, DEFAULT_BUDGET, type ContextBudget } from "./context.js";
+import { JOB_TOOLS } from "./agent.js";
+import type { JobManager } from "./jobs.js";
 
 /** 一轮调度结束后的度量，供日志与测试观察批处理是否生效 */
 export interface RouterTurnInfo {
@@ -52,6 +56,27 @@ export interface RouterSessionDeps {
   onTurn?: (info: RouterTurnInfo) => void;
   /** 模型异常时通知；不影响后续事件继续处理 */
   onError?: (err: Error) => void;
+  /**
+   * Router 自己动手用的基础工具。文章两边有张力：一边说 Router 可以不配 Bash，
+   * 一边的消融实验说「完全禁止 Router 干活偏激进」。取后者：挂只读 + shell，
+   * 提示词约束「优先委派，一句话能解决的小事自己干」。
+   */
+  tools?: { registry: ToolRegistry; context: ToolContext; permissions?: PermissionManager };
+  /** 后台作业管理器：run_shell 走 start()，不在调度轮里阻塞 */
+  jobs?: JobManager;
+  /** 程序层已直通给 Worker 的事件（Router 仍观测全局状态） */
+  recentEvents?: (limit: number) => ObservedEvent[];
+}
+
+/** Router 观测到的一条事件：知道「有这件事、投给了几个 Worker」，细节按 id 取 */
+export interface ObservedEvent {
+  id: string;
+  source: string;
+  text: string;
+  threadId?: string;
+  at: number;
+  /** 直通给了几个订阅者；0 = 只进了 Router */
+  deliveredTo: number;
 }
 
 interface QueuedEvent {
@@ -70,6 +95,12 @@ const ROUTER_PROMPT = `你是 PocketAgent 的 Router，一个常驻的调度中�
 4. 问进度、问有哪些任务——用 list_tasks 查现状再回答，不要凭印象。
 5. 要旧任务的细节——用 read_task 按 id 取，不要猜。
 
+你自己也有一手能动手的能力（read_file / list_dir / run_shell），但只用来处理
+「看一眼就够」的小事（确认一个文件在不在、瞥一行内容）。凡是需要多步、需要写东西、
+需要试错的，一律派给 Worker——你被新消息打断的代价比 Worker 高。
+run_shell 是后台作业：调用后立刻返回 job id，命令在后台跑，结束时你会收到结果消息；
+要不要继续别的活由你判断，跑偏了用 stop_job 掐掉。
+
 说话纪律：
 - 派完活用一句短话告诉用户你在做什么，例如「好，我去查一下」。
 - 汇报克制：只在需要用户决策、验收或出错时说；没进展就不说话。
@@ -77,7 +108,7 @@ const ROUTER_PROMPT = `你是 PocketAgent 的 Router，一个常驻的调度中�
 
 Worker 完成后会以「来源=callback」的事件通知你，那时再决定是否向用户汇报结果。`;
 
-const TOOLS: OpenAITool[] = [
+const MANAGEMENT_TOOLS: OpenAITool[] = [
   {
     type: "function",
     function: {
@@ -144,7 +175,26 @@ const TOOLS: OpenAITool[] = [
       },
     },
   },
+  {
+    type: "function",
+    function: {
+      name: "read_events",
+      description:
+        "读取最近由程序直通给 Worker 的事件（你看到的是概要，这里能看到原文）。用于掌握全局状态、判断多条事件是否属于同一件事。",
+      parameters: {
+        type: "object",
+        properties: {
+          limit: { type: "number", description: "最近多少条，默认 20" },
+          threadId: { type: "string", description: "只看某个会话的事件" },
+        },
+        required: [],
+      },
+    },
+  },
 ];
+
+/** Router 允许自己动手的工具：只读 + shell，写文件仍交给 Worker */
+const LOCAL_TOOL_NAMES = ["read_file", "list_dir", "run_shell"];
 
 /** 单条回调结果内联进上下文时的上限：超出的部分留在窗口外，靠 read_task 取 */
 const CALLBACK_CLIP = 1200;
@@ -199,17 +249,56 @@ export class RouterSession {
   private lastBatch = 0;
   private turns = 0;
   private maxSteps: number;
+  /** 直通给 Worker、只在概要里露一面的积压事件，下一轮提示一次后清空 */
+  private bypassed: ObservedEvent[] = [];
+  private tools: OpenAITool[];
 
   constructor(deps: RouterSessionDeps) {
     this.deps = deps;
     this.threadId = deps.threadId ?? "router";
     this.maxSteps = deps.maxSteps ?? 6;
+    const local = deps.tools
+      ? deps.tools.registry
+          .toOpenAI()
+          .filter((t) => LOCAL_TOOL_NAMES.includes(t.function.name))
+          // run_shell 在这里是异步作业，描述必须改成 start() 的语义
+          .map((t) =>
+            t.function.name === "run_shell"
+              ? {
+                  ...t,
+                  function: {
+                    ...t.function,
+                    description:
+                      "在后台启动一条 shell 命令，立即返回 job id（Started），不阻塞你。结果稍后作为事件回来；用 job_output 看全文，stop_job 掐掉。",
+                  },
+                }
+              : t,
+          )
+      : [];
+    this.tools = [...MANAGEMENT_TOOLS, ...local, ...(deps.jobs ? JOB_TOOLS : [])];
   }
 
   /** 投一条事件进队列；Router 空闲就立刻开始处理 */
   offer(event: AgentEvent): void {
     this.queue.push({ event, at: Date.now() });
     if (!this.running) void this.drain().catch(() => {});
+  }
+
+  /**
+   * 记一条「已经直通给 Worker」的事件。
+   * 不唤醒模型——这正是 Fast Path 省下的那次调用；但下一轮会在概要里带出来，
+   * 避免 Router 变成瞎子（文章对直通的批评就是「总调度丢失全局状态」）。
+   */
+  noteBypassed(event: AgentEvent, deliveredTo: number): void {
+    this.bypassed.push({
+      id: event.id,
+      source: event.source,
+      text: event.text,
+      threadId: event.threadId,
+      at: event.createdAt,
+      deliveredTo,
+    });
+    if (this.bypassed.length > 200) this.bypassed.splice(0, this.bypassed.length - 200);
   }
 
   /** 还没被处理的积压条数 */
@@ -256,7 +345,7 @@ export class RouterSession {
 
   private async runBatch(batch: QueuedEvent[]): Promise<void> {
     const messages = await this.loadMessages();
-    messages.push({ role: "user", content: renderBatch(batch) });
+    messages.push({ role: "user", content: this.renderIncoming(batch) });
 
     const dispatched: string[] = [];
     let replied = false;
@@ -284,7 +373,7 @@ export class RouterSession {
       });
 
       for (const call of response.toolCalls) {
-        const output = this.execTool(call, dispatched);
+        const output = await this.execTool(call, dispatched);
         messages.push({ role: "tool", tool_call_id: call.id, content: output });
       }
     }
@@ -293,6 +382,28 @@ export class RouterSession {
     this.messages = trunkOnly(messages.filter((m) => m.role !== "system"));
     this.deps.sessions?.save(this.threadId, this.messages);
     this.deps.onTurn?.({ batch: batch.length, steps, dispatched, replied });
+  }
+
+  /**
+   * 本轮要注入的内容 = 积压事件原文 + 直通事件的概要（Inline 概要 / Spill 细节）。
+   * 概要只给「谁在哪个会话说了什么开头」，要原文用 read_events。
+   */
+  private renderIncoming(batch: QueuedEvent[]): string {
+    const base = renderBatch(batch);
+    if (this.bypassed.length === 0) return base;
+    const items = this.bypassed
+      .slice(-20)
+      .map((e) => {
+        const where = e.threadId ? `会话=${e.threadId}` : "无会话";
+        const head = e.text.replace(/\s+/g, " ").slice(0, 60);
+        return `- [${e.id}] ${where} 来源=${e.source} 已投给 ${e.deliveredTo} 个 Worker：${head}`;
+      })
+      .join("\n");
+    const more =
+      this.bypassed.length > 20 ? `\n（另有 ${this.bypassed.length - 20} 条更早的，用 read_events 查）` : "";
+    const count = this.bypassed.length;
+    this.bypassed = [];
+    return `${base}\n\n【另有 ${count} 条事件已由程序直通给正在跑的 Worker，你没有参与判断，以下是概要；要原文用 read_events 取】\n${items}${more}`;
   }
 
   /** Router 的历史从磁盘恢复，并按预算压缩（与 Worker 用同一套压缩逻辑） */
@@ -319,7 +430,7 @@ export class RouterSession {
    */
   private async chat(messages: ChatMessage[]): Promise<ChatResponse> {
     const { llm } = this.deps;
-    const opts: ChatOptions = { tools: TOOLS };
+    const opts: ChatOptions = { tools: this.tools };
     if (llm.chat) return llm.chat(messages, opts);
     if (llm.streamChat) return llm.streamChat(messages, opts, () => {});
     const content = llm.stream
@@ -328,7 +439,7 @@ export class RouterSession {
     return { content, toolCalls: [] };
   }
 
-  private execTool(call: ToolCall, dispatched: string[]): string {
+  private async execTool(call: ToolCall, dispatched: string[]): Promise<string> {
     const name = call.function.name;
     let args: Record<string, unknown>;
     try {
@@ -389,11 +500,81 @@ export class RouterSession {
           const id = str("taskId");
           return this.deps.cancel(id) ? `已请求中止任务 ${id}` : `没有找到可中止的任务 ${id}`;
         }
+        case "read_events": {
+          const limit = Math.max(1, Math.min(100, Number(args.limit ?? 20)));
+          const threadId = str("threadId") || undefined;
+          const events = (this.deps.recentEvents?.(limit) ?? []).filter(
+            (e) => !threadId || e.threadId === threadId,
+          );
+          if (events.length === 0) return "最近没有被直通的事件";
+          return events
+            .map(
+              (e) =>
+                `[${e.id}] 来源=${e.source}${e.threadId ? ` 会话=${e.threadId}` : ""} 投给=${e.deliveredTo}\n${clip(e.text, 600)}`,
+            )
+            .join("\n\n");
+        }
+        case "job_output": {
+          const job = this.deps.jobs?.get(str("jobId"));
+          if (!job) return `没有找到作业 ${str("jobId")}`;
+          return clip(job.output || "（无输出）", 4000);
+        }
+        case "list_jobs": {
+          const list = this.deps.jobs?.list() ?? [];
+          if (list.length === 0) return "当前没有后台作业";
+          return list.map((j) => `${j.id} ${j.status} ${j.command.slice(0, 80)}`).join("\n");
+        }
+        case "stop_job": {
+          const id = str("jobId");
+          return this.deps.jobs?.stop(id) ? `已终止 ${id}` : `没有在跑的作业 ${id}`;
+        }
+        case "read_file":
+        case "list_dir":
+        case "run_shell":
+          return await this.runLocalTool(name, args);
         default:
           return `错误：没有名为 ${name} 的工具`;
       }
     } catch (err) {
       return `工具执行失败：${err instanceof Error ? err.message : String(err)}`;
     }
+  }
+
+  /**
+   * Router 自己动手：只读工具同步跑，shell 一律后台起作业。
+   * 这样即使 Router 亲自动手，也不会被一条慢命令拖住整个调度层。
+   */
+  private async runLocalTool(name: string, args: Record<string, unknown>): Promise<string> {
+    const local = this.deps.tools;
+    if (!local) return `错误：当前没有挂载 ${name}`;
+
+    const spec = local.registry.get(name);
+    if (!spec) return `错误：没有名为 ${name} 的工具`;
+
+    if (name === "run_shell") {
+      const jobs = this.deps.jobs;
+      const command = typeof args.command === "string" ? args.command : "";
+      if (!command.trim()) return "错误：command 不能为空";
+      if (!jobs) return await spec.run(args, local.context);
+      const { resolveInsideWorkspace } = await import("./config.js");
+      const cwd = resolveInsideWorkspace(
+        local.context.workspace,
+        typeof args.cwd === "string" && args.cwd ? args.cwd : ".",
+      );
+      const job = jobs.start(command, { cwd, owner: "router", timeoutMs: local.context.commandTimeoutMs });
+      return `已启动（Started）：${job.id}\n命令：${command}\n它正在后台跑，你先继续；结束时会有结果事件，细节用 job_output 取，跑偏了用 stop_job。`;
+    }
+
+    let summary = `${name} ${JSON.stringify(args).slice(0, 80)}`;
+    try {
+      summary = spec.summarize(args);
+    } catch {
+      // 摘要失败不影响执行
+    }
+    const verdict = await local.permissions?.check({ tool: name, summary, args });
+    if (verdict?.decision === "deny") {
+      return `已被拒绝：${verdict.reason ?? "用户不允许"}。不要重复调用，换个方式或说明做不了。`;
+    }
+    return await spec.run(args, local.context);
   }
 }

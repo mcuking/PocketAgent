@@ -11,7 +11,7 @@
 |---|---|---|
 | 前端交互 | readline 输入、流式打印、`/new` `/use` `/threads` | 无历史回溯、无审批交互、无多行输入 |
 | 事件分发 | 单级事件总线 | 无程序层/语义层两级过滤 |
-| 路由调度 | 有 Router/Worker 分层与队列 | Router 不参与决策，纯透传 |
+| 路由调度 | Router/Worker 分层 + 常驻 LLM Session + 订阅直通 | 投机执行、模型化 Watchdog 未做 |
 | 任务执行 | 只会调 LLM，**没有工具** | 不能读写文件、不能执行命令，等于什么都做不了 |
 | 记忆 | 内存版长短期记忆 | 不落盘，重启即失忆 |
 | 主动触发 | Watchdog 空壳 | 无定时、无环境监听、无异常自愈 |
@@ -120,9 +120,26 @@
 
 ```
 P0 工具+权限  →  P1 交互  →  P3 记忆持久化  →  P2 Router 智能  →  P4 主动  →  P5 自愈  →  P6 多入口
+                                                              └→ P7 全双工 → Watchdog 模型化 → 投机 → 云端/端侧
 ```
 
 P0 是所有能力的前提。P1 决定日常可用性，且成本低，紧随其后。P3 提前到 P2 之前，因为 Router 的语义判断需要跨会话记忆才有意义。P0–P6 已全部落地：P5 是「跑不丢」，P6 是「换入口不重写逻辑」。
+
+### P7 对齐 Super-agent 的机制缺口（进行中）
+
+依据两篇参考文章逐条比对后剩下的、确实做不到的机制。顺序按依赖排：全双工是地基（决定 Worker 能不能被中途打断、结果能不能异步回投），Watchdog 模型化依赖它，投机执行再往上，云端/端侧分离会改产品形态放最后。
+
+**P7.1 全双工异步 ReAct（已完成）**。此前 `run_shell` 是同步 `await`，跑三分钟就三分钟听不进话。`src/jobs.ts` 的 `JobManager` 把工具调用变成作业：`start()` 立刻返回 `job_` id，进程后台跑、输出累积，结束由上层投回会话。`runAgent` 在「模型这轮没要工具」时检查手上作业（`myJobs` + `settled` 两个集合，只判断「在跑的」会漏掉说最后一句话之前就结束的作业），有结果就注入「后台作业结果」继续循环，等到 `jobWaitMs`（10 分钟）还没结束就先收尾、作业继续跑。配套三工具 `list_jobs` / `job_output`（带 `offset`/`limit`）/ `stop_job`。Router 也接同一套：它起的命令 `owner: "router"`，结束经 `jobs.onSettled` 变成一条 `callback` 事件回到调度会话，不会拖住调度轮。
+
+**P7.2 真订阅 + Router 仍观测（已完成）**。原来「同会话有任务在跑就 `submit()`」正是文章批评的绕开 Router 会丢全局状态。现在 `EventBus` 真正接进 `post()`：`runTask` 时 `ensureThreadSubscription` 订阅该 Thread，同 Thread 后续事件由 `deliverToSubscribers` 直投（多对多，一个 Thread 可被多个订阅者关心），会话收敛时 `maybeConvergeThread` 退订。直通不唤醒模型，但 `record()` 把事件写进观测环、`noteBypassed()` 记一笔，下一轮 `renderIncoming()` 以「已投给 N 个 Worker」的概要带出来，`read_events` 可取原文。同时补上程序层准入 `admit`（`defaultAdmission`：空文本丢弃、`meta.mute` 只记录）。
+
+**P7.3 Router 保留基础干活能力（已完成）**。两篇文章在这一点上互相矛盾（一篇说 Router 可不配 Bash，另一篇消融结论是「完全禁止偏激进」），取后者：`LOCAL_TOOL_NAMES = ["read_file", "list_dir", "run_shell"]`，提示词写死「一句话的小事自己干，多步/写文件/试错一律派 Worker」。Router 的 `run_shell` 同样走 `jobs.start()`，不阻塞调度轮。
+
+**P7.4 Watchdog 模型化（待做）**。现在是纯阈值（`stuckMs` 120s 提示 / `abortMs` 600s 中止），看不懂「它在动但方向错了」。目标是独立 Session + 完整工具，让它自己判断「有没有实质进展、是否偏离目标」，而不是数秒表。
+
+**P7.5 投机执行（待做）**。文章里的形态：后台先按猜测动手，用户真提了就直接交付，没提就丢弃。需要先有 P7.1 的异步底座。
+
+**P7.6 计算/状态/环境分离（待做）**。云端无状态 + DB + 端侧 daemon，会改产品形态（不再是本地单进程），最后做。
 
 ## 五、验收基线
 

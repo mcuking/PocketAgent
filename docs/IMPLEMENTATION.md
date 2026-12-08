@@ -17,6 +17,8 @@
               │
               └─ ReAct 循环：想 → 调工具 → 看结果 → 再想
                              │
+        run_shell → 后台作业（JobManager，立即返回，结束再投回会话）
+                             │
         长期记忆 / 工作记忆 / 权限闸门 / Watchdog（外部盯着）
 ```
 
@@ -50,7 +52,7 @@
 
 ### 常驻会话长什么样
 
-`RouterSession` 手里只有一个模型、一份自己的历史、一张任务表。它的全部能力就是一个提示词加五个工具（`TOOLS`）：
+`RouterSession` 手里只有一个模型、一份自己的历史、一张任务表。它的全部能力就是一个提示词加一组工具（`MANAGEMENT_TOOLS`，本机可用时再并上 `LOCAL_TOOL_NAMES`）：
 
 | 工具 | 做什么 |
 | --- | --- |
@@ -59,6 +61,10 @@
 | `read_task` | 按 id 取单个任务的完整信息 |
 | `steer_task` | 给在跑的任务追加要求或改方向 |
 | `cancel_task` | 中止跑偏的任务 |
+| `read_events` | 读取被程序直通给 Worker 的事件的原文（见下文「真订阅」） |
+| `read_file` / `list_dir` / `run_shell` | Router 自己动手，只用来处理「看一眼就够」的小事 |
+
+关于最后一类：两篇参考文章在这点上互相矛盾——一篇说 Router「甚至可以不配 Bash」，另一篇的消融实验结论是「完全禁止 Router 干活偏激进，现有落地是保留基础干活能力」。取后者：只挂只读工具加 `run_shell`，提示词里写死「需要多步、需要写东西、需要试错的一律派给 Worker」。理由是 Router 被打断的代价比 Worker 高，但让一句「看下 version.txt」也走一轮派发同样不值。
 
 「说话」不是一个工具。模型输出文本就是对用户说话（`deps.reply`），工具调用就是动作，同一轮里可以混着来——「好，我去查」这句话和 `dispatch_worker` 在同一条 assistant 消息里发出。
 
@@ -68,7 +74,14 @@
 
 **二、积压即批处理。** 上一轮推理还没结束时到达的事件不会各触发一次调用，而是攒在队列里（`offer()` 只入队），下一轮 `loop()` 一次性 `splice` 出来，用 `renderBatch()` 合并成一条消息注入。模型在 prefill 阶段并行吃下这一批，单次耗时增长远慢于批量数——这是文章里 batch 概念的实现处。队列深度可以直接看 `pendingCount` 与 `lastBatchSize`。
 
-**三、程序先过一道快路径。** `post()` 里有个短路：某会话已经有任务在跑、用户又往同一个会话补话，直接把这句话排进该会话（`submit()`），**不唤醒 Router**。省一次调用，也不会因为模型一时判断失误把跟进当成新任务派到别处。`llm` 形态只在真正需要判断时付费。
+**三、程序先过一道快路径。** `post()` 先过 `admit`（默认规则在 `defaultAdmission`：空文本 `ignore`、`meta.mute` 只 `observe`、其余 `admit`），再交给 `EventBus` 找订阅者：
+
+- 该 Thread 有 Worker 在跑（`ensureThreadSubscription` 在 `runTask` 里建订阅，`maybeConvergeThread` 在会话收敛时退订）→ 程序直接 `deliverToSubscribers`，**不唤醒 Router**；
+- 没有订阅者才 `offer()` 给常驻会话。
+
+第一版只做了「有任务在跑就 `submit()`」，问题正是文章点名的那处：绕开 Router 等于让总调度变成瞎子。现在是**直通但不隐身**——`record()` 把事件写进 `observed` 观测环，`RouterSession.noteBypassed()` 记一笔，下一轮 `renderIncoming()` 把它作为概要挂在注入消息尾部（`已投给 N 个 Worker`），要原文用 `read_events` 取。事件照旧走快路径（省掉一次模型调用），全局状态却不丢。
+
+订阅是**多对多**的：`EventBus.subscriptionsFor(threadId)` 返回该 Thread 上所有订阅，一个 Thread 可以被多个订阅者关心，一个订阅也能关心多个 Thread。单个订阅者抛错只影响它自己。
 
 ## 第二章 一个 Worker 怎么把活干完
 
@@ -94,6 +107,16 @@ while (step < maxSteps):
 3. **输出截断**：`MAX_TOOL_OUTPUT = 8000`，超了截断并注明总长。一条 `cat` 整个日志就能把上下文撑爆，截断比省钱更重要。
 
 还有一处细节：模型若不支持工具调用（`llm.streamChat` 和 `llm.chat` 都没有），`runAgent` 直接退化成纯文本，保证换任何 LLM 实现都能跑通。
+
+### 全双工：命令不该把会话按住
+
+上面这条循环是**同步**的：`run_shell` 一调，`await` 就卡在那里，`npm install` 跑三分钟，这三分钟里会话什么都听不进去。这就是「高效」和「连续」打架的地方。
+
+`src/jobs.ts` 的 `JobManager` 把「一次工具调用」拆成「一次作业」：`start()` 立刻返回一个 `job_` id，进程 `spawn` 出去在后台跑，输出持续累积；`runAgent` 拿到的是 `已启动（Started）：<id>` 而不是命令输出。于是同一次 ReAct 循环里，模型起完命令还能继续 `read_file`、还能先对用户说一句「已经开始跑了」。
+
+三个配套工具：`list_jobs`（看还有谁在跑）、`job_output`（按 id 读全文，带 `offset`/`limit` 分段读）、`stop_job`（跑偏了掐掉）。作业输出上限 20k 字符，注入会话时再截到 1200 字（`renderJobEvent`），细节留在作业里按需取。
+
+收尾那一分支最容易写错。写法是「模型这一轮没要工具 → 看手上还有没有我的作业」：`myJobs` 只记本次运行起的作业（`onSettled` 时按 id 过滤，别的运行串不进来），`settled` 记已结束但还没消费的结果。**两个都要看**——作业可能在模型还没说完话时就结束了，只判断「还有没有在跑的」会把这条结果漏掉，然后模型对着一个它从没见过的结果收尾。真结束不了就对用户说一句「仍在运行：job_x」，作业继续在后台跑。
 
 ## 第三章 同时来三件事
 
@@ -223,6 +246,9 @@ Agent 接的是真实文件和真实命令，这是它区别于聊天机器人�
 ```
 用户输入
   └─ CLI → router.post(event)
+       ├─ admit(event)          空文本 ignore / meta.mute observe / 其余放行
+       ├─ deliverToSubscribers  该 Thread 有 Worker 订阅 → 直投，不叫模型
+       │    └─ record()         进观测环，下一轮以概要出现在 Router 上下文里
        ├─ llm 形态：交给 RouterSession
        │    ├─ 入队（上一轮未结束则积压，下一轮合并）
        │    ├─ 调模型（带 dispatch_worker / list_tasks / read_task …）
@@ -237,7 +263,9 @@ Agent 接的是真实文件和真实命令，这是它区别于聊天机器人�
                       ├─ AbortController     登记，供 /cancel 与 Watchdog
                       ├─ worker.run()
                       │    └─ runAgent()     ReAct：想→调工具→看结果
-                      │         └─ permissions.check() → 工具执行
+                      │         ├─ permissions.check() → 工具执行
+                      │         └─ run_shell → jobs.start() 立即返回 Started
+                      │              └─ 作业结束 → 「后台作业结果」消息注入 → 继续循环
                       ├─ 成功：历史追加 user/assistant，sessions.save()
                       ├─ 失败：status=failed，result=错误文本
                       └─ 结束：llm 形态下结果作为 callback 事件回 RouterSession
@@ -271,6 +299,9 @@ Agent 接的是真实文件和真实命令，这是它区别于聊天机器人�
 | `stuckMs` / `abortMs` | 120s / 600s | `cli.ts` | 两分钟提醒、十分钟中止，给长任务留足余量 |
 | `maxActiveThreads` | 5（CLI 6） | `router.ts` | 人的注意力上限，不是性能限制 |
 | `routerMaxSteps` | 6 | `router-session.ts` | 正常一轮 1–2 次调用，给多步派活留余量 |
+| 作业输出上限 | 20000 字符 | `jobs.ts` | 够长命令跑完，又不至于一次读回整份构建日志 |
+| `renderJobEvent` 截断 | 1200 字符 | `jobs.ts` | 注入会话只带概要，细节用 `job_output` 分段取 |
+| `jobWaitMs` | 10 分钟 | `agent.ts` | 模型让出前台等结果的上限，到点先收尾、作业继续跑 |
 | `CALLBACK_CLIP` | 1200 字符 | `router-session.ts` | 回调结果太长时只给摘要，细节用 `read_task` 取 |
 | SSE 心跳 | 15s | `server.ts` | 低于常见代理的 60s 空闲断连阈值 |
 

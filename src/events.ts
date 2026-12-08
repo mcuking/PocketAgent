@@ -15,7 +15,15 @@ export type ProgramFilter = (event: AgentEvent) => boolean;
 /** 语义层过滤器：需要模型判断意图（异步、较慢） */
 export type SemanticFilter = (event: AgentEvent) => Promise<boolean>;
 
-interface Subscription {
+/**
+ * 程序层准入结论，对应文章的 Fast Path / Slow Path：
+ *  - admit   进入后续流程（有订阅者直投，没有就交模型）
+ *  - observe 只记进观测环，不投递、不唤醒模型（例如自己被抄送的群消息）
+ *  - ignore  确定是噪音，直接丢弃
+ */
+export type Admission = "admit" | "observe" | "ignore";
+
+export interface Subscription {
   id: string;
   /** 该订阅关心哪个 thread（缺省则监听全部） */
   threadId?: string;
@@ -37,6 +45,16 @@ export class EventBus {
     return () => {
       this.subscriptions = this.subscriptions.filter((s) => s.id !== sub.id);
     };
+  }
+
+  /** 某个 Thread 上已有的订阅（多对多：同一 Thread 可被多个订阅者关心） */
+  subscriptionsFor(threadId?: string): Subscription[] {
+    if (!threadId) return [];
+    return this.subscriptions.filter((s) => !s.threadId || s.threadId === threadId);
+  }
+
+  get size(): number {
+    return this.subscriptions.length;
   }
 
   /** 分发一条事件：先程序层过滤，命中再决定是否要过语义层 */

@@ -18,7 +18,7 @@
  *  - 同一会话内串行：否则两个任务同时读写同一份历史，上下文会互相污染。
  */
 
-import { EventBus, createEvent } from "./events.js";
+import { EventBus, createEvent, type Admission } from "./events.js";
 import type { AgentEvent, Task } from "./types.js";
 import type { ChatMessage, LLM } from "./llm.js";
 import type { RunOptions, WorkerHandle } from "./worker.js";
@@ -28,6 +28,8 @@ import type { TaskStore } from "./tasks.js";
 import { planTasks, type PlannerMode, type TaskPlan } from "./planner.js";
 import { compactHistory, DEFAULT_BUDGET, type ContextBudget } from "./context.js";
 import { RouterSession, type RouterTurnInfo } from "./router-session.js";
+import type { ObservedEvent } from "./router-session.js";
+import { JobManager, renderJobEvent } from "./jobs.js";
 
 /** program = 程序分发（默认，兼容脚本）；llm = 常驻模型调度会话 */
 export type RouterMode = "program" | "llm";
@@ -63,6 +65,11 @@ export interface RouterOptions {
   onRouterError?: (err: Error) => void;
   /** 每一轮调度结束（无论是否说话），UI 用来收尾提示符 */
   onRouterTurn?: (info: RouterTurnInfo) => void;
+  /**
+   * 程序层准入（Fast Path）。默认规则：空文本丢弃、meta.mute 只记录、
+   * 其余进入语义层。要做来源白名单/群组范围就在这里覆盖。
+   */
+  admit?: (event: AgentEvent) => Admission;
 }
 
 export interface CompactInfo {
@@ -94,6 +101,8 @@ export interface PlanSubmitResult {
 
 export class Router {
   readonly eventBus = new EventBus();
+  /** 后台作业：Router 与 Worker 共用，全双工的执行底座 */
+  readonly jobs = new JobManager();
   private llm: LLM;
   private longTerm: LongTermMemory;
   private working: WorkingMemory;
@@ -114,6 +123,11 @@ export class Router {
   private routerSession?: RouterSession;
   /** llm 模式下自动分配的会话序号 */
   private autoThreadSeq = 0;
+  /** 事件观测环：直通给 Worker 的事件 Router 也留一份，用于 read_events */
+  private observed: ObservedEvent[] = [];
+  /** 会话还没建起来时先攒着，建好后一次交给它 */
+  private pendingBypassed: ObservedEvent[] = [];
+  private admit: (event: AgentEvent) => Admission;
 
   private tasks = new Map<string, Task>();
   /** 每个任务的中止控制器（Watchdog 硬超时用） */
@@ -130,6 +144,8 @@ export class Router {
   private listeners = new Set<TaskListener>();
   private groups = new Map<string, TaskGroup>();
   private groupSeq = 0;
+  /** threadId -> 取消订阅（Worker 起来就订阅，会话收敛就退订） */
+  private subs = new Map<string, () => void>();
 
   constructor(opts: RouterOptions) {
     this.llm = opts.llm;
@@ -151,6 +167,18 @@ export class Router {
     this.onRouterError = opts.onRouterError;
     this.onRouterTurn = opts.onRouterTurn;
     this.interrupted = opts.tasks?.loadInterrupted() ?? [];
+    this.admit = opts.admit ?? defaultAdmission;
+
+    // Router 自己起的后台命令（owner=router）跑完后作为事件回到调度会话；
+    // Worker 内部的命令由它自己的循环等结果，不往 Router 这里搅。
+    this.jobs.onSettled((job) => {
+      if (job.owner !== "router" || this.mode !== "llm") return;
+      this.ensureRouterSession().offer(
+        createEvent("callback", renderJobEvent(job), {
+          meta: { jobId: job.id, status: job.status },
+        }),
+      );
+    });
   }
 
   setPlannerMode(mode: PlannerMode): void {
@@ -165,7 +193,11 @@ export class Router {
   /** 运行时切换分发形态；切回 program 时关掉常驻会话，避免它继续接管回调 */
   setMode(mode: RouterMode): void {
     this.mode = mode;
-    if (mode === "program") this.routerSession = undefined;
+    if (mode === "program") {
+      this.routerSession = undefined;
+      for (const off of this.subs.values()) off();
+      this.subs.clear();
+    }
   }
 
   /** 运行时补齐下发参数（CLI 先建 Router、后建权限与工具，只能后挂） */
@@ -238,25 +270,84 @@ export class Router {
   }
 
   /**
-   * 事件入口（llm 形态的主路径）。
+   * 事件入口（llm 形态的主路径），对应文章的 Fast Path / Slow Path：
    *
-   * 程序层先过一道快路径：某会话已经有任务在跑时，属于它的后续事件直接排进该会话，
-   * 不再唤醒 Router——这是文章里的「订阅直通」，省钱且不会因为模型误判而走错地方。
-   * 其余事件交给常驻会话判断。
+   *  程序层准入（零成本）→ 丢弃 / 仅记录 / 进候选
+   *  候选事件先找订阅者：已订阅该 Thread 的 Worker 由程序直投（Fast Path）
+   *  没有订阅者才唤醒 Router（Slow Path）
+   *
+   * 直通不唤醒 Router，但事件会留在观测环里，下一轮以概要出现——
+   * 这是文章对「绕开 Router 会丢全局状态」那一处批评的补丁。
    */
   post(event: AgentEvent): void {
+    const admission = this.admit(event);
+    if (admission === "ignore") return;
+
     if (this.mode !== "llm") {
+      if (admission === "observe") {
+        this.record(event, 0);
+        return;
+      }
       void this.ingest(event).catch(() => {});
       return;
     }
-    const threadId = event.threadId;
-    if (threadId && event.source === "user" && this.hasActiveTask(threadId)) {
-      const prevId = this.lastTaskIdOf(threadId);
-      // 订阅直通：后续事件直接排进该会话，不唤醒 Router（省一次模型调用，也不会被误判成新任务）
-      this.submit(event.text, threadId, (prevId && this.taskOpts.get(prevId)) || this.agentDefaults);
-      return;
-    }
+
+    const delivered = admission === "observe" ? 0 : this.deliverToSubscribers(event);
+    this.record(event, delivered);
+    if (delivered > 0) return; // Fast Path：程序已经送到，不再花一次模型调用
+    if (admission === "observe") return; // 只记录，不打扰模型
     this.ensureRouterSession().offer(event);
+  }
+
+  /**
+   * 订阅：某个 Thread 有 Worker 在跑时，把它后续的事件交给程序直投。
+   * 返回取消函数。同一个 Thread 允许多个订阅（多对多），也允许一个订阅关心多个 Thread。
+   */
+  subscribeThread(
+    threadId: string,
+    deliver: (event: AgentEvent) => void | Promise<void>,
+    id = `sub_${threadId}_${Math.random().toString(36).slice(2, 6)}`,
+  ): () => void {
+    return this.eventBus.subscribe({ id, threadId, deliver });
+  }
+
+  /** 把事件交给订阅者；返回实际投递了几个（0 = 没人订阅，需要 Router 判断） */
+  private deliverToSubscribers(event: AgentEvent): number {
+    const subs = this.eventBus.subscriptionsFor(event.threadId);
+    if (subs.length === 0) return 0;
+    for (const sub of subs) {
+      try {
+        const out = sub.deliver(event);
+        if (out && typeof (out as Promise<void>).catch === "function") {
+          (out as Promise<void>).catch(() => {});
+        }
+      } catch {
+        // 单个订阅者出错不能挡住其它订阅者
+      }
+    }
+    return subs.length;
+  }
+
+  /** 记一条观测：Router 即使没参与判断，也知道发生过什么 */
+  private record(event: AgentEvent, deliveredTo: number): void {
+    const item: ObservedEvent = {
+      id: event.id,
+      source: event.source,
+      text: event.text,
+      threadId: event.threadId,
+      at: event.createdAt,
+      deliveredTo,
+    };
+    this.observed.push(item);
+    if (this.observed.length > 200) this.observed.splice(0, this.observed.length - 200);
+    if (deliveredTo === 0) return;
+    if (this.routerSession) this.routerSession.noteBypassed(event, deliveredTo);
+    else this.pendingBypassed.push(item);
+  }
+
+  /** 最近观测到的直通事件（RouterSession 的 read_events 用） */
+  private recentEvents(limit: number): ObservedEvent[] {
+    return this.observed.filter((e) => e.deliveredTo > 0).slice(-limit);
   }
 
   /** 某个会话最近一个任务（直通时沿用它的下发参数） */
@@ -276,11 +367,19 @@ export class Router {
   /** 懒创建常驻会话：program 形态下永远不会被创建 */
   private ensureRouterSession(): RouterSession {
     if (!this.routerSession) {
+      const toolContext = this.agentDefaults.toolContext;
+      const registry = this.agentDefaults.registry;
       this.routerSession = new RouterSession({
         llm: this.llm,
         sessions: this.sessions,
         contextBudget: this.contextBudget,
         maxSteps: this.routerMaxSteps,
+        jobs: this.jobs,
+        tools:
+          registry && toolContext
+            ? { registry, context: toolContext, permissions: this.agentDefaults.permissions }
+            : undefined,
+        recentEvents: (limit) => this.recentEvents(limit),
         reply: (text) =>
           this.onReply?.(text, this.lastTurnInfo ?? { batch: 1, steps: 0, dispatched: [], replied: true }),
         dispatch: (goal, threadId) => this.dispatchFromRouter(goal, threadId),
@@ -294,6 +393,15 @@ export class Router {
         },
         onError: (err) => this.onRouterError?.(err),
       });
+      for (const item of this.pendingBypassed.splice(0, this.pendingBypassed.length)) {
+        this.routerSession.noteBypassed(
+          createEvent((item.source as AgentEvent["source"]) ?? "user", item.text, {
+            threadId: item.threadId,
+            createdAt: item.at,
+          }),
+          item.deliveredTo,
+        );
+      }
     }
     return this.routerSession;
   }
@@ -520,6 +628,8 @@ export class Router {
 
     this.workerBusy.add(worker.id);
     this.threadBusy.add(task.threadId);
+    // Worker 开始干活就订阅这个 Thread：后续事件由程序直投，不再经 Router 转发
+    this.ensureThreadSubscription(task.threadId);
     task.status = "running";
     task.workerId = worker.id;
     task.updatedAt = Date.now();
@@ -532,7 +642,14 @@ export class Router {
     this.aborts.set(task.id, controller);
 
     // 记忆摘要每次现取：长期记忆可能在两轮之间变了
-    const runOpts: RunOptions = { ...this.agentDefaults, ...opts, history, signal: controller.signal };
+    const runOpts: RunOptions = {
+      ...this.agentDefaults,
+      ...opts,
+      history,
+      signal: controller.signal,
+      // 全双工：Worker 的 run_shell 走后台作业，命令跑着的同时还能继续读文件/思考
+      jobs: this.jobs,
+    };
     if (!runOpts.notes && this.notesProvider) {
       try {
         runOpts.notes = await this.notesProvider();
@@ -620,6 +737,30 @@ export class Router {
   private maybeConvergeThread(threadId: string): void {
     if (this.hasActiveTask(threadId)) return;
     this.working.clearThread(threadId);
+    // 没有在跑的活了就退订：Thread 空着时不该继续直投（否则新话题会被当成跟进）
+    const off = this.subs.get(threadId);
+    if (off) {
+      off();
+      this.subs.delete(threadId);
+    }
+  }
+
+  /** 懒订阅：同一 Thread 只建一条订阅，重复调用无副作用 */
+  private ensureThreadSubscription(threadId: string): void {
+    if (this.mode !== "llm" || this.subs.has(threadId)) return;
+    const off = this.subscribeThread(
+      threadId,
+      (event) => {
+        const prevId = this.lastTaskIdOf(threadId);
+        this.submit(
+          event.text,
+          threadId,
+          (prevId && this.taskOpts.get(prevId)) || this.agentDefaults,
+        );
+      },
+      `sub_${threadId}`,
+    );
+    this.subs.set(threadId, off);
   }
 
   getTask(id: string): Task | undefined {
@@ -651,4 +792,14 @@ function indent(text: string, prefix = "   "): string {
     .split("\n")
     .map((line) => (line.trim() ? prefix + line : line))
     .join("\n");
+}
+
+/**
+ * 默认程序层准入。文章里这一层是用来挡掉大部分噪音的确定性规则，
+ * 与「语义层」互补：这里只回答「值不值得往下走」，不做任何语义判断。
+ */
+function defaultAdmission(event: AgentEvent): Admission {
+  if (!event.text?.trim()) return "ignore";
+  if (event.meta?.mute === true) return "observe";
+  return "admit";
 }
