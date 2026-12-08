@@ -20,6 +20,7 @@ import type { LongTermMemory, WorkingMemory } from "./memory.js";
 import type { SessionStore } from "./sessions.js";
 import type { TaskStore } from "./tasks.js";
 import { planTasks, type PlannerMode, type TaskPlan } from "./planner.js";
+import { compactHistory, DEFAULT_BUDGET, type ContextBudget } from "./context.js";
 
 export interface RouterOptions {
   llm: LLM;
@@ -36,6 +37,17 @@ export interface RouterOptions {
   tasks?: TaskStore;
   /** 任务拆分策略，默认启发式（零成本） */
   plannerMode?: PlannerMode;
+  /** 上下文预算；传 false 关闭压缩（长会话会一直长下去） */
+  contextBudget?: ContextBudget | false;
+  /** 上下文被压缩时通知（UI 用来提示「历史已压成摘要」） */
+  onCompact?: (threadId: string, info: CompactInfo) => void;
+}
+
+export interface CompactInfo {
+  /** 被移出内联的原始条数 */
+  dropped: number;
+  /** 是否生成了摘要（false = 模型不可用时退化成截断） */
+  summarized: boolean;
 }
 
 /** 任务状态变化通知（供 CLI/UI 呈现） */
@@ -66,6 +78,8 @@ export class Router {
   private workers: WorkerHandle[];
   private maxActiveThreads: number;
   private agentDefaults: Omit<RunOptions, "onDelta" | "onToolEvent" | "history">;
+  private contextBudget: ContextBudget | false;
+  private onCompact?: (threadId: string, info: CompactInfo) => void;
   private sessions?: SessionStore;
   private taskStore?: TaskStore;
   private plannerMode: PlannerMode;
@@ -96,6 +110,9 @@ export class Router {
     this.sessions = opts.sessions;
     this.taskStore = opts.tasks;
     this.plannerMode = opts.plannerMode ?? "heuristic";
+    // 默认开启：未超预算时零成本（不调模型），超了才有动作
+    this.contextBudget = opts.contextBudget === false ? false : (opts.contextBudget ?? DEFAULT_BUDGET);
+    this.onCompact = opts.onCompact;
     this.interrupted = opts.tasks?.loadInterrupted() ?? [];
   }
 
@@ -163,6 +180,24 @@ export class Router {
       this.histories.set(threadId, history);
     }
     return history;
+  }
+
+  /**
+   * 取会话历史，必要时压成摘要。返回的就是 Worker 要用的那条上下文，
+   * 同时把结果回写内存与磁盘，避免下个任务重复摘一遍。
+   */
+  private async compactThread(threadId: string, persist = true): Promise<ChatMessage[]> {
+    const history = this.historyFor(threadId);
+    if (this.contextBudget === false) return history;
+
+    const result = await compactHistory(history, this.llm, this.contextBudget);
+    if (!result.compacted) return history;
+
+    this.histories.set(threadId, result.messages);
+    // 子任务会话是内部切片，不落盘，免得污染 /sessions 列表
+    if (persist) this.sessions?.save(threadId, result.messages);
+    this.onCompact?.(threadId, { dropped: result.dropped, summarized: result.summarized });
+    return result.messages;
   }
 
   /** 读取某个会话的历史副本（CLI /resume 用） */
@@ -311,7 +346,9 @@ export class Router {
     task.updatedAt = Date.now();
     this.emit(task);
 
-    const history = this.historyFor(task.threadId);
+    // 超预算才动手压缩：把早已聊完的部分压成摘要内联回来，
+    // 而不是像以前那样 slice(-24) 静默丢掉用户的早期约定
+    const history = await this.compactThread(task.threadId, !task.hidden);
     const controller = new AbortController();
     this.aborts.set(task.id, controller);
 
@@ -326,10 +363,11 @@ export class Router {
 
       history.push({ role: "user", content: task.goal });
       history.push({ role: "assistant", content: task.result });
-      const trimmed = history.slice(-24);
-      this.histories.set(task.threadId, trimmed);
+      // 不再按条数截断：体积控制交给下一次任务开始前的 compactThread，
+      // 这里存完整历史，压缩产生的摘要才能稳定复用（不至于每次重写）
+      this.histories.set(task.threadId, history);
       // 子任务会话只是并行执行的内部切片，不落盘，避免污染 /sessions 列表
-      if (!task.hidden) this.sessions?.save(task.threadId, trimmed);
+      if (!task.hidden) this.sessions?.save(task.threadId, history);
     } catch (err) {
       task.status = "failed";
       task.result = err instanceof Error ? err.message : String(err);
@@ -367,9 +405,9 @@ export class Router {
     const parentHistory = this.historyFor(group.parentThread);
     parentHistory.push({ role: "user", content: group.sourceText });
     parentHistory.push({ role: "assistant", content: aggregated });
-    const trimmed = parentHistory.slice(-24);
-    this.histories.set(group.parentThread, trimmed);
-    this.sessions?.save(group.parentThread, trimmed);
+    // 体积控制统一交给下一次任务开始前的 compactThread，这里不再按条数硬截
+    this.histories.set(group.parentThread, parentHistory);
+    this.sessions?.save(group.parentThread, parentHistory);
 
     // 合成一个"聚合任务"事件，让 UI 只需处理一种形状
     const summary: Task = {

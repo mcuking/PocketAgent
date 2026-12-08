@@ -45,7 +45,7 @@ Super-agent 的定义是：**打破 Agent 与单次手动会话的绑定，成�
 | 特性 | 实现 |
 |---|---|
 | **统一性** | 一个常驻 Router 承接所有入口（终端 / HTTP / webhook），无 per-session 绑定 |
-| **连续性** | 长期记忆让上下文跨会话存续 |
+| **连续性** | 长期记忆跨会话存续；会话内超长时自动压成摘要，不会聊着聊着失忆或爆窗口 |
 | **机动性** | 异步工具（`start`/`stop`）解耦前台响应与后台执行；`serve` 模式让手机/脚本也能投任务 |
 | **统筹性** | 多任务并行推进、互不干扰，活跃会话上限（默认 5，对应「人只能同时跟进 3~5 个会话」） |
 | **主动性** | Watchdog 主动盯进度，定时器/回调可自动触发新事件 |
@@ -155,6 +155,14 @@ default › 已创建 notes/todo.md，三条待办分别是……
 
 `/retry 1` 接着干，`/cancel` 随时中止。没重跑的中断项会一直留在快照里，不会因为退了一次就无声消失。
 
+**聊久了不会失忆，也不会爆窗口**：上下文按体积（默认 24000 字符）判断，超了就请模型把早已聊完的那段压成摘要内联回来，最近的原文照旧保留：
+
+```
+notice 的早期对话共 68 条已压成摘要，上下文继续可用
+```
+
+压完的历史立刻落盘，重启不会重复摘一遍；摘要恒为一条（下次压缩时连同旧摘要一起重写），不会越滚越长。模型不可用时退化成保守截断，绝不让压缩把任务搞挂。
+
 多会话是这套架构的核心：在一个会话里提问后立刻 `/new` 切走，原会话的 Worker 仍在后台推进，跑完会提示 `↩ [会话名] 已完成，/use <名> 查看`，互不干扰。
 
 **一句话里有多件事**：Router 会先判断要不要拆。像「查一下明天天气，另外帮我写个周报模板」会拆成两个任务并发跑，结果按序号聚合回同一条回答：
@@ -186,7 +194,7 @@ default › ⏰ [default] 提醒：起来喝口水
 
 ```bash
 pnpm typecheck        # 类型检查
-pnpm test             # 69 个单测（事件/记忆/Router/工具/权限/沙箱/定时/规划/会话/监听/恢复/HTTP 入口）
+pnpm test             # 84 个单测（事件/记忆/Router/工具/权限/沙箱/定时/规划/会话/监听/恢复/压缩/HTTP）
 pnpm build            # 只编译到 dist/
 pnpm demo             # 无人交互的 mock 闭环（不读 .env，不花钱）
 ```
@@ -234,6 +242,7 @@ curl -X POST localhost:4318/webhook/ci -d "构建失败了，帮我看看"
 | --- | --- |
 | `POST /ingest` | 投递任务；可用 `thread` / `threadId` / `channel` 指定会话 |
 | `POST /webhook/:thread` | 外部事件入口，纯文本或 JSON 都收（认 `text`/`message`/`body`/`title`，也认 `{issue:{title,body}}` 这类嵌套） |
+| `POST /retry` | `{"index":1}` 重跑上次没跑完的任务（无人值守下的 `/retry`） |
 | `GET /events` | SSE 任务状态流，带 15s 心跳 |
 | `GET /tasks` | 任务列表 + 上次中断待恢复的 |
 | `GET /health` | 探活，不受口令限制 |
@@ -303,6 +312,7 @@ src/
   router.ts     # 常驻路由中枢（并发调度 + 会话聚合）
   planner.ts    # 任务拆分（启发式 + 可选模型规划）
   sessions.ts   # 会话落盘（~/.pocketagent/sessions/）
+  context.ts    # 上下文压缩（超预算压成摘要内联，幂等）
   scheduler.ts  # 定时触发（主动性：一次性 + 每天重复）
   tasks.ts      # 任务快照（崩溃后标 interrupted，可重跑）
   watcher.ts    # 文件变化监听（主动性：等某件事发生）
@@ -326,7 +336,9 @@ test/
   planner.test.ts   # 17 例：任务拆分 / 并发与串行 / 会话落盘
   watcher.test.ts   # 4 例：文件监听 / 去抖 / 取消
   tasks.test.ts     # 10 例：任务快照 / 中断恢复 / 中止 / Watchdog 硬超时
-  server.test.ts    # 9 例：HTTP 投递 / webhook / 口令 / SSE 事件流
+  server.test.ts    # 11 例：HTTP 投递 / webhook / 口令 / 重跑 / SSE
+  context.test.ts   # 12 例：体积估算 / 摘要幂等 / 失败退化 / Router 接入
+  compact-live.test.ts  # 1 例真实模型压缩验收（无 key 时跳过）
 ```
 
 ## 技术栈

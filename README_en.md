@@ -1,14 +1,18 @@
 # PocketAgent
 
 A personal assistant agent built on the **Super-agent pattern**: a persistent
-Router that coordinates multiple isolated Workers, with event-driven dispatch,
-an async ReAct loop, and separation of long-term vs. working memory.
+**Router** coordinating multiple isolated **Workers**, with event-driven
+dispatch, an async ReAct loop, and long-term vs. working memory kept separate.
+
+The point of a Super-agent is to break the agent out of a single manual session:
+it should stay continuous across sessions, advance several tasks at once without
+stepping on itself, and pick up where it left off.
 
 ## Architecture
 
 ```
             ┌─────────────────────────────────────────────┐
-            │                 Router (常驻)                │
+            │                 Router (persistent)          │
             │  unified intake · global coordination        │
             │  dispatches tasks · caps active threads      │
             └───────────────┬─────────────────────────────┘
@@ -23,36 +27,133 @@ an async ReAct loop, and separation of long-term vs. working memory.
    long-term memory  ·  working memory  ·  Watchdog (supervision)
 ```
 
-### Layer-by-layer (matching the Super-agent breakdown)
+### Layer by layer
 
-1. **Front-end interaction & control** — everything funnels into `Router.ingest()`.
+1. **Front-end interaction** — every surface (terminal, HTTP, webhook) funnels
+   into one persistent `Router`; nothing is bound to a single session.
 2. **Event dispatch** — `EventBus` applies a two-tier filter (program fast-path
    + semantic slow-path) before routing to the owning thread.
-3. **Router & Workers** — `Router` turns intent into `Task`s and hands them to
-   free `ReActWorker`s; multiple workers run concurrently and independently.
-4. **Long/short-term memory** — `LongTermMemory` (stable facts) + `WorkingMemory`
-   (per-thread transient state, cleared on convergence).
-5. **Proactive trigger & runtime** — `Watchdog` supervises task progress and
-   flags stuck tasks, ready for auto-recovery.
+3. **Routing & execution** — `Router` turns intent into `Task`s and hands them to
+   free `ReActWorker`s. Different threads run in parallel; the same thread is
+   serialized so two tasks never mutate one history at once.
+4. **Memory** — `LongTermMemory` holds stable facts across sessions,
+   `WorkingMemory` holds per-thread transient state. When a thread grows past its
+   character budget, older turns are summarized inline instead of being dropped.
+5. **Proactive trigger & runtime** — `Watchdog` escalates from "no progress"
+   notice to a hard abort; schedulers and file watchers can start work on their
+   own. Task snapshots survive a crash, so nothing in flight is silently lost.
 
 ## Quick start
 
 ```bash
-npm install
-npm run typecheck
-npm test
-npm run build && node dist/demo.js
+pnpm install
+pnpm typecheck
+pnpm test
+pnpm start            # interactive terminal
 ```
 
-The demo uses a mock LLM so it runs without an API key. To wire the real
-DeepSeek backend, construct `DeepSeekLLM` with your key and pass it to `Router`.
+The demo and the no-key path use a mock LLM, so everything above runs without an
+API key. For the real backend set `DEEPSEEK_API_KEY`, `DEEPSEEK_BASE_URL`
+and `DEEPSEEK_MODEL` (see `.env.example`); `src/llm.ts` speaks the
+OpenAI-compatible protocol over native `fetch`.
+
+### CLI commands
+
+| Command | Purpose |
+| --- | --- |
+| `/new [name]` | Create and switch to a thread |
+| `/use <name>` | Switch thread (keeps its history) |
+| `/threads` | List live threads |
+| `/sessions` / `/resume <name>` | List on-disk history / resume one after a restart |
+| `/planner [mode]` | Show or set task splitting (`off`/`heuristic`/`llm`) |
+| `/perm` | Show the current permission policy |
+| `/remind 10m X` | One-off or daily reminder (`10m`, `2h`, `13:30`, `每天 9:00`) |
+| `/reminders` / `/unremind 1` | List / cancel reminders |
+| `/watch <path>` | Notify when a file or directory changes |
+| `/watches` / `/unwatch 1` | List / cancel watches |
+| `/tasks` | Task list, including unfinished ones from last run |
+| `/retry 1` | Re-run an interrupted task |
+| `/cancel [n]` | Abort a running task |
+| `/exit` | Exit (waits for in-flight tasks) |
+
+### Crash safety
+
+In-flight tasks are snapshotted to `~/.pocketagent/tasks.json`. After a hard kill
+the next start says so:
+
+```
+⚠ 1 task from last run did not finish:
+   1. [default] count ts files under src
+  /retry <n> to resume, /tasks to see all
+```
+
+A task you never retried stays in the snapshot — it does not disappear just
+because you quit once.
+
+## HTTP entry: `pocketagent serve`
+
+The terminal is only one entry point. The same Router, workers, memory and
+permissions can be driven over HTTP, so no client needs its own agent logic:
+
+```bash
+POCKETAGENT_TOKEN=some-secret pnpm exec pocketagent serve --port 4318
+```
+
+| Endpoint | Purpose |
+| --- | --- |
+| `POST /ingest` | Submit work; returns 202 with task ids immediately (does not block) |
+| `POST /webhook/:thread` | External events (IM, CI, scripts); accepts plain text or JSON |
+| `POST /retry` | `{"index":1}` re-runs an interrupted task |
+| `GET /events` | SSE stream of task transitions, 15s keep-alive |
+| `GET /tasks` / `GET /threads` | Task and thread state |
+| `GET /health` | Liveness probe, no token required |
+
+Two deliberate choices:
+
+- **Headless is stricter by default.** With no terminal to prompt, `ask`-level
+  tools resolve to deny; allow them explicitly in `config.json` if you want
+  unattended file or shell access. Every decision lands in `audit.jsonl`.
+- **SSE, not WebSocket.** Only server-to-client status push is needed here, and
+  SSE is built into Node. Bidirectional streaming can be added when a real use
+  case shows up.
 
 ## Design notes
 
-- **Unity** — one persistent Router, no per-session binding.
-- **Continuity** — context survives across sessions via long-term memory.
-- **Mobility** — async tools (`start()`/`stop()`) decouple foreground response
-  from background execution.
-- **Coordination** — multiple tasks advance in parallel without interference.
-- **Proactivity** — Watchdog supervises progress; timers/callbacks can trigger
-  new events.
+- **Unity** — one persistent Router serves every surface; no per-session binding.
+- **Continuity** — long-term memory persists across sessions, and long threads are
+  compacted into an inline summary instead of losing early context or blowing the
+  window.
+- **Mobility** — async tools (`start()`/`stop()`) decouple the foreground reply
+  from background execution; `serve` lets a phone or a script submit work.
+- **Coordination** — parallel threads, serialized within a thread, capped number
+  of active threads.
+- **Proactivity** — Watchdog escalation, scheduled reminders, file watching, and
+  crash recovery that asks you what to do next.
+
+## Layout
+
+```
+src/
+  types.ts      # shared vocabulary (events/tasks/tools)
+  events.ts     # EventBus + two-tier filter
+  config.ts     # config, state dir, path sandboxing
+  permissions.ts# allow/ask/deny, command blacklist, audit log
+  router.ts     # persistent router (concurrency + aggregation)
+  planner.ts    # task splitting (heuristic + optional model planning)
+  sessions.ts   # thread history on disk
+  context.ts    # context compaction (summary inline, idempotent)
+  scheduler.ts  # timers (one-off + daily)
+  tasks.ts      # task snapshots for interrupted recovery
+  watcher.ts    # file watchers
+  worker.ts     # isolated ReActWorker
+  agent.ts      # ReAct loop with tool calls and approvals
+  memory.ts     # long/short-term memory with file persistence
+  llm.ts        # DeepSeek (OpenAI-compatible, streaming tool calls)
+  tools.ts      # tool registry: files, dirs, shell, memory
+  watchdog.ts   # supervision loop
+  server.ts     # HTTP entry (ingest, SSE, webhooks, retry)
+  serve.ts      # `pocketagent serve` headless mode
+  cli.ts        # interactive terminal
+docs/
+  ROADMAP.md    # P0..P6 plan and completion notes
+```
