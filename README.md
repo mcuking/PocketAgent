@@ -107,6 +107,16 @@ DEEPSEEK_BASE_URL=https://api.deepseek.com/v1
 DEEPSEEK_MODEL=deepseek-chat
 ```
 
+**`pnpm demo:real` 会自动加载项目根目录的 `.env`**（`node --env-file-if-exists=.env`），所以把上面三行写进 `.env` 后直接跑即可，不必每次 `export`。`.env` 已在 `.gitignore` 中，不会进版本库。
+
+若使用 ClawHive 内置的本地模型代理（`http://127.0.0.1:61057/v1`，模型如 `DeepSeek-V4-1-Flash`），可一键生成 `.env`：
+
+```bash
+bash scripts/sync-proxy-env.sh   # 需在 ClawHive 环境中执行，读 CLAWHIVE_APP_PROXY_TOKEN
+```
+
+> 本地代理只在 ClawHive 应用运行期间可用；若应用重启后 token 失效，重跑一次上面的脚本即可。
+
 然后跑真实闭环（两个会话并发、各自独立产出）：
 
 ```bash
