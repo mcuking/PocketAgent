@@ -15,6 +15,7 @@ import type { ChatMessage, LLM, OpenAITool, ToolCall } from "./llm.js";
 import type { PermissionManager } from "./permissions.js";
 import type { ToolContext, ToolRegistry } from "./tools.js";
 import { renderJobEvent, type JobInfo, type JobManager } from "./jobs.js";
+import { GUIDANCE_HEADER, type GuidanceQueue } from "./guidance.js";
 
 export type ToolPhase = "request" | "allowed" | "denied" | "done" | "error";
 
@@ -43,6 +44,13 @@ export interface AgentRunOptions {
   jobs?: JobManager;
   /** 等后台作业结果的上限；到点没结果就先收尾，避免任务永远挂着 */
   jobWaitMs?: number;
+  /**
+   * 中途指示队列。每一步开始前 drain 一次，把「纠偏/催办」作为一条 user
+   * 消息注入——不打断当前步，但抢在下一步决策之前生效。
+   */
+  guidance?: GuidanceQueue;
+  /** 谁在跑这次循环（Router 传任务 id）。后台作业靠它归属到具体任务 */
+  ownerId?: string;
 }
 
 export interface AgentDeps {
@@ -166,6 +174,11 @@ export async function runAgent(
   try {
     for (let step = 0; step < maxSteps; step++) {
       ensureAlive();
+      // 纠偏优先于继续乱试：这一步开始前先把监督者/用户的指示塞进上下文
+      const notes = opts.guidance?.drain() ?? [];
+      if (notes.length > 0) {
+        messages.push({ role: "user", content: `${GUIDANCE_HEADER}\n${notes.join("\n")}` });
+      }
       const response = llm.streamChat
         ? await llm.streamChat(messages, { tools }, onDelta)
         : await llm.chat!(messages, { tools });
@@ -204,7 +217,7 @@ export async function runAgent(
       for (const call of response.toolCalls) {
         ensureAlive();
         const before = new Set(jobs?.list().map((j) => j.id) ?? []);
-        const result = await executeToolCall(call, deps, emitTool, jobs);
+        const result = await executeToolCall(call, deps, emitTool, jobs, opts.ownerId);
         for (const job of jobs?.list() ?? []) {
           if (!before.has(job.id)) myJobs.add(job.id);
         }
@@ -231,6 +244,7 @@ async function executeToolCall(
   deps: AgentDeps,
   emit: (e: ToolEvent) => void,
   jobs?: JobManager,
+  ownerId?: string,
 ): Promise<string> {
   const name = call.function.name;
   if (jobs && (name === "job_output" || name === "list_jobs" || name === "stop_job")) {
@@ -268,7 +282,7 @@ async function executeToolCall(
   try {
     // 全双工：run_shell 改成 start()，立即返回，结果稍后作为新消息回来
     if (jobs && name === "run_shell") {
-      return startShellJob(args, deps.toolContext, jobs, emit);
+      return startShellJob(args, deps.toolContext, jobs, emit, ownerId);
     }
     const output = await spec.run(args, deps.toolContext);
     const clipped =
@@ -293,6 +307,7 @@ async function startShellJob(
   ctx: ToolContext,
   jobs: JobManager,
   emit: (e: ToolEvent) => void,
+  ownerId?: string,
 ): Promise<string> {
   const { resolveInsideWorkspace } = await import("./config.js");
   const command = typeof args.command === "string" ? args.command : "";
@@ -301,7 +316,11 @@ async function startShellJob(
     ctx.workspace,
     typeof args.cwd === "string" && args.cwd ? args.cwd : ".",
   );
-  const job = jobs.start(command, { cwd, owner: "worker", timeoutMs: ctx.commandTimeoutMs });
+  const job = jobs.start(command, {
+    cwd,
+    owner: ownerId ?? "worker",
+    timeoutMs: ctx.commandTimeoutMs,
+  });
   emit({ phase: "done", tool: "run_shell", summary: `后台启动 ${job.id}`, output: job.id });
   return [
     `已启动（Started）：${job.id}`,

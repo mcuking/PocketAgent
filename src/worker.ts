@@ -15,6 +15,7 @@ import type { PermissionManager } from "./permissions.js";
 import type { ToolContext, ToolRegistry } from "./tools.js";
 import { runAgent, type ToolEvent } from "./agent.js";
 import type { JobManager } from "./jobs.js";
+import type { GuidanceQueue } from "./guidance.js";
 
 export interface RunOptions {
   /** 流式增量回调；不传则一次性返回 */
@@ -34,6 +35,10 @@ export interface RunOptions {
   signal?: AbortSignal;
   /** 后台作业管理器；传了 run_shell 就变成异步 start()，会话不再被命令卡住 */
   jobs?: JobManager;
+  /** 中途指示：监督者/用户的纠偏在第 N 步之前注入 */
+  guidance?: GuidanceQueue;
+  /** 本轮的归属 id（Router 传任务 id），后台作业用它归属到具体任务 */
+  ownerId?: string;
 }
 
 export interface WorkerHandle {
@@ -79,6 +84,8 @@ export class ReActWorker implements WorkerHandle {
         notes: opts.notes,
         signal: opts.signal,
         jobs: opts.jobs,
+        guidance: opts.guidance,
+        ownerId: opts.ownerId,
       });
     } else {
       // 无工具：保持原有纯文本行为

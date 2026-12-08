@@ -30,6 +30,9 @@ import { compactHistory, DEFAULT_BUDGET, type ContextBudget } from "./context.js
 import { RouterSession, type RouterTurnInfo } from "./router-session.js";
 import type { ObservedEvent } from "./router-session.js";
 import { JobManager, renderJobEvent } from "./jobs.js";
+import { TaskTrace, type TraceEntry } from "./trace.js";
+import { GuidanceQueue } from "./guidance.js";
+import type { ToolEvent } from "./agent.js";
 
 /** program = 程序分发（默认，兼容脚本）；llm = 常驻模型调度会话 */
 export type RouterMode = "program" | "llm";
@@ -128,6 +131,10 @@ export class Router {
   /** 会话还没建起来时先攒着，建好后一次交给它 */
   private pendingBypassed: ObservedEvent[] = [];
   private admit: (event: AgentEvent) => Admission;
+  /** 每个任务的进展留痕：监督者靠它判断「有没有实质进展」 */
+  private traces = new Map<string, TaskTrace>();
+  /** 每个任务的立即指示通道：纠偏下一步生效，不排队等这一轮结束 */
+  private guidance = new Map<string, GuidanceQueue>();
 
   private tasks = new Map<string, Task>();
   /** 每个任务的中止控制器（Watchdog 硬超时用） */
@@ -385,7 +392,8 @@ export class Router {
         dispatch: (goal, threadId) => this.dispatchFromRouter(goal, threadId),
         listTasks: () => [...this.tasks.values()].filter((t) => !t.hidden),
         getTask: (id) => this.tasks.get(id),
-        steer: (id, note) => this.steerTask(id, note),
+        // 任务在跑 → 立即注入（下一步就看得到）；还在排队 → 排进队列，等轮到它
+        steer: (id, note) => this.guideTask(id, note) || this.steerTask(id, note),
         cancel: (id) => this.abortTask(id),
         onTurn: (info) => {
           this.lastTurnInfo = info;
@@ -437,6 +445,50 @@ export class Router {
       this.taskOpts.get(id) ?? this.agentDefaults,
     );
     return true;
+  }
+
+  /**
+   * 立即纠偏：不排新任务、不打断当前步，但下一次模型决策前一定看得到。
+   * 与 steerTask 的区别要立住——排队适合「又想到一件事」，注入适合
+   * 「你跑偏了/先别再试了」，后者等这一轮结束就太晚了。
+   */
+  guideTask(id: string, note: string): boolean {
+    const queue = this.guidance.get(id);
+    const task = this.tasks.get(id);
+    if (!queue || !task || task.status !== "running") return false;
+    queue.push(note);
+    this.traceFor(id).push({ kind: "note", name: "steer", summary: note });
+    return true;
+  }
+
+  /** 任务进展留痕（监督者与 read_task 取证用） */
+  getTrace(id: string, limit?: number): TraceEntry[] {
+    const trace = this.traces.get(id);
+    if (!trace) return [];
+    return limit ? trace.recent(limit) : trace.all();
+  }
+
+  /** 某个任务是否只是原地打转（程序可判的粗指标，供监督者参考） */
+  looksStuck(id: string): boolean {
+    return this.traces.get(id)?.looksRepetitive() ?? false;
+  }
+
+  /**
+   * 上次「实质进展」的时间。
+   * 注意不是「上次有动作」——反复重试同一条失败命令不算进展，
+   * 否则一个死循环会一直显得很忙，Watchdog 永远不响。
+   */
+  lastProgressAt(id: string): number {
+    return this.traces.get(id)?.lastProgressAt ?? 0;
+  }
+
+  private traceFor(id: string): TaskTrace {
+    let trace = this.traces.get(id);
+    if (!trace) {
+      trace = new TaskTrace();
+      this.traces.set(id, trace);
+    }
+    return trace;
   }
 
   /** 把任务结果作为 callback 事件送回常驻会话，由它决定是否向用户汇报 */
@@ -640,6 +692,9 @@ export class Router {
     const history = await this.compactThread(task.threadId, !task.hidden);
     const controller = new AbortController();
     this.aborts.set(task.id, controller);
+    const guidance = new GuidanceQueue();
+    this.guidance.set(task.id, guidance);
+    const trace = this.traceFor(task.id);
 
     // 记忆摘要每次现取：长期记忆可能在两轮之间变了
     const runOpts: RunOptions = {
@@ -649,6 +704,23 @@ export class Router {
       signal: controller.signal,
       // 全双工：Worker 的 run_shell 走后台作业，命令跑着的同时还能继续读文件/思考
       jobs: this.jobs,
+      // 纠偏立即注入，不必等这一轮结束
+      guidance,
+      ownerId: task.id,
+    };
+    // 留痕：把原回调包一层，既不改变外部行为，又让监督者拿到事实
+    const outerToolEvent = runOpts.onToolEvent;
+    runOpts.onToolEvent = (event: ToolEvent) => {
+      if (event.phase === "done" || event.phase === "error") {
+        trace.push({
+          kind: "tool",
+          name: event.tool,
+          summary: event.summary,
+          output: event.output,
+          failed: event.phase === "error",
+        });
+      }
+      outerToolEvent?.(event);
     };
     if (!runOpts.notes && this.notesProvider) {
       try {
@@ -678,6 +750,7 @@ export class Router {
       this.threadBusy.delete(task.threadId);
       this.aborts.delete(task.id);
       this.taskOpts.delete(task.id);
+      this.guidance.delete(task.id);
       this.emit(task);
       this.maybeConvergeThread(task.threadId);
       if (task.groupId) this.settleGroup(task);
