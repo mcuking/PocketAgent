@@ -24,8 +24,10 @@ export interface PocketConfig {
   permissions: Record<string, PermissionAction>;
   /** 单次任务里最多几轮工具调用，防止打转 */
   maxToolSteps: number;
-  /** 单条 shell 命令超时（毫秒） */
+  /** 同步 shell 工具调用的超时（毫秒）：模型在这一步里等结果，只能短 */
   commandTimeoutMs: number;
+  /** 后台作业的时间预算（毫秒）：命令转后台后可以跑很久，默认十分钟 */
+  jobTimeoutMs: number;
   /** 一句话多件事时是否拆分并发执行 */
   planner: PlannerSetting;
   /**
@@ -48,6 +50,7 @@ export const DEFAULT_CONFIG: PocketConfig = {
   },
   maxToolSteps: 12,
   commandTimeoutMs: 60_000,
+  jobTimeoutMs: 10 * 60_000,
   planner: "heuristic",
   router: "llm",
 };

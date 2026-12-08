@@ -513,24 +513,37 @@ export class Router {
    */
   private handOffJobs(task: Task): void {
     if (this.mode !== "llm") return;
+    const done: JobInfo[] = [];
     for (const job of this.jobs.list()) {
       if (job.owner !== task.id || job.consumed) continue;
       if (job.status === "running") {
         this.orphanJobs.set(job.id, { taskId: task.id, threadId: task.threadId });
       } else {
-        this.deliverJobResult(job, task.id, task.threadId);
+        done.push(job);
       }
     }
+    // 一次汇总成一条事件：三条结果分别投会把会话刷成三问三答
+    if (done.length) this.deliverJobResults(done, task.id, task.threadId);
   }
 
   /** 补投一条没人认领的作业结果，交回常驻会话决定怎么说 */
   private deliverJobResult(job: JobInfo, taskId: string, threadId?: string): void {
+    this.deliverJobResults([job], taskId, threadId);
+  }
+
+  private deliverJobResults(jobs: JobInfo[], taskId: string, threadId?: string): void {
     if (this.mode !== "llm") return;
+    for (const job of jobs) {
+      // 标记已认领：否则下一次 handOff 会重复投同一条
+      this.jobs.claim(job.id);
+    }
+    const body = jobs.map((job) => renderJobEvent(job)).join("\n\n");
     this.ensureRouterSession().offer(
-      createEvent("callback", `任务 ${taskId} 收尾时仍在跑的作业已结束\n${renderJobEvent(job)}`, {
-        threadId,
-        meta: { jobId: job.id, taskId, status: job.status },
-      }),
+      createEvent(
+        "callback",
+        `任务 ${taskId} 收尾时仍有作业在跑，现已结束（共 ${jobs.length} 个）：\n${body}`,
+        { threadId, meta: { jobIds: jobs.map((j) => j.id), taskId } },
+      ),
     );
   }
 

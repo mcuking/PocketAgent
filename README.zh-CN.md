@@ -207,7 +207,7 @@ default › ⏰ [default] 提醒：起来喝口水
 
 ```bash
 pnpm typecheck        # 类型检查
-pnpm test             # 129 个单测（事件/记忆/Router/工具/权限/沙箱/定时/规划/会话/监听/恢复/压缩/HTTP/调度会话/全双工与作业/模型化巡检）
+pnpm test             # 132 个单测（事件/记忆/Router/工具/权限/沙箱/定时/规划/会话/监听/恢复/压缩/HTTP/调度会话/全双工与作业/模型化巡检）
 pnpm build            # 只编译到 dist/
 pnpm demo             # 无人交互的 mock 闭环（不读 .env，不花钱）
 ```

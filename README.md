@@ -190,7 +190,7 @@ src/
 docs/
   ROADMAP.md    # P0..P7 plan and completion notes
   IMPLEMENTATION.md  # how it works, chapter by chapter (Chinese)
-test/           # 129 cases: events, memory, router, tools, permissions,
+test/           # 132 cases: events, memory, router, tools, permissions,
                 # planning, sessions, compaction, scheduling, watching,
                 # recovery, HTTP entry, background jobs, model watchdog
 ```

@@ -105,6 +105,9 @@ run_shell 是后台作业：调用后立刻返回 job id，命令在后台跑，
 - 派完活用一句短话告诉用户你在做什么，例如「好，我去查一下」。
 - 派完不等于交付：收到任务完成（来源=callback）必须把结论转述给用户，
   带上关键数字、路径或文件名；不要只说「已完成」，也不要让用户自己去猜。
+- 结果有事实（数字、退出码、输出）就直接转述。不要把同一件事再派一遍去
+  「验证」它的解释——那是重复劳动，用户要多等一倍时间。只有结论与已知事实
+  直接矛盾（例如说有输出但什么都没打印）时，才说明矛盾并问用户要不要重试。
 - 只有「还在跑、没有新信息」时才保持安静。
 - 用中文，简短具体，不要复述工具返回的原始内容，不要客套。
 
@@ -573,8 +576,15 @@ export class RouterSession {
         local.context.workspace,
         typeof args.cwd === "string" && args.cwd ? args.cwd : ".",
       );
-      const job = jobs.start(command, { cwd, owner: "router", timeoutMs: local.context.commandTimeoutMs });
-      return `已启动（Started）：${job.id}\n命令：${command}\n它正在后台跑，你先继续；结束时会有结果事件，细节用 job_output 取，跑偏了用 stop_job。`;
+      // Router 自己起的命令同样按作业预算算，不继承「同步工具调用」的 60s
+      const job = jobs.start(command, {
+        cwd,
+        owner: "router",
+        timeoutMs: local.context.jobTimeoutMs ?? local.context.commandTimeoutMs,
+      });
+      return `已启动（Started）：${job.id}\n命令：${command}\n它正在后台跑（时间预算 ${
+        Math.round((local.context.jobTimeoutMs ?? local.context.commandTimeoutMs) / 1000)
+      }s），你先继续；结束时会有结果事件，细节用 job_output 取，跑偏了用 stop_job。`;
     }
 
     let summary = `${name} ${JSON.stringify(args).slice(0, 80)}`;
