@@ -18,12 +18,17 @@ import path from "node:path";
 
 export type JobStatus = "running" | "done" | "failed" | "stopped";
 
+/** 后台作业的默认时间预算。与「同步工具调用等人」的上限是两件事，别混用 */
+export const DEFAULT_JOB_TIMEOUT_MS = 10 * 60_000;
+
 export interface JobInfo {
   id: string;
   command: string;
   cwd: string;
   /** 谁发起的：router = 调度层自己动手，worker = 某个执行任务 */
   owner?: string;
+  /** 这条作业的时间预算（毫秒），超时即终止。记下来是为了事后能核对预算是否合适 */
+  timeoutMs: number;
   status: JobStatus;
   /** 已累积输出（stdout + stderr 交错） */
   output: string;
@@ -86,6 +91,7 @@ export class JobManager {
       command,
       cwd: opts.cwd,
       owner: opts.owner,
+      timeoutMs: opts.timeoutMs ?? DEFAULT_JOB_TIMEOUT_MS,
       status: "running",
       output: "",
       code: null,
@@ -128,7 +134,8 @@ export class JobManager {
     });
     child.on("close", (code) => finish(code === 0 ? "done" : "failed", code));
 
-    const timeout = opts.timeoutMs ?? 60_000;
+    const timeout = opts.timeoutMs ?? DEFAULT_JOB_TIMEOUT_MS;
+    record.timeoutMs = timeout;
     if (timeout > 0) {
       record.timer = setTimeout(() => {
         if (record.status !== "running") return;
@@ -265,6 +272,7 @@ export class JobManager {
       command: record.command,
       cwd: record.cwd,
       owner: record.owner,
+      timeoutMs: record.timeoutMs,
       status: record.status,
       output: record.output,
       code: record.code,
