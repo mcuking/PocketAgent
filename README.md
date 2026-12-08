@@ -1,357 +1,164 @@
 # PocketAgent
 
-基于 **Super-agent 模式**的个人助理 Agent：一个常驻的 **Router** 协调多个隔离的 **Worker**，以事件驱动分发、异步 ReAct Loop、长短期记忆分离，实现跨会话保持上下文、多任务并发推进且互不干扰。
+**English** | [简体中文](README.zh-CN.md)
 
-## 设计动机
+A personal assistant agent built on the **Super-agent pattern**: a persistent
+**Router** coordinating multiple isolated **Workers**, with event-driven
+dispatch, an async ReAct loop, and long-term vs. working memory kept separate.
 
-单会话 Agent 受制于三个瓶颈：
+The point of a Super-agent is to break the agent out of a single manual session:
+it should stay continuous across sessions, advance several tasks at once without
+stepping on itself, and pick up where it left off.
 
-- **同步阻塞** —— 一次只处理一件事，慢工具会让整个会话卡住；
-- **上下文混乱** —— 多任务堆在同一会话里互相污染；
-- **离线即停** —— 会话结束、设备离线，状态就丢了。
-
-Super-agent 的定义是：**打破 Agent 与单次手动会话的绑定，成为一个能跨会话保持上下文、同时推进多项复杂任务且互不干扰的连续实体**。PocketAgent 把这个定义落成可运行的最小闭环。
-
-## 架构
+## Architecture
 
 ```
             ┌─────────────────────────────────────────────┐
-            │                 Router（常驻）                │
-            │  统一承接 · 全局协调 · 分派任务 · 会话上限    │
+            │                 Router (persistent)          │
+            │  unified intake · global coordination        │
+            │  dispatches tasks · caps active threads      │
             └───────────────┬─────────────────────────────┘
-                            │ 事件总线（两级 Filter）
+                            │ event bus (two-tier filter)
         ┌───────────────────┼───────────────────┐
         ▼                   ▼                   ▼
    ┌─────────┐        ┌─────────┐        ┌─────────┐
-   │ Worker 1│        │ Worker 2│        │ Worker N│   （隔离、并发）
+   │ Worker 1│        │ Worker 2│        │ Worker N│   (isolated, concurrent)
    └─────────┘        └─────────┘        └─────────┘
-        │  异步工具（start / stop）
+        │  async tools (start/stop)
         ▼
-   长期记忆 · 工作记忆 · Watchdog（监督）
+   long-term memory  ·  working memory  ·  Watchdog (supervision)
 ```
 
-### 按 Super-agent 拆解的五层
+### Layer by layer
 
-对应原文档「前端交互与控制 → 事件分发 → 路由调度与任务执行 → 长短期工作记忆 → 主动触发与运行环境」的拆解顺序：
+1. **Front-end interaction** — every surface (terminal, HTTP, webhook) funnels
+   into one persistent `Router`; nothing is bound to a single session.
+2. **Event dispatch** — `EventBus` applies a two-tier filter (program fast-path
+   + semantic slow-path) before routing to the owning thread.
+3. **Routing & execution** — `Router` turns intent into `Task`s and hands them to
+   free `ReActWorker`s. Different threads run in parallel; the same thread is
+   serialized so two tasks never mutate one history at once.
+4. **Memory** — `LongTermMemory` holds stable facts across sessions,
+   `WorkingMemory` holds per-thread transient state. When a thread grows past its
+   character budget, older turns are summarized inline instead of being dropped.
+5. **Proactive trigger & runtime** — `Watchdog` escalates from "no progress"
+   notice to a hard abort; schedulers and file watchers can start work on their
+   own. Task snapshots survive a crash, so nothing in flight is silently lost.
 
-1. **前端交互与控制** —— 一切入口收敛到 `Router.ingest()`，不绑定任何单次会话。
-2. **事件分发** —— `EventBus` 用两级 Filter（程序层快路径 + 语义层慢路径）过滤后路由到所属 Thread。
-3. **路由调度与任务执行** —— `Router` 把意图转成 `Task`，分派给空闲 `Worker`；多个 `ReActWorker` 并发、互不干扰。
-4. **长短期记忆** —— `LongTermMemory` 存跨会话稳定事实，`WorkingMemory` 存 thread 内临时状态，会话收敛即清理。
-5. **主动触发与运行环境** —— `Watchdog` 监督任务进展（2 分钟无进展提示、10 分钟硬中止），任务快照让崩溃后能接着干；定时器与文件监听可主动触发新事件。
-
-## 五项产品特性如何体现
-
-| 特性 | 实现 |
-|---|---|
-| **统一性** | 一个常驻 Router 承接所有入口（终端 / HTTP / webhook），无 per-session 绑定 |
-| **连续性** | 长期记忆跨会话存续；会话内超长时自动压成摘要，不会聊着聊着失忆或爆窗口 |
-| **机动性** | 异步工具（`start`/`stop`）解耦前台响应与后台执行；`serve` 模式让手机/脚本也能投任务 |
-| **统筹性** | 多任务并行推进、互不干扰，活跃会话上限（默认 5，对应「人只能同时跟进 3~5 个会话」） |
-| **主动性** | Watchdog 主动盯进度，定时器/回调可自动触发新事件 |
-
-## 快速开始
-
-### 1. 克隆仓库
-
-```bash
-git clone https://github.com/mcuking/PocketAgent.git
-cd PocketAgent
-```
-
-### 2. 安装依赖
+## Quick start
 
 ```bash
 pnpm install
+pnpm typecheck
+pnpm test
+pnpm start            # interactive terminal
 ```
 
-> 首次 install 若卡在 esbuild 的构建脚本，执行一次 `pnpm approve-builds esbuild`。仓库里的 `pnpm-workspace.yaml` 已记录允许项，通常不会遇到。
+The demo and the no-key path use a mock LLM, so everything above runs without an
+API key. For the real backend set `DEEPSEEK_API_KEY`, `DEEPSEEK_BASE_URL`
+and `DEEPSEEK_MODEL` (see `.env.example`); `src/llm.ts` speaks the
+OpenAI-compatible protocol over native `fetch`.
 
-> 没装 pnpm：`npm i -g pnpm`（或用 `corepack enable pnpm`）。
+### CLI commands
 
-### 3. 跑起来
-
-**最简单：一条命令进入对话终端**
-
-```bash
-pnpm start
-```
-
-会先编译，然后进入一个常驻的交互界面：
-
-```
-  PocketAgent · Super-agent 个人助理
-  模型：DeepSeek-V4-1-Flash @ http://127.0.0.1:61057/v1
-  直接输入问题回车；/help 查看命令
-
-default › 帮我总结一下今天要做的事
-```
-
-输入问题回车即可，回复会**流式逐字打印**。配了 `.env` 用真实 DeepSeek；没配则自动降级为模拟模型，界面照样可用。
-
-**它真的能干活**：Agent 手上有读写文件、执行命令、记事的工具，每次有风险的操作都会先向你申请授权。
-
-```
-default › 在工作区建个 notes/todo.md，写三条今天的待办
-
-需要授权 write_file
-  写入文件 notes/todo.md（86 字符）
-  [y] 本次允许   [a] 本会话总是允许   [n] 拒绝   [?] 查看参数
-  > a
-
-  ⎿ write_file 完成（1 行）
-default › 已创建 notes/todo.md，三条待办分别是……
-```
-
-| 工具 | 作用 | 默认权限 |
-|---|---|---|
-| `read_file` | 读工作区文件 | allow |
-| `list_dir` | 列目录 | allow |
-| `update_memory` | 写入长期记忆 | allow |
-| `write_file` | 写文件 | ask |
-| `edit_file` | 精确替换 | ask |
-| `run_shell` | 执行命令 | ask |
-
-三道护栏：**路径沙箱**（文件与命令都锁在工作区内，`..` 和符号链接逃逸会被拒）、**命令黑名单**（`rm -rf`、`sudo`、`shutdown` 等直接拒绝，不进审批）、**审计日志**（每次调用落 `~/.pocketagent/audit.jsonl`）。权限策略在 `~/.pocketagent/config.json` 里改，`/perm` 可随时查看。
-
-**输入体验**
-
-| 操作 | 效果 |
-|---|---|
-| `↑` / `↓` | 翻历史，跨进程保留（存 `~/.pocketagent/history`） |
-| 行尾 `\` | 续行，写多行内容时用 |
-| `Ctrl+C` | 清空当前行；空行连按两次退出 |
-| `Tab` | 命令与路径补全（由 readline 提供） |
-
-**会话命令**
-
-| 命令 | 说明 |
-|---|---|
-| `/new [名字]` | 新建会话并切换 |
-| `/use <名字>` | 切换会话（带走该会话的历史上下文） |
-| `/threads` | 列出当前会话及状态 |
-| `/sessions` | 列出磁盘上的历史会话（重启后也能看到） |
-| `/resume <名字>` | 恢复某个历史会话，接着上次聊 |
-| `/planner [模式]` | 查看或切换任务拆分：`off` / `heuristic` / `llm` |
-| `/perm` | 查看当前权限策略 |
-| `/remind 10m 开会` | 定时提醒（`10m` / `2h` / `13:30` / `明天 9:00` / `每天 9:00`） |
-| `/reminders` | 列出待触发的提醒（带序号） |
-| `/unremind 2` | 按序号取消提醒 |
-| `/watch <路径>` | 文件或目录变化时主动提示 |
-| `/watches` / `/unwatch 1` | 查看 / 取消正在监听的路径 |
-| `/help` | 帮助 |
-| `/tasks` | 查看任务列表（含上次崩溃未跑完的） |
-| `/retry 1` | 重跑中断的任务 |
-| `/cancel [序号]` | 中止正在跑的任务 |
-| `/exit` | 退出（会等未完成任务收尾） |
-
-**崩了也不丢活**：正在跑的任务会不断写快照到 `~/.pocketagent/tasks.json`，进程被杀后重启会先说一声：
-
-```
-⚠ 上次有 1 个任务没跑完：
-   1. [default] 统计 src 下 ts 文件数
-  /retry <序号> 重跑，/tasks 查看全部
-```
-
-`/retry 1` 接着干，`/cancel` 随时中止。没重跑的中断项会一直留在快照里，不会因为退了一次就无声消失。
-
-**聊久了不会失忆，也不会爆窗口**：上下文按体积（默认 24000 字符）判断，超了就请模型把早已聊完的那段压成摘要内联回来，最近的原文照旧保留：
-
-```
-notice 的早期对话共 68 条已压成摘要，上下文继续可用
-```
-
-压完的历史立刻落盘，重启不会重复摘一遍；摘要恒为一条（下次压缩时连同旧摘要一起重写），不会越滚越长。模型不可用时退化成保守截断，绝不让压缩把任务搞挂。
-
-多会话是这套架构的核心：在一个会话里提问后立刻 `/new` 切走，原会话的 Worker 仍在后台推进，跑完会提示 `↩ [会话名] 已完成，/use <名> 查看`，互不干扰。
-
-**一句话里有多件事**：Router 会先判断要不要拆。像「查一下明天天气，另外帮我写个周报模板」会拆成两个任务并发跑，结果按序号聚合回同一条回答：
-
-```
-default › 帮我看看 README.md 第一行是什么，另外看看 docs 目录下有哪些文件
-⚡ 拆成 2 个任务并发执行（规则切分）
-   1. 帮我看看 README.md 第一行是什么
-   2. 看看 docs 目录下有哪些文件
-```
-
-而「统计 src 下有多少个 ts 文件，然后把结果整理成一段话」不会拆——后一句依赖前一句的结果，拆给两个 Worker 只会让后一个重做一遍。判断规则：含「然后 / 接着 / 先…再…」或后一句引用「结果 / 上述 / 刚才」时一律当单任务。`/planner llm` 会让模型参与判断（仍受同一套独立性检查约束），`off` 则完全不分拆。
-
-**主动性**：`/remind 15s 起来喝口水` 之后可以直接去干别的，到点它会自己出声，不需要你再问：
-
-```
-default › /remind 15s 起来喝口水
-  ⏰ 已排定 11:41（15 秒后）：起来喝口水
-default › ⏰ [default] 提醒：起来喝口水
-```
-
-`/remind 每天 9:00 看板` 是重复提醒，触发后自动排下一天，不用每天重新交代。
-
-另一条主动通道是 `/watch src/cli.ts`：文件被改动会主动出声，适合「等构建产物出来」「等别人改完这个文件」类场景，`/watches` 可查列表。
-
-后台还有一个 Watchdog 每 5 秒巡检一次，任务超过 2 分钟没有进展会主动提示你，不会默默卡死。
-
-**其他命令**
-
-```bash
-pnpm typecheck        # 类型检查
-pnpm test             # 84 个单测（事件/记忆/Router/工具/权限/沙箱/定时/规划/会话/监听/恢复/压缩/HTTP）
-pnpm build            # 只编译到 dist/
-pnpm demo             # 无人交互的 mock 闭环（不读 .env，不花钱）
-```
-
-`node dist/demo.js` 的期望输出：
-
-```
-task1: done => mock-task 已完成（模拟结果）
-task2: done => mock-task 已完成（模拟结果）
-活跃任务数: 2
-```
-
-> 这就是「最小可跑闭环」：Router → 分派 → 两个 Worker 并发 → 结果回填。无需任何 API key。
-
-### 环境要求
-
-- Node.js >= 20（实测 v22.19.0 通过）
-- pnpm 12
-
-> demo 用 mock LLM，无需 API key 即可跑通最小闭环。
-
-## 换个入口：`pocketagent serve`
-
-终端只是其中一个入口。同一套 Router/Worker/记忆/权限也能被 HTTP 驱动，不必为每个客户端重写 Agent 逻辑：
-
-```bash
-POCKETAGENT_TOKEN=换个口令 pnpm exec pocketagent serve --port 4318
-```
-
-```bash
-# 投递一句话，立即返回 taskId，不等它跑完
-curl -X POST localhost:4318/ingest \
-  -H "Authorization: Bearer 换个口令" -H "content-type: application/json" \
-  -d '{"text":"统计 src 下 ts 文件数","thread":"work"}'
-# → 202 {"ok":true,"threadId":"work","plan":{...},"tasks":[{...}]}
-
-# 订阅任务状态（SSE，一条 data: 一帧）
-curl -N "localhost:4318/events?token=换个口令"
-
-# 外部事件直接落进某个会话（IM / CI / 脚本）
-curl -X POST localhost:4318/webhook/ci -d "构建失败了，帮我看看"
-```
-
-| 接口 | 用途 |
+| Command | Purpose |
 | --- | --- |
-| `POST /ingest` | 投递任务；可用 `thread` / `threadId` / `channel` 指定会话 |
-| `POST /webhook/:thread` | 外部事件入口，纯文本或 JSON 都收（认 `text`/`message`/`body`/`title`，也认 `{issue:{title,body}}` 这类嵌套） |
-| `POST /retry` | `{"index":1}` 重跑上次没跑完的任务（无人值守下的 `/retry`） |
-| `GET /events` | SSE 任务状态流，带 15s 心跳 |
-| `GET /tasks` | 任务列表 + 上次中断待恢复的 |
-| `GET /health` | 探活，不受口令限制 |
+| `/new [name]` | Create and switch to a thread |
+| `/use <name>` | Switch thread (keeps its history) |
+| `/threads` | List live threads |
+| `/sessions` / `/resume <name>` | List on-disk history / resume one after a restart |
+| `/planner [mode]` | Show or set task splitting (`off`/`heuristic`/`llm`) |
+| `/perm` | Show the current permission policy |
+| `/remind 10m X` | One-off or daily reminder (`10m`, `2h`, `13:30`, `每天 9:00`) |
+| `/reminders` / `/unremind 1` | List / cancel reminders |
+| `/watch <path>` | Notify when a file or directory changes |
+| `/watches` / `/unwatch 1` | List / cancel watches |
+| `/tasks` | Task list, including unfinished ones from last run |
+| `/retry 1` | Re-run an interrupted task |
+| `/cancel [n]` | Abort a running task |
+| `/exit` | Exit (waits for in-flight tasks) |
 
-两处刻意的取舍：
+### Crash safety
 
-- **无人值守默认更保守**：没有终端可以弹审批，`ask` 级工具一律落到拒绝一侧；要放行就在 `config.json` 里显式写 `allow`。
-- **只做 SSE 不做 WebSocket**：这里只有服务端单向推送状态的需求，SSE 是 Node 内置能力；真需要双向再加，不为了「看起来完整」手写握手与分帧。
+In-flight tasks are snapshotted to `~/.pocketagent/tasks.json`. After a hard kill
+the next start says so:
 
-## 接入真实 DeepSeek
+```
+⚠ 1 task from last run did not finish:
+   1. [default] count ts files under src
+  /retry <n> to resume, /tasks to see all
+```
 
-`src/llm.ts` 走 OpenAI 兼容协议（原生 `fetch`，不引 SDK），`baseUrl` 约定为**含版本前缀**的地址（如 `https://api.deepseek.com/v1`）。
+A task you never retried stays in the snapshot — it does not disappear just
+because you quit once.
 
-配置三个环境变量（见 `.env.example`）：
+## HTTP entry: `pocketagent serve`
+
+The terminal is only one entry point. The same Router, workers, memory and
+permissions can be driven over HTTP, so no client needs its own agent logic:
 
 ```bash
-DEEPSEEK_API_KEY=sk-xxxx          # 或任意 OpenAI 兼容网关的 token
-DEEPSEEK_BASE_URL=https://api.deepseek.com/v1
-DEEPSEEK_MODEL=deepseek-chat
+POCKETAGENT_TOKEN=some-secret pnpm exec pocketagent serve --port 4318
 ```
 
-**`pnpm demo:real` 会自动加载项目根目录的 `.env`**（`node --env-file-if-exists=.env`），所以把上面三行写进 `.env` 后直接跑即可，不必每次 `export`。`.env` 已在 `.gitignore` 中，不会进版本库。
+| Endpoint | Purpose |
+| --- | --- |
+| `POST /ingest` | Submit work; returns 202 with task ids immediately (does not block) |
+| `POST /webhook/:thread` | External events (IM, CI, scripts); accepts plain text or JSON |
+| `POST /retry` | `{"index":1}` re-runs an interrupted task |
+| `GET /events` | SSE stream of task transitions, 15s keep-alive |
+| `GET /tasks` / `GET /threads` | Task and thread state |
+| `GET /health` | Liveness probe, no token required |
 
-若使用 ClawHive 内置的本地模型代理（`http://127.0.0.1:61057/v1`，模型如 `DeepSeek-V4-1-Flash`），可一键生成 `.env`：
+Two deliberate choices:
 
-```bash
-bash scripts/sync-proxy-env.sh   # 需在 ClawHive 环境中执行，读 CLAWHIVE_APP_PROXY_TOKEN
-```
+- **Headless is stricter by default.** With no terminal to prompt, `ask`-level
+  tools resolve to deny; allow them explicitly in `config.json` if you want
+  unattended file or shell access. Every decision lands in `audit.jsonl`.
+- **SSE, not WebSocket.** Only server-to-client status push is needed here, and
+  SSE is built into Node. Bidirectional streaming can be added when a real use
+  case shows up.
 
-> 本地代理只在 ClawHive 应用运行期间可用；若应用重启后 token 失效，重跑一次上面的脚本即可。
+## Design notes
 
-然后跑真实闭环（两个会话并发、各自独立产出）：
+- **Unity** — one persistent Router serves every surface; no per-session binding.
+- **Continuity** — long-term memory persists across sessions, and long threads are
+  compacted into an inline summary instead of losing early context or blowing the
+  window.
+- **Mobility** — async tools (`start()`/`stop()`) decouple the foreground reply
+  from background execution; `serve` lets a phone or a script submit work.
+- **Coordination** — parallel threads, serialized within a thread, capped number
+  of active threads.
+- **Proactivity** — Watchdog escalation, scheduled reminders, file watching, and
+  crash recovery that asks you what to do next.
 
-```bash
-pnpm build && pnpm demo:real
-```
-
-代码里也可以直接构造：
-
-```ts
-import { Router, DeepSeekLLM, ReActWorker, InMemoryLongTerm, InMemoryWorking } from "pocketagent";
-
-const llm = new DeepSeekLLM({
-  apiKey: process.env.DEEPSEEK_API_KEY!, // 或 baseUrl 指向自建网关
-  model: "deepseek-chat",
-});
-
-const router = new Router({
-  llm,
-  longTerm: new InMemoryLongTerm(),
-  working: new InMemoryWorking(),
-  workers: [new ReActWorker("w1"), new ReActWorker("w2")],
-});
-
-const task = await router.ask("整理今天的待办", "thread_1");
-console.log(router.getTask(task.id));
-```
-
-## 目录结构
+## Layout
 
 ```
 src/
-  types.ts      # 共同类型语言（事件/任务/工具）
-  events.ts     # EventBus + 两级 Filter
-  config.ts     # 配置、状态目录、路径沙箱
-  permissions.ts# 权限三态 + 命令黑名单 + 审计
-  router.ts     # 常驻路由中枢（并发调度 + 会话聚合）
-  planner.ts    # 任务拆分（启发式 + 可选模型规划）
-  sessions.ts   # 会话落盘（~/.pocketagent/sessions/）
-  context.ts    # 上下文压缩（超预算压成摘要内联，幂等）
-  scheduler.ts  # 定时触发（主动性：一次性 + 每天重复）
-  tasks.ts      # 任务快照（崩溃后标 interrupted，可重跑）
-  watcher.ts    # 文件变化监听（主动性：等某件事发生）
-  worker.ts     # 隔离 ReActWorker
-  agent.ts      # ReAct 执行循环（工具调用与审批）
-  memory.ts     # 长短期记忆（含文件持久化）
-  llm.ts        # DeepSeek（OpenAI 兼容，支持 tool_calls 流式）
-  tools.ts      # 工具注册表：文件/目录/命令/记忆
-  watchdog.ts   # 监督循环
-  server.ts     # HTTP 入口（POST /ingest、SSE /events、webhook）
-  serve.ts      # `pocketagent serve`：无人值守模式
-  cli.ts        # 交互式对话终端（pnpm start 入口）
-  demo.ts       # 最小闭环演示（mock LLM）
-  demo-real.ts  # 真实 DeepSeek 闭环演示
+  types.ts      # shared vocabulary (events/tasks/tools)
+  events.ts     # EventBus + two-tier filter
+  config.ts     # config, state dir, path sandboxing
+  permissions.ts# allow/ask/deny, command blacklist, audit log
+  router.ts     # persistent router (concurrency + aggregation)
+  planner.ts    # task splitting (heuristic + optional model planning)
+  sessions.ts   # thread history on disk
+  context.ts    # context compaction (summary inline, idempotent)
+  scheduler.ts  # timers (one-off + daily)
+  tasks.ts      # task snapshots for interrupted recovery
+  watcher.ts    # file watchers
+  worker.ts     # isolated ReActWorker
+  agent.ts      # ReAct loop with tool calls and approvals
+  memory.ts     # long/short-term memory with file persistence
+  llm.ts        # DeepSeek (OpenAI-compatible, streaming tool calls)
+  tools.ts      # tool registry: files, dirs, shell, memory
+  watchdog.ts   # supervision loop
+  server.ts     # HTTP entry (ingest, SSE, webhooks, retry)
+  serve.ts      # `pocketagent serve` headless mode
+  cli.ts        # interactive terminal
 docs/
-  ROADMAP.md    # 功能开发计划（P0~P6）
-test/
-  core.test.ts  # 6 例：两级过滤 / 记忆 / Router+Worker 闭环
-  agent.test.ts # 11 例：路径沙箱 / 权限三态 / ReAct 工具循环
-  scheduler.test.ts # 12 例：时间解析 / 定时触发 / 每日重复 / 取消
-  planner.test.ts   # 17 例：任务拆分 / 并发与串行 / 会话落盘
-  watcher.test.ts   # 4 例：文件监听 / 去抖 / 取消
-  tasks.test.ts     # 10 例：任务快照 / 中断恢复 / 中止 / Watchdog 硬超时
-  server.test.ts    # 11 例：HTTP 投递 / webhook / 口令 / 重跑 / SSE
-  context.test.ts   # 12 例：体积估算 / 摘要幂等 / 失败退化 / Router 接入
-  compact-live.test.ts  # 1 例真实模型压缩验收（无 key 时跳过）
+  ROADMAP.md    # P0..P6 plan and completion notes
+test/           # 84 cases: events, memory, router, tools, permissions,
+                # planning, sessions, compaction, scheduling, watching,
+                # recovery, HTTP entry
 ```
-
-## 技术栈
-
-- TypeScript + Node.js（ESM，NodeNext）
-- pnpm 12（`packageManager` 字段已锁定）
-- DeepSeek API（OpenAI 兼容协议）
-- vitest 单测
-
-## 设计说明
-
-- **Worker 隔离**：每个 Worker 串行跑一条 ReAct Loop，多个 Worker 并发，天然隔离上下文、互不干扰。
-- **同一会话串行、不同会话并行**：Router 只把任务发给空闲 Worker；同一 thread 里前一个任务没结束就不发下一个，否则两个任务会同时读写同一份历史，上下文互相污染。
-- **拆任务先证独立性**：并行只在「确实互不相干」时才发生，顺序句和引用前文结果的句子一律不拆。宁可少拆，不可白干。
-- **异步工具**：慢任务不阻塞前台，`start()` 受理后立即返回，`stop()` 时回填最终结果——这是「机动性」的关键。
-- **存算分离**：Agent Loop 常驻，执行环境可留在原处（端侧 daemon 为后续扩展项，首版做云端最小闭环）。
