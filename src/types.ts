@@ -26,7 +26,7 @@ export interface AgentEvent {
  * 一个"任务" = 一枚需要 Worker 持续推进的并发单元。
  * Router 只负责创建与分派，不关心它的内部执行细节。
  */
-export type TaskStatus = "queued" | "running" | "blocked" | "done" | "failed";
+export type TaskStatus = "queued" | "running" | "blocked" | "done" | "failed" | "interrupted";
 
 export interface Task {
   id: string;

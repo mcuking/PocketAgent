@@ -38,7 +38,7 @@ Super-agent 的定义是：**打破 Agent 与单次手动会话的绑定，成�
 2. **事件分发** —— `EventBus` 用两级 Filter（程序层快路径 + 语义层慢路径）过滤后路由到所属 Thread。
 3. **路由调度与任务执行** —— `Router` 把意图转成 `Task`，分派给空闲 `Worker`；多个 `ReActWorker` 并发、互不干扰。
 4. **长短期记忆** —— `LongTermMemory` 存跨会话稳定事实，`WorkingMemory` 存 thread 内临时状态，会话收敛即清理。
-5. **主动触发与运行环境** —— `Watchdog` 监督任务进展、标记卡住任务，预留自愈扩展点；定时器/回调可触发新事件。
+5. **主动触发与运行环境** —— `Watchdog` 监督任务进展（2 分钟无进展提示、10 分钟硬中止），任务快照让崩溃后能接着干；定时器与文件监听可主动触发新事件。
 
 ## 五项产品特性如何体现
 
@@ -140,7 +140,20 @@ default › 已创建 notes/todo.md，三条待办分别是……
 | `/watch <路径>` | 文件或目录变化时主动提示 |
 | `/watches` / `/unwatch 1` | 查看 / 取消正在监听的路径 |
 | `/help` | 帮助 |
+| `/tasks` | 查看任务列表（含上次崩溃未跑完的） |
+| `/retry 1` | 重跑中断的任务 |
+| `/cancel [序号]` | 中止正在跑的任务 |
 | `/exit` | 退出（会等未完成任务收尾） |
+
+**崩了也不丢活**：正在跑的任务会不断写快照到 `~/.pocketagent/tasks.json`，进程被杀后重启会先说一声：
+
+```
+⚠ 上次有 1 个任务没跑完：
+   1. [default] 统计 src 下 ts 文件数
+  /retry <序号> 重跑，/tasks 查看全部
+```
+
+`/retry 1` 接着干，`/cancel` 随时中止。没重跑的中断项会一直留在快照里，不会因为退了一次就无声消失。
 
 多会话是这套架构的核心：在一个会话里提问后立刻 `/new` 切走，原会话的 Worker 仍在后台推进，跑完会提示 `↩ [会话名] 已完成，/use <名> 查看`，互不干扰。
 
@@ -173,7 +186,7 @@ default › ⏰ [default] 提醒：起来喝口水
 
 ```bash
 pnpm typecheck        # 类型检查
-pnpm test             # 50 个单测（事件/记忆/Router/工具/权限/沙箱/定时/规划/会话落盘/文件监听）
+pnpm test             # 60 个单测（事件/记忆/Router/工具/权限/沙箱/定时/规划/会话/监听/恢复）
 pnpm build            # 只编译到 dist/
 pnpm demo             # 无人交互的 mock 闭环（不读 .env，不花钱）
 ```
@@ -256,6 +269,7 @@ src/
   planner.ts    # 任务拆分（启发式 + 可选模型规划）
   sessions.ts   # 会话落盘（~/.pocketagent/sessions/）
   scheduler.ts  # 定时触发（主动性：一次性 + 每天重复）
+  tasks.ts      # 任务快照（崩溃后标 interrupted，可重跑）
   watcher.ts    # 文件变化监听（主动性：等某件事发生）
   worker.ts     # 隔离 ReActWorker
   agent.ts      # ReAct 执行循环（工具调用与审批）
@@ -274,6 +288,7 @@ test/
   scheduler.test.ts # 12 例：时间解析 / 定时触发 / 每日重复 / 取消
   planner.test.ts   # 17 例：任务拆分 / 并发与串行 / 会话落盘
   watcher.test.ts   # 4 例：文件监听 / 去抖 / 取消
+  tasks.test.ts     # 9 例：任务快照 / 中断恢复 / 中止 / Watchdog 硬超时
 ```
 
 ## 技术栈

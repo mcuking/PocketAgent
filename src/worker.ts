@@ -29,6 +29,8 @@ export interface RunOptions {
   permissions?: PermissionManager;
   toolContext?: ToolContext;
   maxSteps?: number;
+  /** 中止信号：Watchdog 判定卡死时下发，ReAct 循环在步与步之间检查 */
+  signal?: AbortSignal;
 }
 
 export interface WorkerHandle {
@@ -72,6 +74,7 @@ export class ReActWorker implements WorkerHandle {
         onToolEvent: opts.onToolEvent,
         history: opts.history,
         notes: opts.notes,
+        signal: opts.signal,
       });
     } else {
       // 无工具：保持原有纯文本行为
