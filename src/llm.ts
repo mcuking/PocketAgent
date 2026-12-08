@@ -28,12 +28,12 @@ export class DeepSeekLLM implements LLM {
 
   constructor(config: DeepSeekConfig) {
     this.apiKey = config.apiKey;
-    this.baseUrl = config.baseUrl ?? "https://api.deepseek.com";
+    this.baseUrl = (config.baseUrl ?? "https://api.deepseek.com/v1").replace(/\/+$/, "");
     this.model = config.model ?? "deepseek-chat";
   }
 
   async complete(messages: ChatMessage[]): Promise<string> {
-    const res = await fetch(`${this.baseUrl}/v1/chat/completions`, {
+    const res = await fetch(`${this.baseUrl}/chat/completions`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
