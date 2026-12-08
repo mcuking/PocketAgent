@@ -8,4 +8,5 @@ export * from "./tools.js";
 export * from "./agent.js";
 export * from "./worker.js";
 export * from "./router.js";
+export * from "./scheduler.js";
 export * from "./watchdog.js";

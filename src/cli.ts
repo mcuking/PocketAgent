@@ -24,6 +24,9 @@ import {
   InMemoryWorking,
   PermissionManager,
   ToolRegistry,
+  Scheduler,
+  Watchdog,
+  describeWait,
   loadConfig,
   historyPath,
   ensureStateDir,
@@ -133,7 +136,6 @@ function main() {
     maxActiveThreads: 6,
   });
 
-  const toolRegistry = new ToolRegistry();
   const permissions = new PermissionManager(config.permissions, (req) => askApproval(req));
   const toolContext = {
     workspace: config.workspace,
@@ -142,6 +144,11 @@ function main() {
     recall: async (ns: string) =>
       (await longTerm.all(ns)).map((i) => ({ key: i.key, value: i.value })),
   };
+
+  const toolRegistry = new ToolRegistry();
+
+  /** 定时提醒：到点在对应会话里主动发声 */
+  const scheduler = new Scheduler();
 
   /** 把长期记忆整理成几行上下文，随任务一起交给模型 */
   const buildNotes = async (): Promise<string[]> => {
@@ -187,6 +194,17 @@ function main() {
     clearLine();
     out(s + "\n");
   };
+
+  // 巡检：任务长时间无进展时主动提示，不让它默默卡死
+  const watchdog = new Watchdog({
+    router,
+    intervalMs: 5000,
+    stuckMs: 120_000,
+    onStuck: (task, idleMs) => {
+      printLine(C.yellow(`⚠ 任务 ${task.id} 已 ${Math.round(idleMs / 1000)}s 无进展，可考虑重发`));
+    },
+  });
+  watchdog.start();
 
   function askApproval(req: PermissionRequest): Promise<Decision | "always"> {
     if (!process.stdin.isTTY) {
@@ -333,6 +351,8 @@ function main() {
               C.dim("  /use <名字>   切换会话（保留历史上下文）"),
               C.dim("  /threads      列出会话及状态"),
               C.dim("  /perm         查看当前权限策略"),
+              C.dim("  /remind 10m X 定时提醒（支持 10m / 2h / 13:30 / 明天 9:00）"),
+              C.dim("  /reminders    查看待触发的提醒"),
               C.dim("  /exit         退出（等未完成任务收尾）"),
               C.dim("  提示：↑/↓ 翻历史；行尾 \\ 可续行；Ctrl+C 清空当前行"),
               "",
@@ -390,9 +410,54 @@ function main() {
           return prompt();
         }
 
+        case "/remind": {
+          const m = arg.match(/^(\S+)\s+([\s\S]+)$/);
+          if (!m) {
+            out(C.dim("  用法：/remind 10m 提醒内容（时间支持 10m / 2h / 13:30 / 明天 9:00）") + "\n");
+            return prompt();
+          }
+          const [, when, text] = m;
+          const r = scheduler.schedule(when, text, activeThread, (rm) => {
+            printLine(C.yellow(`⏰ [${rm.threadId}] 提醒：${rm.text}`));
+            if (!streamingTaskId) prompt();
+          });
+          if (!r.ok) {
+            out(C.red("  " + r.error) + "\n");
+            return prompt();
+          }
+          const at = new Date(r.reminder.at).toLocaleTimeString("zh-CN", {
+            hour: "2-digit",
+            minute: "2-digit",
+          });
+          out(C.green(`  ⏰ 已排定 ${at}`) + C.dim(`（${describeWait(r.waitMs)}）`) + `：${text}\n`);
+          return prompt();
+        }
+
+        case "/reminders": {
+          const list = scheduler.list();
+          if (list.length === 0) {
+            out(C.dim("  没有待触发的提醒") + "\n");
+            return prompt();
+          }
+          out("\n");
+          for (const rm of list) {
+            const at = new Date(rm.at).toLocaleString("zh-CN", {
+              month: "2-digit",
+              day: "2-digit",
+              hour: "2-digit",
+              minute: "2-digit",
+            });
+            out(`  ${at}  ${rm.text}  ${C.dim(`(${rm.threadId})`)}` + "\n");
+          }
+          out("\n");
+          return prompt();
+        }
+
         case "/exit":
         case "/quit": {
           closed = true;
+          scheduler.clear();
+          watchdog.stop();
           void (async () => {
             if (pendingTasks.size > 0) {
               out(C.dim(`  等待 ${pendingTasks.size} 个任务收尾…`) + "\n");
