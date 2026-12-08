@@ -1,0 +1,115 @@
+/**
+ * 本地状态目录与配置
+ *
+ * 所有持久化内容（配置、历史、审计、记忆）都放在 ~/.pocketagent 下，
+ * 与工作区分离：工作区是"干活的地方"，这里是"记事儿的地方"。
+ */
+
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+export type PermissionAction = "allow" | "ask" | "deny";
+
+export interface PocketConfig {
+  /** 工作区根目录，文件工具与 shell 都被限制在这里 */
+  workspace: string;
+  /** 每个工具的默认权限 */
+  permissions: Record<string, PermissionAction>;
+  /** 单次任务里最多几轮工具调用，防止打转 */
+  maxToolSteps: number;
+  /** 单条 shell 命令超时（毫秒） */
+  commandTimeoutMs: number;
+}
+
+export const DEFAULT_CONFIG: PocketConfig = {
+  workspace: process.cwd(),
+  permissions: {
+    read_file: "allow",
+    list_dir: "allow",
+    update_memory: "allow",
+    write_file: "ask",
+    edit_file: "ask",
+    run_shell: "ask",
+  },
+  maxToolSteps: 12,
+  commandTimeoutMs: 60_000,
+};
+
+export function stateDir(): string {
+  return process.env.POCKETAGENT_HOME || path.join(os.homedir(), ".pocketagent");
+}
+
+export function ensureStateDir(): string {
+  const dir = stateDir();
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+export function configPath(): string {
+  return path.join(stateDir(), "config.json");
+}
+
+export function historyPath(): string {
+  return path.join(stateDir(), "history");
+}
+
+export function auditPath(): string {
+  return path.join(stateDir(), "audit.jsonl");
+}
+
+/** 读取配置；文件不存在时写入一份默认配置，方便用户直接改 */
+export function loadConfig(): PocketConfig {
+  ensureStateDir();
+  const file = configPath();
+  if (!fs.existsSync(file)) {
+    fs.writeFileSync(file, JSON.stringify(DEFAULT_CONFIG, null, 2) + "\n", "utf8");
+    return { ...DEFAULT_CONFIG };
+  }
+  try {
+    const raw = JSON.parse(fs.readFileSync(file, "utf8")) as Partial<PocketConfig>;
+    return {
+      ...DEFAULT_CONFIG,
+      ...raw,
+      permissions: { ...DEFAULT_CONFIG.permissions, ...(raw.permissions ?? {}) },
+    };
+  } catch {
+    // 配置坏了不能让程序起不来，回退默认值
+    return { ...DEFAULT_CONFIG };
+  }
+}
+
+/** 把工作区内部路径解析成绝对路径；越界或符号链接逃逸时抛错 */
+export function resolveInsideWorkspace(root: string, target: string): string {
+  const absRoot = fs.realpathSync(path.resolve(root));
+  const abs = path.resolve(absRoot, target);
+  const rel = path.relative(absRoot, abs);
+  if (rel.startsWith("..") || path.isAbsolute(rel)) {
+    throw new Error(`路径越界，已拒绝：${target}`);
+  }
+  // 目标已存在时，额外校验真实路径（防符号链接逃逸）
+  if (fs.existsSync(abs)) {
+    const real = fs.realpathSync(abs);
+    const realRel = path.relative(absRoot, real);
+    if (realRel.startsWith("..") || path.isAbsolute(realRel)) {
+      throw new Error(`符号链接指向工作区外，已拒绝：${target}`);
+    }
+    return real;
+  }
+  // 目标不存在：校验父目录的真实路径
+  const parent = path.dirname(abs);
+  if (fs.existsSync(parent)) {
+    const realParent = fs.realpathSync(parent);
+    const realRel = path.relative(absRoot, realParent);
+    if (realRel.startsWith("..") || path.isAbsolute(realRel)) {
+      throw new Error(`父目录指向工作区外，已拒绝：${target}`);
+    }
+  }
+  return abs;
+}
+
+/** 相对工作区的展示路径，便于日志和 CLI 显示 */
+export function displayPath(root: string, abs: string): string {
+  const rel = path.relative(path.resolve(root), abs);
+  return rel === "" ? "." : rel;
+}

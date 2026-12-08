@@ -89,6 +89,40 @@ default › 帮我总结一下今天要做的事
 
 输入问题回车即可，回复会**流式逐字打印**。配了 `.env` 用真实 DeepSeek；没配则自动降级为模拟模型，界面照样可用。
 
+**它真的能干活**：Agent 手上有读写文件、执行命令、记事的工具，每次有风险的操作都会先向你申请授权。
+
+```
+default › 在工作区建个 notes/todo.md，写三条今天的待办
+
+需要授权 write_file
+  写入文件 notes/todo.md（86 字符）
+  [y] 本次允许   [a] 本会话总是允许   [n] 拒绝   [?] 查看参数
+  > a
+
+  ⎿ write_file 完成（1 行）
+default › 已创建 notes/todo.md，三条待办分别是……
+```
+
+| 工具 | 作用 | 默认权限 |
+|---|---|---|
+| `read_file` | 读工作区文件 | allow |
+| `list_dir` | 列目录 | allow |
+| `update_memory` | 写入长期记忆 | allow |
+| `write_file` | 写文件 | ask |
+| `edit_file` | 精确替换 | ask |
+| `run_shell` | 执行命令 | ask |
+
+三道护栏：**路径沙箱**（文件与命令都锁在工作区内，`..` 和符号链接逃逸会被拒）、**命令黑名单**（`rm -rf`、`sudo`、`shutdown` 等直接拒绝，不进审批）、**审计日志**（每次调用落 `~/.pocketagent/audit.jsonl`）。权限策略在 `~/.pocketagent/config.json` 里改，`/perm` 可随时查看。
+
+**输入体验**
+
+| 操作 | 效果 |
+|---|---|
+| `↑` / `↓` | 翻历史，跨进程保留（存 `~/.pocketagent/history`） |
+| 行尾 `\` | 续行，写多行内容时用 |
+| `Ctrl+C` | 清空当前行；空行连按两次退出 |
+| `Tab` | 命令与路径补全（由 readline 提供） |
+
 **会话命令**
 
 | 命令 | 说明 |
@@ -96,6 +130,7 @@ default › 帮我总结一下今天要做的事
 | `/new [名字]` | 新建会话并切换 |
 | `/use <名字>` | 切换会话（带走该会话的历史上下文） |
 | `/threads` | 列出所有会话及状态 |
+| `/perm` | 查看当前权限策略 |
 | `/help` | 帮助 |
 | `/exit` | 退出（会等未完成任务收尾） |
 
@@ -105,7 +140,7 @@ default › 帮我总结一下今天要做的事
 
 ```bash
 pnpm typecheck        # 类型检查
-pnpm test             # 6 个单测（事件过滤/记忆/Router+Worker 闭环）
+pnpm test             # 17 个单测（事件过滤/记忆/Router/工具/权限/沙箱）
 pnpm build            # 只编译到 dist/
 pnpm demo             # 无人交互的 mock 闭环（不读 .env，不花钱）
 ```
@@ -182,17 +217,23 @@ console.log(router.getTask(task.id));
 src/
   types.ts      # 共同类型语言（事件/任务/工具）
   events.ts     # EventBus + 两级 Filter
+  config.ts     # 配置、状态目录、路径沙箱
+  permissions.ts# 权限三态 + 命令黑名单 + 审计
   router.ts     # 常驻路由中枢
   worker.ts     # 隔离 ReActWorker
-  memory.ts     # 长短期记忆
-  llm.ts        # DeepSeek（OpenAI 兼容）
-  tools.ts      # 工具 + 异步工具样例
+  agent.ts      # ReAct 执行循环（工具调用与审批）
+  memory.ts     # 长短期记忆（含文件持久化）
+  llm.ts        # DeepSeek（OpenAI 兼容，支持 tool_calls 流式）
+  tools.ts      # 工具注册表：文件/目录/命令/记忆
   watchdog.ts   # 监督循环
   cli.ts        # 交互式对话终端（pnpm start 入口）
   demo.ts       # 最小闭环演示（mock LLM）
   demo-real.ts  # 真实 DeepSeek 闭环演示
+docs/
+  ROADMAP.md    # 功能开发计划（P0~P6）
 test/
   core.test.ts  # 6 例：两级过滤 / 记忆 / Router+Worker 闭环
+  agent.test.ts # 11 例：路径沙箱 / 权限三态 / ReAct 工具循环
 ```
 
 ## 技术栈

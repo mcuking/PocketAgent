@@ -23,6 +23,8 @@ export interface RouterOptions {
   workers: WorkerHandle[];
   /** 活跃会话上限（默认 5，对应"人只能同时跟进 3~5 个会话"） */
   maxActiveThreads?: number;
+  /** 默认下发给 Worker 的能力（工具/权限/步数），可被单次 submit 覆盖 */
+  agentDefaults?: Omit<RunOptions, "onDelta" | "onToolEvent" | "history">;
 }
 
 /** 任务状态变化通知（供 CLI/UI 呈现） */
@@ -35,6 +37,7 @@ export class Router {
   private working: WorkingMemory;
   private workers: WorkerHandle[];
   private maxActiveThreads: number;
+  private agentDefaults: Omit<RunOptions, "onDelta" | "onToolEvent" | "history">;
   private tasks = new Map<string, Task>();
   private threadToTask = new Map<string, string>();
   private workerBusy = new Set<string>();
@@ -48,6 +51,7 @@ export class Router {
     this.working = opts.working;
     this.workers = opts.workers;
     this.maxActiveThreads = opts.maxActiveThreads ?? 5;
+    this.agentDefaults = opts.agentDefaults ?? {};
   }
 
   /** 订阅任务状态变化 */
@@ -114,8 +118,10 @@ export class Router {
 
     try {
       task.result = await worker.run(task, this.llm, this.working, {
+        ...this.agentDefaults,
         ...opts,
         history,
+        // Worker 内部会按 threadId 写工作记忆，这里保持会话隔离
       });
       task.status = "done";
 
