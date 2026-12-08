@@ -33,6 +33,8 @@ export interface AgentRunOptions {
   history?: ChatMessage[];
   /** 系统提示之外的补充上下文（记忆摘要等） */
   notes?: string[];
+  /** 中止信号：每一步开始前与工具调用后检查，命中则抛错终止 */
+  signal?: AbortSignal;
 }
 
 export interface AgentDeps {
@@ -71,6 +73,10 @@ export async function runAgent(
 
   const onDelta = opts.onDelta ?? (() => {});
   const emitTool = opts.onToolEvent ?? (() => {});
+  const signal = opts.signal;
+  const ensureAlive = () => {
+    if (signal?.aborted) throw new Error("任务已被中止（可能是长时间无进展，或你手动取消）");
+  };
 
   // 模型不支持工具调用时，退化为纯文本，保证任何实现都能跑
   if (!llm.streamChat && !llm.chat) {
@@ -78,6 +84,7 @@ export async function runAgent(
   }
 
   for (let step = 0; step < maxSteps; step++) {
+    ensureAlive();
     const response = llm.streamChat
       ? await llm.streamChat(messages, { tools }, onDelta)
       : await llm.chat!(messages, { tools });
@@ -93,6 +100,7 @@ export async function runAgent(
     });
 
     for (const call of response.toolCalls) {
+      ensureAlive();
       const result = await executeToolCall(call, deps, emitTool);
       messages.push({ role: "tool", tool_call_id: call.id, content: result });
     }

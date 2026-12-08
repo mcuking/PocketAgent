@@ -22,6 +22,7 @@ import {
   DeepSeekLLM,
   FileLongTerm,
   FileSessionStore,
+  FileTaskStore,
   InMemoryWorking,
   PermissionManager,
   ToolRegistry,
@@ -130,6 +131,7 @@ function main() {
 
   const longTerm = new FileLongTerm(path.join(ensureStateDir(), "memory"));
   const sessions = new FileSessionStore(path.join(ensureStateDir(), "sessions"));
+  const taskStore = new FileTaskStore(path.join(ensureStateDir(), "tasks.json"));
 
   const router = new Router({
     llm,
@@ -138,6 +140,7 @@ function main() {
     workers: [1, 2, 3].map((i) => new ReActWorker(`w${i}`)),
     maxActiveThreads: 6,
     sessions,
+    tasks: taskStore,
     plannerMode: config.planner,
   });
 
@@ -210,13 +213,19 @@ function main() {
     out(s + "\n");
   };
 
-  // 巡检：任务长时间无进展时主动提示，不让它默默卡死
+  // 巡检：任务长时间无进展时主动提示，再卡住就强制中止，不让它默默挂着
   const watchdog = new Watchdog({
     router,
     intervalMs: 5000,
     stuckMs: 120_000,
+    abortMs: 600_000,
     onStuck: (task, idleMs) => {
-      printLine(C.yellow(`⚠ 任务 ${task.id} 已 ${Math.round(idleMs / 1000)}s 无进展，可考虑重发`));
+      printLine(
+        C.yellow(`⚠ 任务 ${task.id} 已 ${Math.round(idleMs / 1000)}s 无进展，可 /cancel 中止后 /retry`),
+      );
+    },
+    onAbort: (task) => {
+      printLine(C.red(`✕ 任务 ${task.id} 长时间无进展，已中止；/tasks 可重跑`));
     },
   });
   watchdog.start();
@@ -361,7 +370,17 @@ function main() {
   ].join("\n");
   out(banner + "\n");
 
-  rl.on("line", (line) => {
+  // 上次进程被杀时残留的任务，开工前先说一声，别让用户以为已经做完了
+  const leftovers = router.listInterrupted();
+  if (leftovers.length > 0) {
+    out(C.yellow(`⚠ 上次有 ${leftovers.length} 个任务没跑完：`) + "\n");
+    leftovers.forEach((t, i) => {
+      out(C.dim(`   ${i + 1}. [${t.threadId}] ${t.goal.slice(0, 60)}`) + "\n");
+    });
+    out(C.dim("  /retry <序号> 重跑，/tasks 查看全部") + "\n\n");
+  }
+
+  rl.on("line", async (line) => {
     // 审批答复优先
     if (approvalResolver) {
       // 审批输入不该进历史，否则上翻全是 y/a/n
@@ -405,6 +424,9 @@ function main() {
               C.dim("  /reminders    查看待触发的提醒，/unremind <序号> 取消"),
               C.dim("  /watch <路径>  文件或目录变化时主动提示"),
               C.dim("  /watches      查看正在监听的路径，/unwatch <序号> 取消"),
+              C.dim("  /tasks        查看任务列表（含上次中断未完成的）"),
+              C.dim("  /retry <序号> 重跑中断的任务"),
+              C.dim("  /cancel [序号] 中止正在跑的任务"),
               C.dim("  /exit         退出（等未完成任务收尾）"),
               C.dim("  提示：↑/↓ 翻历史；行尾 \\ 可续行；Ctrl+C 清空当前行"),
               "",
@@ -644,6 +666,76 @@ function main() {
           router.setPlannerMode(mode);
           config.planner = mode;
           out(C.green(`  → 任务拆分：${mode}`) + C.dim("（仅本次运行，持久化请改 config.json）") + "\n");
+          return prompt();
+        }
+
+        case "/tasks": {
+          const running = router.listTasks().filter((t) => !t.hidden);
+          const interrupted = router.listInterrupted();
+          if (running.length === 0 && interrupted.length === 0) {
+            out(C.dim("  没有任务记录") + "\n");
+            return prompt();
+          }
+          out("\n");
+          for (const t of running) {
+            const color =
+              t.status === "done"
+                ? C.green
+                : t.status === "failed"
+                  ? C.red
+                  : t.status === "running"
+                    ? C.yellow
+                    : C.dim;
+            out(`  ${color(t.status.padEnd(11))} [${t.threadId}] ${t.goal.slice(0, 50)}` + "\n");
+          }
+          interrupted.forEach((t, i) => {
+            out(
+              `  ${C.yellow("interrupted".padEnd(11))} ${i + 1}. [${t.threadId}] ${t.goal.slice(0, 50)}` +
+                "\n",
+            );
+          });
+          if (interrupted.length > 0) out(C.dim("  → /retry <序号> 重跑中断的任务") + "\n");
+          out("\n");
+          return prompt();
+        }
+
+        case "/retry": {
+          if (!arg) {
+            out(C.dim("  用法：/retry <序号>，先用 /tasks 查看") + "\n");
+            return prompt();
+          }
+          const task = router.retry(arg.trim(), {
+            notes: await buildNotes(),
+            onToolEvent: renderTool,
+            registry: toolRegistry,
+            permissions,
+            toolContext,
+            maxSteps: config.maxToolSteps,
+          });
+          if (!task) {
+            out(C.red(`  没有第 ${arg} 个中断任务`) + "\n");
+            return prompt();
+          }
+          pendingTasks.add(task.id);
+          out(C.green(`  ↻ 已重跑 [#${task.threadId}] ${task.goal.slice(0, 50)}`) + "\n");
+          return prompt();
+        }
+
+        case "/cancel": {
+          const running = router.listTasks().filter((t) => t.status === "running" && !t.hidden);
+          const pick = arg
+            ? running.find((t) => t.id === arg.trim()) ?? running[Number(arg) - 1]
+            : running[0];
+          if (!pick) {
+            out(C.dim("  没有正在跑的任务") + "\n");
+            return prompt();
+          }
+          const ok = router.abortTask(pick.id, "用户手动取消");
+          out(
+            ok
+              ? C.green(`  已取消 ${pick.id.slice(0, 16)}…`) + "\n"
+              : C.red("  该任务已结束，无需取消") + "\n",
+          );
           return prompt();
         }
 

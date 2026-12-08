@@ -18,6 +18,7 @@ import type { ChatMessage, LLM } from "./llm.js";
 import type { RunOptions, WorkerHandle } from "./worker.js";
 import type { LongTermMemory, WorkingMemory } from "./memory.js";
 import type { SessionStore } from "./sessions.js";
+import type { TaskStore } from "./tasks.js";
 import { planTasks, type PlannerMode, type TaskPlan } from "./planner.js";
 
 export interface RouterOptions {
@@ -31,6 +32,8 @@ export interface RouterOptions {
   agentDefaults?: Omit<RunOptions, "onDelta" | "onToolEvent" | "history">;
   /** 会话历史持久化；不传则只在内存里 */
   sessions?: SessionStore;
+  /** 任务快照；传了才能在崩溃重启后提示「上次哪些没做完」 */
+  tasks?: TaskStore;
   /** 任务拆分策略，默认启发式（零成本） */
   plannerMode?: PlannerMode;
 }
@@ -64,9 +67,14 @@ export class Router {
   private maxActiveThreads: number;
   private agentDefaults: Omit<RunOptions, "onDelta" | "onToolEvent" | "history">;
   private sessions?: SessionStore;
+  private taskStore?: TaskStore;
   private plannerMode: PlannerMode;
 
   private tasks = new Map<string, Task>();
+  /** 每个任务的中止控制器（Watchdog 硬超时用） */
+  private aborts = new Map<string, AbortController>();
+  /** 上次进程残留的未完成任务 */
+  private interrupted: Task[] = [];
   /** 每个任务的下发参数，pump 时取用 */
   private taskOpts = new Map<string, RunOptions>();
   /** 每个会话的对话历史，懒加载自 sessions */
@@ -86,7 +94,9 @@ export class Router {
     this.maxActiveThreads = opts.maxActiveThreads ?? 5;
     this.agentDefaults = opts.agentDefaults ?? {};
     this.sessions = opts.sessions;
+    this.taskStore = opts.tasks;
     this.plannerMode = opts.plannerMode ?? "heuristic";
+    this.interrupted = opts.tasks?.loadInterrupted() ?? [];
   }
 
   setPlannerMode(mode: PlannerMode): void {
@@ -105,6 +115,44 @@ export class Router {
 
   private emit(task: Task): void {
     for (const l of this.listeners) l(task);
+    this.persist();
+  }
+
+  /** 把未完成任务写成快照，供下次启动识别中断 */
+  private persist(): void {
+    // 连同“中断但还没重跑”的任务一并写回，否则用户直接退出就丢了这份待办
+    this.taskStore?.save([...this.tasks.values(), ...this.interrupted]);
+  }
+
+  /** 上次进程遗留、尚未重跑的任务 */
+  listInterrupted(): Task[] {
+    return [...this.interrupted];
+  }
+
+  /**
+   * 重跑一个中断的任务：沿用原来的会话与目标，相当于“接着干”。
+   * 按 id 或序号（/tasks 列表中的顺序）都行。
+   */
+  retry(target: string, opts: RunOptions = {}): Task | null {
+    const byId = this.interrupted.find((t) => t.id === target);
+    const byIndex = /^\d+$/.test(target) ? this.interrupted[Number(target) - 1] : undefined;
+    const origin = byId ?? byIndex;
+    if (!origin) return null;
+    this.interrupted = this.interrupted.filter((t) => t.id !== origin.id);
+    const task = this.createTask(origin.goal, origin.threadId);
+    this.taskOpts.set(task.id, opts);
+    // 重跑后立刻把「剩下的中断任务」写回去，避免快照还指着已经重跑的那条
+    this.persist();
+    this.pump();
+    return task;
+  }
+
+  /** 中止一个正在跑的任务：ReAct 循环会在下一步入口抛错退出 */
+  abortTask(id: string, reason = "任务被中止"): boolean {
+    const controller = this.aborts.get(id);
+    if (!controller) return false;
+    controller.abort(reason);
+    return true;
   }
 
   /** 会话历史：首次访问时从磁盘恢复 */
@@ -142,6 +190,7 @@ export class Router {
     };
     this.tasks.set(task.id, task);
     this.historyFor(threadId);
+    this.persist();
     return task;
   }
 
@@ -263,12 +312,15 @@ export class Router {
     this.emit(task);
 
     const history = this.historyFor(task.threadId);
+    const controller = new AbortController();
+    this.aborts.set(task.id, controller);
 
     try {
       task.result = await worker.run(task, this.llm, this.working, {
         ...this.agentDefaults,
         ...opts,
         history,
+        signal: controller.signal,
       });
       task.status = "done";
 
@@ -285,6 +337,7 @@ export class Router {
       task.updatedAt = Date.now();
       this.workerBusy.delete(worker.id);
       this.threadBusy.delete(task.threadId);
+      this.aborts.delete(task.id);
       this.taskOpts.delete(task.id);
       this.emit(task);
       this.maybeConvergeThread(task.threadId);
