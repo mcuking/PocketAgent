@@ -131,16 +131,28 @@ default › 已创建 notes/todo.md，三条待办分别是……
 | `/use <名字>` | 切换会话（带走该会话的历史上下文） |
 | `/threads` | 列出所有会话及状态 |
 | `/perm` | 查看当前权限策略 |
+| `/remind 10m 开会` | 定时提醒（`10m` / `2h` / `13:30` / `明天 9:00`） |
+| `/reminders` | 查看待触发的提醒 |
 | `/help` | 帮助 |
 | `/exit` | 退出（会等未完成任务收尾） |
 
 多会话是这套架构的核心：在一个会话里提问后立刻 `/new` 切走，原会话的 Worker 仍在后台推进，跑完会提示 `↩ [会话名] 已完成，/use <名> 查看`，互不干扰。
 
+**主动性**：`/remind 15s 起来喝口水` 之后可以直接去干别的，到点它会自己出声，不需要你再问：
+
+```
+default › /remind 15s 起来喝口水
+  ⏰ 已排定 11:41（15 秒后）：起来喝口水
+default › ⏰ [default] 提醒：起来喝口水
+```
+
+后台还有一个 Watchdog 每 5 秒巡检一次，任务超过 2 分钟没有进展会主动提示你，不会默默卡死。
+
 **其他命令**
 
 ```bash
 pnpm typecheck        # 类型检查
-pnpm test             # 17 个单测（事件过滤/记忆/Router/工具/权限/沙箱）
+pnpm test             # 25 个单测（事件过滤/记忆/Router/工具/权限/沙箱/定时）
 pnpm build            # 只编译到 dist/
 pnpm demo             # 无人交互的 mock 闭环（不读 .env，不花钱）
 ```
@@ -220,6 +232,7 @@ src/
   config.ts     # 配置、状态目录、路径沙箱
   permissions.ts# 权限三态 + 命令黑名单 + 审计
   router.ts     # 常驻路由中枢
+  scheduler.ts  # 定时触发（主动性）
   worker.ts     # 隔离 ReActWorker
   agent.ts      # ReAct 执行循环（工具调用与审批）
   memory.ts     # 长短期记忆（含文件持久化）
@@ -234,6 +247,7 @@ docs/
 test/
   core.test.ts  # 6 例：两级过滤 / 记忆 / Router+Worker 闭环
   agent.test.ts # 11 例：路径沙箱 / 权限三态 / ReAct 工具循环
+  scheduler.test.ts # 8 例：时间解析 / 定时触发 / 取消
 ```
 
 ## 技术栈
