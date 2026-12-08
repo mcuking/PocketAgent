@@ -14,17 +14,17 @@
 | 双层架构 | Router 管交互与分派，Worker 隔离并发执行 | `src/router.ts` + `src/worker.ts`，Router 一个常驻会话、Worker 每任务独立上下文 | 对齐 |
 | Router 不干重活 | A1 建议 Router 不配 Bash；A2 认为完全禁止偏激进 | 取 A2：`LOCAL_TOOL_NAMES` 只留读文件/列目录/跑短命令，提示词要求多步活派 Worker | 对齐（有取舍） |
 | Router 的命令预算 | 未提 | `ROUTER_SHELL_BUDGET_MS` 30 秒 + 拒 `sleep ≥5s`、`watch`、`tail -f`、`until` | 自加 |
-| 事件批处理 | 上一轮推理期间积压的事件合并进下一次调用 | `RouterSession` 的排队队列按批注入，一轮一次模型调用 | 对齐（缺压测数据） |
+| 事件批处理 | 上一轮推理期间积压的事件合并进下一次调用 | `RouterSession` 的排队队列按批注入，一轮一次模型调用；实测见 `docs/BATCH.md`（60 条突发零丢弃、约 400 条/秒，且单会话零重叠） | 对齐 |
 | 两级过滤 | 程序层 Fast Path + 语义层 Slow Path | `intake.gate()` 纯函数判三档强度；语义层是 `renderPolicy()` 把规则写进提示词，由模型自评 | 部分（语义层无机械判据） |
 | 准入策略可配置 | 按来源设「仅明确请求 / 候选 / 忽略」 | `DEFAULT_ADMISSION` 四格 + `IntakePolicy.mode`（off/observe/auto） | 对齐 |
 | 幂等 | 未提（A1 只说要连续） | `AgentEvent.triggerId` 去重，重投返回原任务 | 自加 |
 | 订阅直通 | Worker 订阅 Thread，后续事件程序直投 | `EventBus.deliverToSubscribers`，多对多；Router 只留概要进观测环 | 对齐 |
 | Inline & Spill | 近期可能要用的内联，长的留外面只给引用 | 事件原文进窗口、工具输出截断 + `read_events` / `read_task` / `job_output(offset)` 续读 | 对齐 |
-| 链式召回 | 每个对象有 ID，注入时内联下一跳 ID | 任务/会话/事件/job 都可按 ID 取，但注入时只带会话 ID 与最近任务摘要 | 部分 |
-| 投机执行 | 后台先按猜测动手，没被采用就丢 | 未做（需要结果暂存与撤销层） | 未做 |
+| 链式召回 | 每个对象有 ID，注入时内联下一跳 ID | 任务/会话/事件/job/消息都可按 ID 取；注入时带会话 ID、最近任务与账本里的消息 id | 部分 |
+| 投机执行 | 后台先按猜测动手，没被采用就丢 | `src/speculative.ts`：结果先入草稿区，`adopt_draft` 才转正、`drop_draft` 连带中止、超 TTL 丢弃；只对 `readOnly` 且标了 `speculative` 的规则开放，只在 `auto` 下发生 | 对齐 |
 | 异步 ReAct | start() 立即返回 Started，结果作为新事件回投 | `src/jobs.ts` 的 `JobManager`；`job_output` 一次等到终态，避免逐轮轮询 | 对齐 |
 | 多信道输出 | IM 简短（≤100 词），GitHub/邮件结构化 | 提示词按信道限长；没有按信道的格式化渲染器 | 部分 |
-| 存算分离 | 计算无状态上云，状态入 DB，端侧只留轻量 daemon | 单机单进程，状态在 `~/.pocketagent/` | 未做 |
+| 存算分离 | 计算无状态上云，状态入 DB，端侧只留轻量 daemon | `src/state.ts` 给出状态后端接口（file / http / memory）+ `StateTaskStore` 远端快照，`POCKETAGENT_STATE_URL` 一个变量切换；端侧 daemon 与历史/记忆上远端未做 | 部分 |
 | 外部 Watchdog | 主系统之外的独立 Control Loop，用模型判进展 | `src/watchdog.ts` 每 5 秒巡检 + `watchdog-judge.ts` 独立会话只回 continue/steer/abort；硬阈值兜底 | 对齐 |
 | 向 Watchdog 提问 | 维护者可用自然语言问它故障原因 | 判决与留痕可查，但没有对话入口 | 未做 |
 | 五特性（统一/连续/机动/统筹/主动） | A2 的产品框架 | 结构上分别对应：单入口、会话可续、异步不阻塞、任务表与阶段、准入闸 + 定时与事件触发 | 对齐 |
@@ -34,9 +34,9 @@
 | 读取 Worker 历史 | Router 可随时读某个 Worker 的会话 | `read_task` 返回目标、状态、阶段、最近事件、同会话兄弟任务 | 对齐 |
 | 中途纠偏 steer / queue | 立刻打断转向，还是排队等当前步走完 | `steerTask()` 立即注入；`guideTask()` 排队到下一步 | 对齐 |
 | Router 只留主干 | 只保留用户消息与最终回复，中间 Agent Loop 忽略 | `trunkOnly()` 落盘时只留主干，超出预算再压缩 | 对齐 |
-| Router 的消息模型 | 每条消息有 messageId，回复记 replyToMessageId，可沿引用链追溯 | 未做（现在是纯对话数组 + 摘要） | 未做 |
+| Router 的消息模型 | 每条消息有 messageId，回复记 replyToMessageId，可沿引用链追溯 | `src/inbox.ts` 用来源 `triggerId` 当 id，自己发出的也入账（否则别人的回复指不回来）；被挤出账本的显式返回 `gap`，`read_message` 按 id 取原文 | 部分（有 id 与引用骨架，没有 replyTo 链的自动推导） |
 | 持久化任务清单 | Router 维护一份任务清单，可选是否展示 | `tasks.json` 快照 + `/tasks`（带阶段与「在等谁」） | 对齐 |
-| 记忆按角色或项目划分 | 按 Bot 隔离，或按 Project 共享 | 只有一份长期记忆 + 会话记忆 | 未做 |
+| 记忆按角色或项目划分 | 按 Bot 隔离，或按 Project 共享 | `src/memory.ts` 的 `ScopedMemory`：项目 → 角色 → 全局三层，写只写最具体那层、读从近到远覆盖 | 对齐 |
 | 主动执行三层 | 时间触发、事件触发、目标驱动 | 定时（`src/scheduler.ts`）、事件（HTTP 入口 / 文件监听 / webhook）、目标驱动未做 | 部分 |
 | 关键状态透出 | 让人一眼看出在忙、在等人、还是完成 | `src/stage.ts`：叫停/失败/排队/收尾/在跑/待续，附「在等谁」 | 本轮补齐 |
 | 授权与接管 | 敏感操作要授权卡片，能接管 | `PermissionManager` 三态（allow/ask/deny）+ 会话内 `always`；`/cancel`、`/steer` 接管 | 对齐 |
@@ -50,11 +50,12 @@
 
 **批量到底切多细。** A2 把「按条数还是按时间窗」列为开放问题。这里没有引入窗口：上一轮没结束就继续积压，结束了立刻处理，天然在「有积压就合并、没积压就单条」之间摆动，不需要一个额外的参数去调。
 
+**「同一会话串行」写在哪里。** 文章把并行和隔离讲在一起，但没说串行该由谁保证。这里的教训是实测算出来的：规则只写在队列路径（`pump`）里，绕过队列的入口就没有它，8 条连发实测三个任务同跑一个会话。所以串行放在唯一执行入口 `runTask` 上，并且回归测试只看时间线不看内部标志——标志当时也是「有」的，只是有人绕过了它。
+
 ## 还没做的，按值不值得做排序
 
-1. Router 的消息模型（`messageId` + `replyToMessageId` + 按引用链翻阅）——长程连续性的基础，也是现在 `trunkOnly()` 唯一的短板。
-2. 语义层过滤的机械判据（现在是模型按提示词自评，规则写错了没人拦）。
-3. 投机执行，需要先有结果暂存与撤销层，否则只是白烧算力。
-4. 按角色/项目划分记忆。
-5. 存算分离与端侧 daemon——会改产品形态，最后做。
-6. 批处理的压测数据：机制有了，但没有 A1 §7.2 那样的曲线来证明它真的降低了单个决定的分摊耗时。
+1. `replyToMessageId` 的自动推导：消息账本已有 id 与引用骨架，但「这条在回哪条」仍要模型自己说，不能从时间线推出来。
+2. 语义层过滤的机械判据（现在是模型按提示词自评，规则写错了没人拦；写了 `match` 的规则才有机械判据）。
+3. 端侧 daemon 与历史/记忆也搬上状态后端——会改产品形态，最后做。
+4. 按平台的准入表（现在全局一张，多入口接不同 IM 时需要分开）。
+5. Eval 超时与 `unavailable` 记账：模型不可用时现在只当「这轮没做判断」。

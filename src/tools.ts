@@ -26,9 +26,24 @@ export interface ToolContext {
    * 而后台作业的存在意义就是跑长命令。两者混用会让 sleep 300 在 60 秒被杀。
    */
   jobTimeoutMs?: number;
-  /** 长期记忆写入入口（update_memory 工具用） */
-  remember?: (ns: string, key: string, value: unknown) => Promise<void>;
-  recall?: (ns: string) => Promise<{ key: string; value: unknown }[]>;
+  /** 当前任务所属会话：记忆作用域按它取，别的工具也用得上 */
+  threadId?: string;
+  /** 这次运行的角色/项目作用域，用来把记忆写进对的那一层 */
+  scope?: { role?: string; project?: string };
+  /**
+   * 长期记忆写入入口（update_memory 工具用）。
+   * 带 scope：写进「这个项目/这个角色」那一层，而不是污染全局。
+   */
+  remember?: (
+    ns: string,
+    key: string,
+    value: unknown,
+    scope?: { role?: string; project?: string },
+  ) => Promise<void>;
+  recall?: (
+    ns: string,
+    scope?: { role?: string; project?: string },
+  ) => Promise<{ key: string; value: unknown }[]>;
 }
 
 export interface ToolSpec {
@@ -218,8 +233,13 @@ export const updateMemoryTool: ToolSpec = {
   summarize: (a) => `记住 ${a.ns}/${a.key}`,
   async run(args, ctx) {
     if (!ctx.remember) throw new Error("当前运行环境未接入长期记忆");
-    await ctx.remember(str(args, "ns"), str(args, "key"), str(args, "value"));
-    return `已记住 ${String(args.ns)}/${String(args.key)}`;
+    await ctx.remember(str(args, "ns"), str(args, "key"), str(args, "value"), ctx.scope);
+    const where = ctx.scope?.project
+      ? `（本项目的约定，别的项目看不到）`
+      : ctx.scope?.role
+        ? `（本角色的口径）`
+        : `（全局）`;
+    return `已记住 ${String(args.ns)}/${String(args.key)}${where}`;
   },
 };
 

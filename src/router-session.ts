@@ -19,6 +19,7 @@ import type { ChatMessage, ChatOptions, ChatResponse, LLM, OpenAITool, ToolCall 
 import type { AgentEvent, Task } from "./types.js";
 import type { IntakeRule } from "./intake.js";
 import { deriveStage } from "./stage.js";
+import { Inbox } from "./inbox.js";
 import type { SessionStore } from "./sessions.js";
 import type { PermissionManager } from "./permissions.js";
 import type { ToolContext, ToolRegistry } from "./tools.js";
@@ -48,7 +49,16 @@ export interface RouterSessionDeps {
   steer(taskId: string, note: string): boolean;
   cancel(taskId: string): boolean;
   /** 对用户说话 */
-  reply(text: string): void;
+  reply(text: string, threadId?: string): void;
+  /** 消息账本：read_message 沿引用链翻历史用 */
+  inbox?: import("./inbox.js").Inbox;
+  /** 草稿区：投机执行的结果在这里等一个决定 */
+  drafts?: {
+    list(): import("./speculative.js").Draft[];
+    get(id: string): import("./speculative.js").Draft | undefined;
+    adoptDraft(id: string): { ok: boolean; reason?: string };
+    dropDraft(id: string): { ok: boolean; reason?: string };
+  };
   sessions?: SessionStore;
   contextBudget?: ContextBudget | false;
   /** 单轮最多几次模型调用，默认 6 */
@@ -198,6 +208,55 @@ const MANAGEMENT_TOOLS: OpenAITool[] = [
   {
     type: "function",
     function: {
+      name: "list_drafts",
+      description: "列出投机执行先做出来的草稿（还没被采用的结果）。回答\"先做的那份呢\"用它。",
+      parameters: { type: "object", properties: {}, required: [] },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "adopt_draft",
+      description: "把草稿转正：它的结果从这一刻起算数，作为正式结果呈现。用户点头\"就用这个\"时调它。",
+      parameters: {
+        type: "object",
+        properties: { draftId: { type: "string", description: "草稿 id，形如 draft_1" } },
+        required: ["draftId"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "drop_draft",
+      description: "丢掉草稿：连带停掉还在跑的任务。用户说\"不用了\"\"重新来\"时调它。",
+      parameters: {
+        type: "object",
+        properties: { draftId: { type: "string" } },
+        required: ["draftId"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "read_message",
+      description:
+        "按消息 id 读原文，并沿\"这条在回复哪条\"往上追（默认 3 跳）。用户说\"刚才那个\"\"上面说的\"而你分不清指哪句时用它，不要猜。",
+      parameters: {
+        type: "object",
+        properties: {
+          messageId: { type: "string", description: "消息 id（事件信封里 [] 中的那个）" },
+          depth: { type: "number", description: "往上追几跳，默认 3，最多 8" },
+          replies: { type: "boolean", description: "同时看谁回复了这条（只看一层）" },
+        },
+        required: ["messageId"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
       name: "steer_task",
       description: "任务仍在跑时追加要求或修正方向；会在该任务之后向同一会话排一条新指令。",
       parameters: {
@@ -272,9 +331,13 @@ function envelope(event: AgentEvent): string {
 
 export function renderBatch(batch: QueuedEvent[]): string {
   const parts = batch.map(({ event }, i) => {
+    // 优先给来源消息 id：它和消息账本是同一个键，模型才能拿它去 read_message。
+    // 本进程 id 每次重投都会变，用它当引用等于给了一条会失效的指针。
+    const ref = event.triggerId ?? event.id;
     const head =
-      `【事件 ${i + 1}/${batch.length}】id=${event.id} 来源=${event.source}` +
+      `【事件 ${i + 1}/${batch.length}】id=${ref} 来源=${event.source}` +
       (event.threadId ? ` 会话=${event.threadId}` : "") +
+      (event.meta?.replyToMessageId ? ` 回复=${String(event.meta.replyToMessageId)}` : "") +
       envelope(event);
     const taskId = typeof event.meta?.taskId === "string" ? event.meta.taskId : undefined;
     const status = typeof event.meta?.status === "string" ? event.meta.status : undefined;
@@ -312,6 +375,8 @@ export class RouterSession {
   private queue: QueuedEvent[] = [];
   private running: Promise<void> | null = null;
   private messages: ChatMessage[] | null = null;
+  /** 本轮批事件涉及的会话（回复登记归属用） */
+  private batchThreadIds: string[] = [];
   private lastBatch = 0;
   private turns = 0;
   private maxSteps: number;
@@ -410,6 +475,8 @@ export class RouterSession {
   }
 
   private async runBatch(batch: QueuedEvent[]): Promise<void> {
+    // 这一批主要属于哪个会话：回复要记到那个会话名下，不然账本里"我"说的话是没有归属的
+    this.batchThreadIds = [...new Set(batch.map((q) => q.event.threadId).filter(Boolean))] as string[];
     const messages = await this.loadMessages();
     messages.push({ role: "user", content: this.renderIncoming(batch) });
 
@@ -423,7 +490,7 @@ export class RouterSession {
 
       // 有话说就说，调度轮里也可以先安抚一句
       if (response.content?.trim()) {
-        this.deps.reply(response.content.trim());
+        this.deps.reply(response.content.trim(), this.batchThreadIds[0]);
         replied = true;
       }
 
@@ -518,6 +585,16 @@ export class RouterSession {
         .map((t) => `${t.id}(${t.status}) ${t.goal.replace(/\s+/g, " ").slice(0, 40)}`)
         .join("；");
       lines.push(`会话 ${thread} 最近的活：${brief}`);
+    }
+
+    // 最近说过的话，带 id：模型才知道"可以按 id 去翻"，而不是凭记忆猜"刚才那句"
+    if (this.deps.inbox) {
+      for (const thread of threads.slice(0, 2)) {
+        const recent = this.deps.inbox.recent(thread, 4);
+        if (recent.length === 0) continue;
+        lines.push(`会话 ${thread} 最近的消息（可用 read_message 追引用链）：`);
+        for (const rec of recent.reverse()) lines.push(`  ${Inbox.render(rec)}`);
+      }
     }
 
     return `【系统提醒 · 不是用户说的话】\n${lines.join("\n")}\n以上是环境与历史事实，用户这次说的话在下面。`;
@@ -647,6 +724,57 @@ export class RouterSession {
             result: t.result ? clip(t.result, 200) : undefined,
           }));
           return tasks.length ? JSON.stringify(tasks) : "当前没有任务";
+        }
+        case "list_drafts": {
+          const store = this.deps.drafts;
+          if (!store) return "草稿区没接上（这次运行没有投机执行）";
+          const list = store.list();
+          if (list.length === 0) return "没有草稿";
+          return JSON.stringify(
+            list.map((d) => ({
+              draftId: d.id,
+              status: d.status,
+              goal: d.goal.slice(0, 100),
+              // 结果只在 ready 之后才有，别让模型以为"没结果=失败了"
+              result: d.result ? clip(d.result, 300) : undefined,
+              at: d.at,
+            })),
+          );
+        }
+        case "adopt_draft": {
+          const store = this.deps.drafts;
+          if (!store) return "草稿区没接上";
+          const r = store.adoptDraft(str("draftId"));
+          return r.ok ? `已采用 ${str("draftId")}，结果从这一刻起算数。` : `采用不了：${r.reason}`;
+        }
+        case "drop_draft": {
+          const store = this.deps.drafts;
+          if (!store) return "草稿区没接上";
+          const r = store.dropDraft(str("draftId"));
+          return r.ok ? `已丢掉 ${str("draftId")}` : `丢不掉：${r.reason}`;
+        }
+        case "read_message": {
+          const inbox = this.deps.inbox;
+          if (!inbox) return "消息账本没接上（这次运行没有记账）";
+          const id = str("messageId");
+          const depth = Math.min(Math.max(Number(args.depth ?? 3) || 3, 1), 8);
+          const { records, gap } = inbox.chain(id, depth);
+          if (records.length === 0) {
+            const why = inbox.status(id);
+            return why === "evicted"
+              ? `消息 ${id} 已经被挤出账本（只保留最近若干条），原文取不回来了。`
+              : `账本里没有消息 ${id}。`;
+          }
+          const out: Record<string, unknown> = {
+            messageId: id,
+            chain: records.map((r) => Inbox.render(r)),
+          };
+          // 断链要说清为什么断：不说，模型会以为上面就没有了，把半条链当全链
+          if (gap) out.chainStopsAt = `${gap.at}：${gap.why}`;
+          if (args.replies === true) {
+            out.repliedBy = inbox.repliesTo(id).map((r) => Inbox.render(r));
+          }
+          return JSON.stringify(out);
         }
         case "read_task": {
           const id = str("taskId");

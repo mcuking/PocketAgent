@@ -23,7 +23,10 @@ import {
   FileLongTerm,
   FileSessionStore,
   FileTaskStore,
+  StateTaskStore,
+  openBackend,
   InMemoryWorking,
+  ScopedMemory,
   PermissionManager,
   ToolRegistry,
   Scheduler,
@@ -115,7 +118,7 @@ function saveHistory(lines: string[]): void {
   }
 }
 
-function main() {
+async function main() {
   const config = loadConfig();
   const { llm, label } = pickLLM();
 
@@ -134,7 +137,19 @@ function main() {
 
   const longTerm = new FileLongTerm(path.join(ensureStateDir(), "memory"));
   const sessions = new FileSessionStore(path.join(ensureStateDir(), "sessions"));
-  const taskStore = new FileTaskStore(path.join(ensureStateDir(), "tasks.json"));
+  // 状态后端：设了 POCKETAGENT_STATE_URL 就放远端，否则照旧写本地。
+  // 计算侧不因此改变任何行为，只是读写状态多走一层（见 src/state.ts）。
+  const stateBackend = openBackend({
+    stateUrl: config.stateUrl,
+    token: process.env.POCKETAGENT_STATE_TOKEN,
+    root: path.join(ensureStateDir(), "state"),
+  });
+  const taskStore =
+    stateBackend.kind === "file"
+      ? new FileTaskStore(path.join(ensureStateDir(), "tasks.json"))
+      : new StateTaskStore(stateBackend);
+  // 远端快照必须在 Router 构造前读到：构造时就要把上次没完成的活捞出来问用户
+  if (taskStore instanceof StateTaskStore) await taskStore.hydrate();
 
   /** 上下文压缩的提示要等 printLine 定义好才能落地，这里先留个转接点 */
   let compactNotice: ((threadId: string, info: CompactInfo) => void) | null = null;
@@ -167,9 +182,12 @@ function main() {
     workspace: config.workspace,
     commandTimeoutMs: config.commandTimeoutMs,
     jobTimeoutMs: config.jobTimeoutMs,
-    remember: (ns: string, key: string, value: unknown) => longTerm.set(ns, key, value),
-    recall: async (ns: string) =>
-      (await longTerm.all(ns)).map((i) => ({ key: i.key, value: i.value })),
+    // 记忆按作用域分层：项目 > 角色 > 全局。写只写最具体那层，
+    // 读从近到远第一个有值的就是答案——换项目自然看不到别的项目的约定
+    remember: (ns: string, key: string, value: unknown, scope?: { role?: string; project?: string }) =>
+      new ScopedMemory(longTerm, scope ?? {}).set(ns, key, value),
+    recall: async (ns: string, scope?: { role?: string; project?: string }) =>
+      (await new ScopedMemory(longTerm, scope ?? {}).all(ns)).map((i) => ({ key: i.key, value: i.value })),
   };
 
   const toolRegistry = new ToolRegistry();
@@ -526,6 +544,7 @@ function main() {
               C.dim("  /cancel [序号] 中止正在跑的任务"),
               C.dim("  /steer <序号> <一句话>  立即纠正正在跑的任务（下一步生效）"),
               C.dim("  /intake       查看最近的事件准入判定（哪条被收了、哪条被挡了、为什么）"),
+              C.dim("  /drafts       查看投机执行先做出来的草稿，/adopt 转正 /drop 丢掉"),
               C.dim("  /exit         退出（等未完成任务收尾）"),
               C.dim("  提示：↑/↓ 翻历史；行尾 \\ 可续行；Ctrl+C 清空当前行"),
               C.dim("  换个入口：pocketagent serve --port 4318（HTTP / SSE / webhook）"),
@@ -930,6 +949,42 @@ function main() {
           return prompt();
         }
 
+        case "/drafts": {
+          const list = router.drafts.list();
+          if (list.length === 0) {
+            out(C.dim("  没有草稿（投机执行只在规则声明 speculative 时发生）") + "\n");
+            return prompt();
+          }
+          for (const d of list) {
+            const tag = d.status === "ready" ? C.green("等确认") : d.status === "running" ? C.yellow("在跑") : C.dim(d.status);
+            out(`  ${d.id} ${tag} [${d.threadId}] ${d.goal.slice(0, 44)}\n`);
+          }
+          out(C.dim("  → /adopt <草稿id> 转正，/drop <草稿id> 丢掉") + "\n");
+          return prompt();
+        }
+
+        case "/adopt": {
+          const id = arg.trim();
+          if (!id) {
+            out(C.dim("  用法：/adopt draft_1") + "\n");
+            return prompt();
+          }
+          const r = router.adoptDraft(id);
+          out(r.ok ? C.green(`  已采用 ${id}`) + "\n" : C.red(`  ${r.reason}`) + "\n");
+          return prompt();
+        }
+
+        case "/drop": {
+          const id = arg.trim();
+          if (!id) {
+            out(C.dim("  用法：/drop draft_1") + "\n");
+            return prompt();
+          }
+          const r = router.dropDraft(id);
+          out(r.ok ? C.green(`  已丢掉 ${id}`) + "\n" : C.red(`  ${r.reason}`) + "\n");
+          return prompt();
+        }
+
         case "/exit":
         case "/quit": {
           closed = true;
@@ -938,6 +993,8 @@ function main() {
           watchdog.stop();
           void (async () => {
             await drain("等待");
+            // 退出前把最后一次快照刷完：留一份只在内存里的任务表等于没存
+            if (taskStore instanceof StateTaskStore) await taskStore.flush();
             out(C.dim("  再见。") + "\n");
             saveHistory(rl.history);
             rl.close();
@@ -1002,5 +1059,5 @@ if (command === "serve") {
   const { runServe } = await import("./serve.js");
   await runServe(process.argv.slice(3));
 } else {
-  main();
+  await main();
 }

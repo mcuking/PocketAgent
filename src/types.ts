@@ -89,6 +89,13 @@ export interface Task {
    * 后来的消息不该自动把它续起来；系统失败/正常结束都可以续。
    */
   stoppedByPerson?: boolean;
+  /**
+   * 投机任务：没有明确请求时先在后台干，结果进草稿区等确认。
+   * 这种任务不能有副作用——不可回滚的活不许投机，见 `src/speculative.ts`。
+   */
+  speculative?: boolean;
+  /** 投机任务对应的草稿 id */
+  draftId?: string;
 }
 
 /**

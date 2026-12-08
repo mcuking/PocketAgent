@@ -38,8 +38,8 @@ Super-agent 的定义是：**打破 Agent 与单次手动会话的绑定，成�
 
 1. **前端交互与控制** —— 一切入口收敛到 `Router.ingest()`，不绑定任何单次会话。
 2. **事件分发** —— 进门先过 `src/intake.ts` 的准入闸：谁说的、有没有 @、是不是 bot、该会话是否已有在办的活，纯规则零成本判出 `explicit` / `inferred` / `none`，并留一份 `Mandate`（谁、凭什么、按哪条规则放行）。过了闸的事件再由 `EventBus` 两级 Filter（程序层快路径 + 语义层慢路径）路由到所属 Thread。
-3. **路由调度与任务执行** —— `Router` 有两种形态。`llm`（默认）是一个常驻模型会话，读一批事件后自己决定：直接回答、派 `dispatch_worker`、还是给在跑的任务 `steer_task`；用户只听到它一个声音。`program` 则纯按 `threadId` 分派，用词表判拆分，不调模型。两者共用同一套 Worker 池；多个 `ReActWorker` 并发、互不干扰。
-4. **长短期记忆** —— `LongTermMemory` 存跨会话稳定事实，`WorkingMemory` 存 thread 内临时状态，会话收敛即清理。
+3. **路由调度与任务执行** —— `Router` 有两种形态。`llm`（默认）是一个常驻模型会话，读一批事件后自己决定：直接回答、派 `dispatch_worker`、还是给在跑的任务 `steer_task`；用户只听到它一个声音。`program` 则纯按 `threadId` 分派，用词表判拆分，不调模型。两者共用同一套 Worker 池；多个 `ReActWorker` 并发、互不干扰。同一会话严格串行（串行放在唯一执行入口上，不是某条路径各写一遍），不同会话并发到 Worker 数为止。
+4. **长短期记忆** —— `LongTermMemory` 存跨会话稳定事实，按 项目 → 角色 → 全局 分三层（写只写最具体那层，读从近到远），换个项目自然看不到上一个项目的约定；`WorkingMemory` 存 thread 内临时状态，会话收敛即清理。
 5. **主动触发与运行环境** —— `Watchdog` 监督任务进展：2 分钟没进展时先请一个独立模型会话判断「在推进 / 方向偏了 / 卡死」，偏了就注入一句具体纠正，真卡死才中止；10 分钟硬中止兜底，不交给模型。任务快照让崩溃后能接着干；定时器与文件监听可主动触发新事件。
 
 ## 五项产品特性如何体现
@@ -152,6 +152,9 @@ default › 已创建 notes/todo.md，三条待办分别是……
 | `/cancel [序号]` | 中止正在跑的任务 |
 | `/steer <序号> <一句话>` | 立即纠正正在跑的任务，下一步就生效 |
 | `/intake` | 查看最近的事件准入判定：哪条被收下、哪条被挡下、依据是什么 |
+| `/drafts` | 查看「猜着先做一遍」的草稿（含状态与过期时间） |
+| `/adopt <草稿id>` | 采用草稿：结果转正并接进会话 |
+| `/drop <草稿id>` | 丢弃草稿（连带中止还在跑的那个任务） |
 | `/exit` | 退出（会等未完成任务收尾） |
 
 **崩了也不丢活**：正在跑的任务会不断写快照到 `~/.pocketagent/tasks.json`，进程被杀后重启会先说一声：
@@ -209,7 +212,7 @@ default › ⏰ [default] 提醒：起来喝口水
 
 ```bash
 pnpm typecheck        # 类型检查
-pnpm test             # 169 个单测（事件/记忆/Router/工具/权限/沙箱/定时/规划/会话/监听/恢复/压缩/HTTP/调度会话/全双工与作业/准入闸与授权/模型化巡检）
+pnpm test             # 202 个单测（事件/记忆/Router/工具/权限/沙箱/定时/规划/会话/监听/恢复/压缩/HTTP/调度会话/全双工与作业/准入闸与授权/模型化巡检）
 pnpm build            # 只编译到 dist/
 pnpm demo             # 无人交互的 mock 闭环（不读 .env，不花钱）
 ```
@@ -343,6 +346,10 @@ src/
   trace.ts      # 任务进展留痕（区分「在动」与「在推进」）
   guidance.ts   # 中途纠偏（下一步生效的注入队列）
   jobs.ts       # 后台作业（run_shell 的异步底座）
+  inbox.ts      # 消息账本（消息 id / 引用 / 断链显式说 gap）
+  stage.ts      # 阶段视图（说清「卡在等谁」，不只报状态）
+  speculative.ts# 草稿区（猜着做的活：采用才转正，没采用等于没发生）
+  state.ts      # 状态后端（file / http / memory，为计算与状态分离留缝）
   server.ts     # HTTP 入口（POST /ingest、SSE /events、webhook）
   serve.ts      # `pocketagent serve`：无人值守模式
   cli.ts        # 交互式对话终端（pnpm start 入口）
@@ -352,20 +359,27 @@ docs/
   ROADMAP.md    # 功能开发计划（P0~P7）
   IMPLEMENTATION.md # 实现原理（按章讲「为什么这么写」）
   ALIGNMENT.md      # 与两篇公开 Super-agent 文章的逐条对照（含未做项）
+  BATCH.md          # 批处理实测数据（scripts/batch-probe.mjs 可复算）
 test/
   core.test.ts  # 6 例：两级过滤 / 记忆 / Router+Worker 闭环
-  intake.test.ts # 26 例：准入强度 / 幂等去重 / observe 只记不派 / 授权凭据 / 策略版本 / 续接边界
-  agent.test.ts # 11 例：路径沙箱 / 权限三态 / ReAct 工具循环
+  intake.test.ts # 31 例：准入强度 / 幂等去重 / observe 只记不派 / 授权凭据 / 策略版本 / 续接边界
+  agent.test.ts # 15 例：路径沙箱 / 权限三态 / ReAct 工具循环
   scheduler.test.ts # 12 例：时间解析 / 定时触发 / 每日重复 / 取消
   planner.test.ts   # 17 例：任务拆分 / 并发与串行 / 会话落盘
   watcher.test.ts   # 4 例：文件监听 / 去抖 / 取消
   tasks.test.ts     # 11 例：任务快照 / 中断恢复 / 中止 / 收尾期作业 / Watchdog 硬超时
-  duplex.test.ts    # 15 例：后台作业 / 前台不阻塞 / 订阅直通 / Router 动手能力 / 作业结果补投
+  duplex.test.ts    # 15 例（含 1 例需真实模型时跳过）：后台作业 / 前台不阻塞 / 订阅直通 / Router 动手能力 / 作业结果补投
   watchdog.test.ts  # 17 例：判官输出解析 / 进展留痕 / 立即注入 / 硬阈值兜底
   jobs.test.ts      # 4 例：等结果只等自己的作业 / 超时不牵连别人
   server.test.ts    # 11 例：HTTP 投递 / webhook / 口令 / 重跑 / SSE
   context.test.ts   # 12 例：体积估算 / 摘要幂等 / 失败退化 / Router 接入
   stage.test.ts     # 7 例：阶段判定 / 收尾期不让报「已完成」
+  inbox.test.ts     # 7 例：消息账本 / 引用追溯 / 被挤出的显式 gap
+  speculative.test.ts # 7 例：草稿转正 / 丢弃连带中止 / 超时过期
+  memory-scope.test.ts # 5 例：项目>角色>全局 / 写只写最具体那层
+  state.test.ts     # 6 例：状态后端 / key 不越界 / 远端快照恢复
+  serial.test.ts    # 3 例：同会话零重叠 / 跨会话并发到 Worker 数 / 不双开
+  router-session.test.ts # 12 例：常驻会话 / 策略段 / 现场信息 / 工具边界
   compact-live.test.ts  # 1 例真实模型压缩验收（无 key 时跳过）
 ```
 

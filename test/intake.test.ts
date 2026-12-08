@@ -352,3 +352,56 @@ describe("策略段进提示词：配置变了，模型下一轮就知道", () =
     expect(llm.seen[1]).toContain("候选处置：off");
   });
 });
+
+describe("规则的机械判据：配了却一条不命中，就不许自己找活干", () => {
+  const rule = {
+    id: "alert",
+    name: "线上告警",
+    instruction: "监控告警需要判断是否动手",
+    match: { keywords: ["告警", "5xx"] },
+  };
+
+  it("命中关键词的候选放行，并记下命中的规则 id", () => {
+    const verdict = gate(
+      createEvent("user", "订单接口开始 5xx 了", { threadId: "t", meta: { sender: "老王" } }),
+      { ...DEFAULT_INTAKE, allowedSenders: ["老王"], rules: [rule] },
+    );
+    expect(verdict.strength).toBe("inferred");
+    expect(verdict.ruleIds).toEqual(["alert"]);
+  });
+
+  it("配了机械判据却一条不命中 → 直接过滤，并说明是判据没过", () => {
+    const verdict = gate(
+      createEvent("user", "中午吃什么", { threadId: "t", meta: { sender: "老王" } }),
+      { ...DEFAULT_INTAKE, allowedSenders: ["老王"], rules: [rule] },
+    );
+    expect(verdict.strength).toBe("none");
+    expect(verdict.reason).toContain("机械判据未通过");
+  });
+
+  it("只有说明、没有判据的规则不参与硬拦（早期规则说不清条件）", () => {
+    const soft = { id: "vague", name: "看着办", instruction: "你觉得该动手就动手" };
+    const verdict = gate(
+      createEvent("user", "随便聊聊", { threadId: "t", meta: { sender: "老王" } }),
+      { ...DEFAULT_INTAKE, allowedSenders: ["老王"], rules: [soft] },
+    );
+    expect(verdict.strength).toBe("inferred");
+  });
+
+  it("明确请求不受规则影响：没命中任何规则也照进", () => {
+    const verdict = gate(
+      createEvent("user", "帮我看看磁盘", { threadId: "t", meta: { sender: "老王", mention: true } }),
+      { ...DEFAULT_INTAKE, allowedSenders: ["老王"], rules: [rule] },
+    );
+    expect(verdict.strength).toBe("explicit");
+  });
+
+  it("停用的规则不算判据，也不算「配了判据」", () => {
+    const disabled = { ...rule, enabled: false };
+    const verdict = gate(
+      createEvent("user", "中午吃什么", { threadId: "t", meta: { sender: "老王" } }),
+      { ...DEFAULT_INTAKE, allowedSenders: ["老王"], rules: [disabled] },
+    );
+    expect(verdict.strength).toBe("inferred");
+  });
+});

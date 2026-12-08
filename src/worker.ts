@@ -30,6 +30,8 @@ export interface RunOptions {
   registry?: ToolRegistry;
   permissions?: PermissionManager;
   toolContext?: ToolContext;
+  /** 记忆作用域（角色/项目），由 Router 按会话给出 */
+  scope?: { role?: string; project?: string };
   maxSteps?: number;
   /** 中止信号：Watchdog 判定卡死时下发，ReAct 循环在步与步之间检查 */
   signal?: AbortSignal;
@@ -75,7 +77,9 @@ export class ReActWorker implements WorkerHandle {
         llm,
         registry: opts.registry,
         permissions: opts.permissions,
-        toolContext: opts.toolContext,
+        // 带上会话与作用域：记忆要写进「这个项目/这个角色」那一层，
+        // 否则一条项目约定会悄悄变成所有项目的约定
+        toolContext: { ...opts.toolContext, threadId: task.threadId, scope: opts.scope ?? opts.toolContext.scope },
         maxSteps: opts.maxSteps ?? 12,
       }, {
         onDelta: opts.onDelta,
