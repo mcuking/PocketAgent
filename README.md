@@ -121,6 +121,12 @@ Two deliberate choices:
 
 ## Design notes
 
+How each mechanism actually works — why the router serializes one thread but
+parallelizes threads, why context is compacted by volume instead of message
+count, why `/retry` exists separately from `/ingest` — is documented in
+[docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md) (Chinese, with file and
+function references).
+
 - **Unity** — one persistent Router serves every surface; no per-session binding.
 - **Continuity** — long-term memory persists across sessions, and long threads are
   compacted into an inline summary instead of losing early context or blowing the
@@ -158,6 +164,7 @@ src/
   cli.ts        # interactive terminal
 docs/
   ROADMAP.md    # P0..P6 plan and completion notes
+  IMPLEMENTATION.md  # how it works, chapter by chapter (Chinese)
 test/           # 84 cases: events, memory, router, tools, permissions,
                 # planning, sessions, compaction, scheduling, watching,
                 # recovery, HTTP entry
