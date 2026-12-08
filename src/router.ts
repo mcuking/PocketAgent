@@ -602,6 +602,12 @@ export class Router {
             ? { registry, context: toolContext, permissions: this.agentDefaults.permissions }
             : undefined,
         recentEvents: (limit) => this.recentEvents(limit),
+        policy: () => ({
+          version: this.intakeVersion,
+          mode: this.intake.mode,
+          rules: this.intake.rules ?? [],
+          allowedSenders: this.intake.allowedSenders,
+        }),
         reply: (text) =>
           this.onReply?.(text, this.lastTurnInfo ?? { batch: 1, steps: 0, dispatched: [], replied: true }),
         dispatch: (goal, threadId) => this.dispatchFromRouter(goal, threadId),

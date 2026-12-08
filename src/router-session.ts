@@ -17,6 +17,7 @@
 
 import type { ChatMessage, ChatOptions, ChatResponse, LLM, OpenAITool, ToolCall } from "./llm.js";
 import type { AgentEvent, Task } from "./types.js";
+import type { IntakeRule } from "./intake.js";
 import type { SessionStore } from "./sessions.js";
 import type { PermissionManager } from "./permissions.js";
 import type { ToolContext, ToolRegistry } from "./tools.js";
@@ -66,6 +67,11 @@ export interface RouterSessionDeps {
   jobs?: JobManager;
   /** 程序层已直通给 Worker 的事件（Router 仍观测全局状态） */
   recentEvents?: (limit: number) => ObservedEvent[];
+  /**
+   * 当前准入策略。每次调模型都重新取一次，而不是启动时抄进提示词：
+   * 策略可能在会话存活期间改掉，抄一次就会让模型一直按旧规则说话。
+   */
+  policy?: () => { version: string; mode: string; rules: IntakeRule[]; allowedSenders?: string[] };
 }
 
 /** Router 观测到的一条事件：知道「有这件事、投给了几个 Worker」，细节按 id 取 */
@@ -490,7 +496,45 @@ export class RouterSession {
         this.deps.sessions?.save(this.threadId, history);
       }
     }
-    return [{ role: "system", content: ROUTER_PROMPT }, ...history];
+    return [{ role: "system", content: `${ROUTER_PROMPT}${this.renderPolicy()}` }, ...history];
+  }
+
+  /**
+   * 策略段（每次都重新拼）。
+   *
+   * 为什么放在系统提示词最后：策略是唯一会随配置变的部分，放末尾意味着
+   * 改策略只影响这一段，前面的角色与纪律文本逐字不变——缓存能命中，
+   * 也便于对照两次请求到底差在哪。
+   *
+   * 为什么一定要写进提示词：闸门只决定"事件有没有资格进来"，进来之后
+   * 「这条消息要不要动手、值不值得打扰人」仍要模型判断。它得知道当前是
+   * auto 还是 observe，否则会按默认的激进程度行事，与配置不一致。
+   */
+  private renderPolicy(): string {
+    const policy = this.deps.policy?.();
+    if (!policy) return "";
+    const rules = policy.rules.filter((r) => r.enabled !== false);
+    const lines = [
+      "",
+      "【当前策略】",
+      `版本：${policy.version}；候选处置：${policy.mode}`,
+      "明确请求（有人直接要求你做某件事）不受候选处置限制。",
+    ];
+    if (policy.allowedSenders && policy.allowedSenders.length > 0) {
+      lines.push(`允许发起工作的人：${policy.allowedSenders.join("、")}（其他人只有明确 @ 才算请求）。`);
+    }
+    if (rules.length === 0) {
+      lines.push("没有启用任何准入规则：除了明确请求，不要自己判断某条消息值得动手。");
+    } else {
+      lines.push("准入规则（判断一条消息是否值得动手时按这些规则；命中哪条要在心里说清楚）：");
+      for (const r of rules) lines.push(`- ${r.name}（${r.id}）：${r.instruction}`);
+    }
+    if (policy.mode === "observe") {
+      lines.push("当前是观察模式：候选不会真的派活，你只需要说明「本会怎么处理」，不要动手。");
+    } else if (policy.mode === "off") {
+      lines.push("当前候选处置为 off：候选一律不动手，只有明确请求才回应。");
+    }
+    return lines.join("\n");
   }
 
   /**

@@ -289,3 +289,34 @@ describe("现场信息：模型必须知道自己在什么处境里", () => {
     expect(last).toContain("统计 src 行数");
   });
 });
+
+describe("策略段进提示词：配置变了，模型下一轮就知道", () => {
+  it("提示词里带版本、模式与启用中的规则", async () => {
+    const llm = new TalkerLLM();
+    const router = makeRouter(llm, {
+      ...DEFAULT_INTAKE,
+      mode: "observe",
+      rules: [{ id: "alert", name: "值班告警", instruction: "线上监控告警，需要判断是否动手" }],
+    });
+    router.post(createEvent("user", "在吗", { threadId: "t1", meta: { sender: "老王", mention: true }, triggerId: "p1" }));
+    await new Promise((r) => setTimeout(r, 60));
+    const sys = llm.seen[0] ?? "";
+    expect(sys).toContain("【当前策略】");
+    expect(sys).toContain("候选处置：observe");
+    expect(sys).toContain("值班告警（alert）");
+    expect(sys).toContain("观察模式");
+  });
+
+  it("改策略后下一轮提示词立刻换掉，不用重启", async () => {
+    const llm = new TalkerLLM();
+    const router = makeRouter(llm, { ...DEFAULT_INTAKE, mode: "auto" });
+    router.post(createEvent("user", "第一句", { threadId: "t2", meta: { sender: "老王", mention: true }, triggerId: "q1" }));
+    await new Promise((r) => setTimeout(r, 60));
+    expect(llm.seen[0]).toContain("候选处置：auto");
+
+    router.setIntake({ ...DEFAULT_INTAKE, mode: "off" });
+    router.post(createEvent("user", "第二句", { threadId: "t2", meta: { sender: "老王", mention: true }, triggerId: "q2" }));
+    await new Promise((r) => setTimeout(r, 60));
+    expect(llm.seen[1]).toContain("候选处置：off");
+  });
+});
