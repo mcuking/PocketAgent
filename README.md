@@ -52,12 +52,46 @@ Super-agent 的定义是：**打破 Agent 与单次手动会话的绑定，成�
 
 ## 快速开始
 
+### 1. 克隆仓库
+
+```bash
+git clone https://github.com/mcuking/PocketAgent.git
+cd PocketAgent
+```
+
+### 2. 安装依赖
+
 ```bash
 pnpm install
-pnpm typecheck
-pnpm test
-pnpm build && node dist/demo.js
 ```
+
+> 首次 install 若卡在 esbuild 的构建脚本，执行一次 `pnpm approve-builds esbuild`。仓库里的 `pnpm-workspace.yaml` 已记录允许项，通常不会遇到。
+
+> 没装 pnpm：`npm i -g pnpm`（或用 `corepack enable pnpm`）。
+
+### 3. 跑起来
+
+```bash
+pnpm typecheck        # 类型检查
+pnpm test             # 6 个单测
+pnpm build            # 编译到 dist/
+node dist/demo.js     # 最小闭环：两个会话并发跑完
+```
+
+期望输出：
+
+```
+task1: done => mock-task 已完成（模拟结果）
+task2: done => mock-task 已完成（模拟结果）
+活跃任务数: 2
+```
+
+> 这就是「最小可跑闭环」：Router → 分派 → 两个 Worker 并发 → 结果回填。无需任何 API key。
+
+### 环境要求
+
+- Node.js >= 20（实测 v22.19.0 通过）
+- pnpm 12
 
 > demo 用 mock LLM，无需 API key 即可跑通最小闭环。
 
