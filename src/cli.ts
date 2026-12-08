@@ -34,6 +34,7 @@ import {
   historyPath,
   ensureStateDir,
   type ChatMessage,
+  type CompactInfo,
   type Decision,
   type LLM,
   type PermissionRequest,
@@ -133,6 +134,9 @@ function main() {
   const sessions = new FileSessionStore(path.join(ensureStateDir(), "sessions"));
   const taskStore = new FileTaskStore(path.join(ensureStateDir(), "tasks.json"));
 
+  /** 上下文压缩的提示要等 printLine 定义好才能落地，这里先留个转接点 */
+  let compactNotice: ((threadId: string, info: CompactInfo) => void) | null = null;
+
   const router = new Router({
     llm,
     longTerm,
@@ -142,6 +146,7 @@ function main() {
     sessions,
     tasks: taskStore,
     plannerMode: config.planner,
+    onCompact: (threadId, info) => compactNotice?.(threadId, info),
   });
 
   const permissions = new PermissionManager(config.permissions, (req) => askApproval(req));
@@ -211,6 +216,11 @@ function main() {
     }
     clearLine();
     out(s + "\n");
+  };
+
+  compactNotice = (threadId, info) => {
+    const how = info.summarized ? "已压成摘要" : "已截断（模型不可用，仅保留最近对话）";
+    printLine(C.dim(`  ${threadId} 的早期对话共 ${info.dropped} 条${how}，上下文继续可用`));
   };
 
   // 巡检：任务长时间无进展时主动提示，再卡住就强制中止，不让它默默挂着

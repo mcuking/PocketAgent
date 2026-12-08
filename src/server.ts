@@ -168,6 +168,33 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
         return;
       }
 
+      // 重启后重跑中断任务：无人值守时没有终端可敲 /retry，走 HTTP
+      if (path === "/retry" && req.method === "POST") {
+        const raw = await readBody(req);
+        let index = "";
+        try {
+          const body = JSON.parse(raw || "{}") as { index?: number | string; id?: string };
+          index = body.index !== undefined ? String(body.index) : (body.id ?? "");
+        } catch {
+          index = raw.trim();
+        }
+        if (!index) {
+          json(res, 400, { error: "需要 index（与 GET /tasks 的 interrupted 顺序一致，从 1 开始）" });
+          return;
+        }
+        // 沿用本进程的工具与权限，否则重跑出来的任务连工具都调不了
+        const task = router.retry(index, opts.runOptions ?? {});
+        if (!task) {
+          json(res, 404, { error: `没有序号为 ${index} 的中断任务` });
+          return;
+        }
+        json(res, 202, {
+          ok: true,
+          task: { id: task.id, threadId: task.threadId, goal: task.goal },
+        });
+        return;
+      }
+
       // 投递任务
       const isIngest = path === "/ingest" && req.method === "POST";
       const webhookMatch = path.match(/^\/webhook(?:\/([^/]+))?$/);

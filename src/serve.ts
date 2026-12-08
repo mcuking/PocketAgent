@@ -112,6 +112,7 @@ export async function runServe(argv: string[]): Promise<void> {
   line("");
   line("  POST /ingest          {\"text\":\"帮我看下 README\", \"thread\":\"work\"}");
   line("  POST /webhook/:thread  外部事件入口（IM / CI / 脚本）");
+  line("  POST /retry           {\"index\":1} 重跑上次没跑完的任务");
   line("  GET  /events           SSE 任务状态流");
   line("  GET  /tasks            任务与中断列表");
   line("");
@@ -120,7 +121,7 @@ export async function runServe(argv: string[]): Promise<void> {
   const leftovers = router.listInterrupted();
   if (leftovers.length > 0) {
     line("");
-    line(`⚠ 上次有 ${leftovers.length} 个任务没跑完，可 GET /tasks 查看后 POST /ingest 重发`);
+    line(`⚠ 上次有 ${leftovers.length} 个任务没跑完（GET /tasks 可看，POST /retry 可重跑）`);
   }
 
   await new Promise<void>((resolve) => {

@@ -81,7 +81,9 @@
 
 验收：重启进程后问「我上次让你记的那件事是什么」，能答对。
 
-**状态：已完成**。长期记忆 `~/.pocketagent/memory/<ns>.json` 启动加载、每次提交注入上下文；会话历史落 `~/.pocketagent/sessions/<thread>.json`（一会话一文件，先写 `.tmp` 再 rename，进程被杀不会留半截 JSON），只存 user/assistant 双边，工具中间态不落盘；子任务会话不落盘，避免污染列表。CLI 侧 `/sessions` 列历史、`/resume <名字>` 恢复并接着聊。Inline & Spill（超阈值摘要压缩后溢到长期记忆）未做。
+**状态：已完成**。长期记忆 `~/.pocketagent/memory/<ns>.json` 启动加载、每次提交注入上下文；会话历史落 `~/.pocketagent/sessions/<thread>.json`（一会话一文件，先写 `.tmp` 再 rename，进程被杀不会留半截 JSON），只存 user/assistant 双边，工具中间态不落盘；子任务会话不落盘，避免污染列表。CLI 侧 `/sessions` 列历史、`/resume <名字>` 恢复并接着聊。
+
+**Inline & Spill 已完成**（`src/context.ts`）。原实现是 `history.slice(-24)`，按**条数**硬截：24 条都很长时照样可能爆窗口，24 条之前的约定又被静默丢掉。改为按**字符体积**判断（默认 24000 字符，未超则不调模型、零成本），超了把早已聊完的段落交给模型压成不超过 300 字的摘要，**内联**回上下文头部，最近 12 条原文保留。摘要消息带固定前缀，再次压缩时会连同上一份摘要一起重写，所以摘要恒为一条、不会越滚越长；压缩结果立刻回写磁盘，重启不会重复摘一遍。模型不可用或返回空摘要时退化为保守截断（只留最近若干条），绝不让压缩把任务搞挂；保留段自身超预算还会继续往前砍，宁可只剩最近一轮也不爆窗口。
 
 ### P4 主动触发（对应「主动性」）
 
@@ -110,7 +112,7 @@
 
 验收：`curl` 一个 webhook 能把事件投进指定 thread。
 
-**状态：已完成**。`pocketagent serve` 起 `src/server.ts`（零依赖，只用 `node:http`）：`POST /ingest` 投递、`POST /webhook/:thread` 接外部事件（纯文本/JSON，含 `{issue:{title,body}}` 嵌套）、`GET /events` 用 SSE 推任务状态（带 15s 心跳）、`GET /tasks` 与 `/threads` 查状态、`GET /health` 探活不受口令限制。`POCKETAGENT_TOKEN` 启用 Bearer 口令（也支持 `?token=`，方便浏览器打开）。**未做 WebSocket**：当前只有服务端单向推送需求，SSE 足够且是 Node 内置能力；双向实时协作等真有场景再加。
+**状态：已完成**。`pocketagent serve` 起 `src/server.ts`（零依赖，只用 `node:http`）：`POST /ingest` 投递、`POST /webhook/:thread` 接外部事件（纯文本/JSON，含 `{issue:{title,body}}` 嵌套）、`POST /retry` 按序号重跑中断任务（`POST /ingest` 是重发新任务，`/retry` 才是「接着上次干」，且沿用本进程的工具与权限）、`GET /events` 用 SSE 推任务状态（带 15s 心跳）、`GET /tasks` 与 `/threads` 查状态、`GET /health` 探活不受口令限制。`POCKETAGENT_TOKEN` 启用 Bearer 口令（也支持 `?token=`，方便浏览器打开）。**未做 WebSocket**：当前只有服务端单向推送需求，SSE 足够且是 Node 内置能力；双向实时协作等真有场景再加。
 
 ## 四、执行顺序与理由
 

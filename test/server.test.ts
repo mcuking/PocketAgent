@@ -143,6 +143,51 @@ describe("HTTP 入口", () => {
     expect(res.status).toBe(404);
   });
 
+  it("POST /retry 按序号重跑中断任务", async () => {
+    const router = makeRouter();
+    server = await startServer({ router, port: 0 });
+
+    // 手动塞一条中断任务（模拟上个进程残留）
+    const inner = router as unknown as { interrupted: Task[] };
+    inner.interrupted = [
+      {
+        id: "task_old",
+        threadId: "work",
+        goal: "统计 ts 文件数",
+        status: "interrupted",
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ];
+
+    const res = await fetch(`${server.url}/retry`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ index: 1 }),
+    });
+    expect(res.status).toBe(202);
+    const body = (await res.json()) as { ok: boolean; task: { goal: string; threadId: string } };
+    expect(body.ok).toBe(true);
+    expect(body.task.goal).toBe("统计 ts 文件数");
+    expect(body.task.threadId).toBe("work");
+    expect(router.listInterrupted()).toHaveLength(0);
+  });
+
+  it("POST /retry 序号不存在时 404，空参数时 400", async () => {
+    const router = makeRouter();
+    server = await startServer({ router, port: 0 });
+
+    const missing = await fetch(`${server.url}/retry`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ index: 9 }),
+    });
+    expect(missing.status).toBe(404);
+
+    const empty = await fetch(`${server.url}/retry`, { method: "POST" });
+    expect(empty.status).toBe(400);
+  });
+
   it("/events 用 SSE 推送任务状态变化", async () => {
     const router = makeRouter();
     server = await startServer({ router, port: 0 });
