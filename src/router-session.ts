@@ -471,6 +471,33 @@ export class RouterSession {
     const threads = [...new Set(batch.map((q) => q.event.threadId).filter(Boolean))] as string[];
     const lines = [`现在：${stamp}（本机时区）`];
 
+    // 触发来源决定了这句话的"分量"：人说的话要回应，系统触发的话可以自己判断要不要动手。
+    // 不写清楚，模型会把定时任务当成用户刚提的新需求，从零重做一遍。
+    const sources = [...new Set(batch.map((q) => q.event.source))];
+    const SOURCE_NOTE: Record<string, string> = {
+      user: "人说的话",
+      timer: "定时触发（可能是每日例行的活）",
+      callback: "后台作业/任务完成后的回调",
+      watchdog: "Watchdog 巡检自动触发",
+    };
+    lines.push(`触发来源：${sources.map((x) => SOURCE_NOTE[x] ?? x).join("、")}`);
+
+    if (sources.includes("timer")) {
+      lines.push(
+        "定时触发不是人刚提的新需求：先看这个会话最近做过什么，能在上次结果上接着走就不要从零重做；到点没什么新情况，说一句简报就够。",
+      );
+    }
+
+    // 群聊与私聊的规矩不一样：群里绝大多数消息不需要它出声。
+    const groups = [
+      ...new Set(batch.map((q) => (typeof q.event.meta?.groupName === "string" ? q.event.meta.groupName : "")).filter(Boolean)),
+    ];
+    if (groups.length) {
+      lines.push(
+        `群聊：${groups.join("、")}。这是群里正在发生的内容——需要你出面就回复，不需要就直接静默（不要回一条"我看到了"）。`,
+      );
+    }
+
     const channels = [...new Set(batch.map((q) => (typeof q.event.meta?.channel === "string" ? q.event.meta.channel : "")).filter(Boolean))];
     const senders = [...new Set(batch.map((q) => (typeof q.event.meta?.sender === "string" ? q.event.meta.sender : "")).filter(Boolean))];
     if (channels.length) lines.push(`信道：${channels.join("、")}`);

@@ -599,6 +599,15 @@ function main() {
           const r = scheduler.schedule(when, text, activeThread, (rm) => {
             const tag = rm.daily ? "每日提醒" : "提醒";
             printLine(C.yellow(`⏰ [${rm.threadId}] ${tag}：${rm.text}`));
+            // 到点不只是响一声：这是系统里最典型的 Trigger，要交给调度层判断
+            // 是提醒用户、还是顺手把事情办了。只打印一行等于把主动性关在门外。
+            router.post(
+              createEvent("timer", rm.text, {
+                threadId: rm.threadId,
+                meta: { channel: "terminal", sender: "定时器", routine: true },
+                triggerId: `timer_${rm.id}_${rm.at}`,
+              }),
+            );
             if (!streamingTaskId) prompt();
           });
           if (!r.ok) {
