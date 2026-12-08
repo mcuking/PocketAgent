@@ -350,6 +350,10 @@ test/
 - DeepSeek API（OpenAI 兼容协议）
 - vitest 单测
 
+## 实现原理
+
+每一项机制为什么这么写——Router 为什么「同会话串行、跨会话并行」、上下文为什么按体积而不是按条数压缩、`/retry` 为什么必须和 `/ingest` 分开——都在 [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md) 里按章节讲清楚，正文直接引用文件名与函数名，可对着源码读。
+
 ## 设计说明
 
 - **Worker 隔离**：每个 Worker 串行跑一条 ReAct Loop，多个 Worker 并发，天然隔离上下文、互不干扰。
