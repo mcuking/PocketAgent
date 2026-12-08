@@ -21,6 +21,7 @@ import {
   ReActWorker,
   DeepSeekLLM,
   FileLongTerm,
+  FileSessionStore,
   InMemoryWorking,
   PermissionManager,
   ToolRegistry,
@@ -127,6 +128,7 @@ function main() {
   rl.history = loadHistory();
 
   const longTerm = new FileLongTerm(path.join(ensureStateDir(), "memory"));
+  const sessions = new FileSessionStore(path.join(ensureStateDir(), "sessions"));
 
   const router = new Router({
     llm,
@@ -134,6 +136,8 @@ function main() {
     working: new InMemoryWorking(),
     workers: [1, 2, 3].map((i) => new ReActWorker(`w${i}`)),
     maxActiveThreads: 6,
+    sessions,
+    plannerMode: config.planner,
   });
 
   const permissions = new PermissionManager(config.permissions, (req) => askApproval(req));
@@ -169,6 +173,13 @@ function main() {
   /** 多行输入缓冲（行尾反斜杠续行） */
   let continuation = "";
   const pendingTasks = new Set<string>();
+  /** 正在规划/下发中的请求：规划是异步的，这段时间还不能算“已结束” */
+  let inflightSubmits = 0;
+  const busyCount = () => inflightSubmits + pendingTasks.size;
+  const drain = async (label?: string) => {
+    if (busyCount() > 0 && label) out(C.dim(`  ${label} ${busyCount()} 个任务收尾…`) + "\n");
+    while (busyCount() > 0) await new Promise((r) => setTimeout(r, 100));
+  };
   const inbox = new Map<string, string>();
 
   const out = (s: string) => process.stdout.write(s);
@@ -243,6 +254,9 @@ function main() {
   const onDone = (task: Task) => {
     pendingTasks.delete(task.id);
 
+    // 子任务的中间结果不单独播报，等 Router 聚合成一条
+    if (task.hidden) return;
+
     // 1) 前台流式任务：文本已逐字输出，补一个换行即可
     if (task.id === streamingTaskId) {
       streamingTaskId = null;
@@ -273,35 +287,64 @@ function main() {
 
   const submit = async (text: string) => {
     const thread = activeThread;
-    const isForeground = streamingTaskId === null;
+    inflightSubmits++;
+    try {
+      const isForeground = streamingTaskId === null;
 
-    if (isForeground) {
-      clearLine();
-      out(C.dim("思考中…"));
-    }
+      if (isForeground) {
+        clearLine();
+        out(C.dim("思考中…"));
+      }
 
-    const notes = await buildNotes();
-    let first = true;
-    const task = router.submit(text, thread, {
-      notes,
-      onDelta: isForeground
-        ? (delta) => {
-            if (first) {
-              clearLine();
-              out(C.green(`${thread} › `));
-              first = false;
+      const notes = await buildNotes();
+      const plan = await router.plan(text, notes);
+
+      const baseOpts = {
+        notes,
+        onToolEvent: renderTool,
+        registry: toolRegistry,
+        permissions,
+        toolContext,
+        maxSteps: config.maxToolSteps,
+      };
+
+      // 拆成多件事：不流式（会互相穿插），先告知，结果由聚合任务统一给出
+      if (plan.goals.length > 1) {
+        clearLine();
+        out(
+          C.yellow(`⚡ 拆成 ${plan.goals.length} 个任务并发执行`) +
+            C.dim(`（${plan.from === "llm" ? "模型规划" : "规则切分"}）`) +
+            "\n",
+        );
+        plan.goals.forEach((g, i) => out(C.dim(`   ${i + 1}. ${g}`) + "\n"));
+        const tasks = router.submitPlan(plan, text, thread, baseOpts);
+        for (const t of tasks) pendingTasks.add(t.id);
+        return;
+      }
+
+      let first = true;
+      const task = router.submit(plan.goals[0] ?? text, thread, {
+        ...baseOpts,
+        onDelta: isForeground
+          ? (delta) => {
+              if (first) {
+                clearLine();
+                out(C.green(`${thread} › `));
+                first = false;
+              }
+              out(delta);
             }
-            out(delta);
-          }
-        : undefined,
-      onToolEvent: renderTool,
-      registry: toolRegistry,
-      permissions,
-      toolContext,
-      maxSteps: config.maxToolSteps,
-    });
-    pendingTasks.add(task.id);
-    if (isForeground) streamingTaskId = task.id;
+          : undefined,
+      });
+      pendingTasks.add(task.id);
+      if (isForeground) streamingTaskId = task.id;
+    } catch (err) {
+      clearLine();
+      out(C.red(`下发失败：${err instanceof Error ? err.message : String(err)}`) + "\n");
+      prompt();
+    } finally {
+      inflightSubmits--;
+    }
   };
 
   const banner = [
@@ -350,6 +393,9 @@ function main() {
               C.dim("  /new [名字]   新建会话并切换"),
               C.dim("  /use <名字>   切换会话（保留历史上下文）"),
               C.dim("  /threads      列出会话及状态"),
+              C.dim("  /sessions     列出磁盘上的历史会话（重启后可恢复）"),
+              C.dim("  /resume <名>  恢复某个历史会话，接着上次聊"),
+              C.dim("  /planner [模式] 查看或设置任务拆分（off/heuristic/llm）"),
               C.dim("  /perm         查看当前权限策略"),
               C.dim("  /remind 10m X 定时提醒（支持 10m / 2h / 13:30 / 明天 9:00）"),
               C.dim("  /reminders    查看待触发的提醒"),
@@ -453,16 +499,73 @@ function main() {
           return prompt();
         }
 
+        case "/sessions": {
+          const list = sessions.list();
+          if (list.length === 0) {
+            out(C.dim("  磁盘上还没有历史会话") + "\n");
+            return prompt();
+          }
+          out("\n");
+          for (const s of list.slice(0, 20)) {
+            const when = new Date(s.updatedAt).toLocaleString("zh-CN", {
+              month: "2-digit",
+              day: "2-digit",
+              hour: "2-digit",
+              minute: "2-digit",
+            });
+            const mark = s.threadId === activeThread ? C.cyan("* ") : "  ";
+            out(
+              `${mark}${s.threadId.padEnd(16)} ${C.dim(when)}  ${C.dim(`${s.messages} 条`)}  ${s.preview}\n`,
+            );
+          }
+          out(C.dim(`  → /resume <名字> 恢复；目录 ${path.join(ensureStateDir(), "sessions")}`) + "\n\n");
+          return prompt();
+        }
+
+        case "/resume": {
+          if (!arg) {
+            out(C.dim("  用法：/resume <会话名>，先 /sessions 查看") + "\n");
+            return prompt();
+          }
+          const history = router.getHistory(arg);
+          if (history.length === 0) {
+            out(C.red(`  没有名为 ${arg} 的历史会话`) + "\n");
+            return prompt();
+          }
+          activeThread = arg;
+          out(C.green(`  → 已恢复会话 ${arg}`) + C.dim(`（${history.length} 条对话）`) + "\n");
+          for (const m of history.slice(-4)) {
+            const who = m.role === "user" ? C.cyan("我") : C.green("助手");
+            const text = (m.content ?? "").replace(/\n/g, " ").slice(0, 100);
+            out(`  ${who}：${C.dim(text)}\n`);
+          }
+          out("\n");
+          return prompt();
+        }
+
+        case "/planner": {
+          if (!arg) {
+            out(C.dim(`  当前：${router.getPlannerMode()}（off / heuristic / llm）`) + "\n");
+            return prompt();
+          }
+          const mode = arg.trim().toLowerCase();
+          if (mode !== "off" && mode !== "heuristic" && mode !== "llm") {
+            out(C.red("  只支持 off / heuristic / llm") + "\n");
+            return prompt();
+          }
+          router.setPlannerMode(mode);
+          config.planner = mode;
+          out(C.green(`  → 任务拆分：${mode}`) + C.dim("（仅本次运行，持久化请改 config.json）") + "\n");
+          return prompt();
+        }
+
         case "/exit":
         case "/quit": {
           closed = true;
           scheduler.clear();
           watchdog.stop();
           void (async () => {
-            if (pendingTasks.size > 0) {
-              out(C.dim(`  等待 ${pendingTasks.size} 个任务收尾…`) + "\n");
-              while (pendingTasks.size > 0) await new Promise((r) => setTimeout(r, 100));
-            }
+            await drain("等待");
             out(C.dim("  再见。") + "\n");
             saveHistory(rl.history);
             rl.close();
@@ -507,7 +610,7 @@ function main() {
     closed = true;
     saveHistory(rl.history);
     void (async () => {
-      while (pendingTasks.size > 0) await new Promise((r) => setTimeout(r, 100));
+      await drain();
       out("\n");
       process.exit(0);
     })();

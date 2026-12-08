@@ -11,6 +11,9 @@ import path from "node:path";
 
 export type PermissionAction = "allow" | "ask" | "deny";
 
+/** 任务拆分策略：off 永不拆 / heuristic 规则切分（默认）/ llm 允许模型规划 */
+export type PlannerSetting = "off" | "heuristic" | "llm";
+
 export interface PocketConfig {
   /** 工作区根目录，文件工具与 shell 都被限制在这里 */
   workspace: string;
@@ -20,6 +23,8 @@ export interface PocketConfig {
   maxToolSteps: number;
   /** 单条 shell 命令超时（毫秒） */
   commandTimeoutMs: number;
+  /** 一句话多件事时是否拆分并发执行 */
+  planner: PlannerSetting;
 }
 
 export const DEFAULT_CONFIG: PocketConfig = {
@@ -35,6 +40,7 @@ export const DEFAULT_CONFIG: PocketConfig = {
   },
   maxToolSteps: 12,
   commandTimeoutMs: 60_000,
+  planner: "heuristic",
 };
 
 export function stateDir(): string {
