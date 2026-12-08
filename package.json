@@ -9,7 +9,8 @@
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "vitest run",
-    "demo": "node dist/demo.js"
+    "demo": "node dist/demo.js",
+    "demo:real": "node dist/demo-real.js"
   },
   "engines": {
     "node": ">=20"

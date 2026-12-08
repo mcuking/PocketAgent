@@ -63,7 +63,23 @@ pnpm build && node dist/demo.js
 
 ## 接入真实 DeepSeek
 
-`src/llm.ts` 走 OpenAI 兼容协议（原生 `fetch`，不引 SDK）。把 `DeepSeekLLM` 配上你的 key 传给 `Router` 即可：
+`src/llm.ts` 走 OpenAI 兼容协议（原生 `fetch`，不引 SDK），`baseUrl` 约定为**含版本前缀**的地址（如 `https://api.deepseek.com/v1`）。
+
+配置三个环境变量（见 `.env.example`）：
+
+```bash
+DEEPSEEK_API_KEY=sk-xxxx          # 或任意 OpenAI 兼容网关的 token
+DEEPSEEK_BASE_URL=https://api.deepseek.com/v1
+DEEPSEEK_MODEL=deepseek-chat
+```
+
+然后跑真实闭环（两个会话并发、各自独立产出）：
+
+```bash
+pnpm build && pnpm demo:real
+```
+
+代码里也可以直接构造：
 
 ```ts
 import { Router, DeepSeekLLM, ReActWorker, InMemoryLongTerm, InMemoryWorking } from "pocketagent";
@@ -96,7 +112,8 @@ src/
   llm.ts        # DeepSeek（OpenAI 兼容）
   tools.ts      # 工具 + 异步工具样例
   watchdog.ts   # 监督循环
-  demo.ts       # 最小闭环演示
+  demo.ts       # 最小闭环演示（mock LLM）
+  demo-real.ts  # 真实 DeepSeek 闭环演示
 test/
   core.test.ts  # 6 例：两级过滤 / 记忆 / Router+Worker 闭环
 ```
