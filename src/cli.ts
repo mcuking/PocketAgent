@@ -27,6 +27,7 @@ import {
   ToolRegistry,
   Scheduler,
   Watchdog,
+  Watcher,
   describeWait,
   loadConfig,
   historyPath,
@@ -153,6 +154,9 @@ function main() {
 
   /** 定时提醒：到点在对应会话里主动发声 */
   const scheduler = new Scheduler();
+
+  /** 文件变化监听：等某件事发生时主动出声 */
+  const watcher = new Watcher();
 
   /** 把长期记忆整理成几行上下文，随任务一起交给模型 */
   const buildNotes = async (): Promise<string[]> => {
@@ -397,8 +401,10 @@ function main() {
               C.dim("  /resume <名>  恢复某个历史会话，接着上次聊"),
               C.dim("  /planner [模式] 查看或设置任务拆分（off/heuristic/llm）"),
               C.dim("  /perm         查看当前权限策略"),
-              C.dim("  /remind 10m X 定时提醒（支持 10m / 2h / 13:30 / 明天 9:00）"),
-              C.dim("  /reminders    查看待触发的提醒"),
+              C.dim("  /remind 10m X 定时提醒（支持 10m / 2h / 13:30 / 明天 9:00 / 每天 9:00）"),
+              C.dim("  /reminders    查看待触发的提醒，/unremind <序号> 取消"),
+              C.dim("  /watch <路径>  文件或目录变化时主动提示"),
+              C.dim("  /watches      查看正在监听的路径，/unwatch <序号> 取消"),
               C.dim("  /exit         退出（等未完成任务收尾）"),
               C.dim("  提示：↑/↓ 翻历史；行尾 \\ 可续行；Ctrl+C 清空当前行"),
               "",
@@ -457,14 +463,20 @@ function main() {
         }
 
         case "/remind": {
-          const m = arg.match(/^(\S+)\s+([\s\S]+)$/);
+          const m = arg.match(/^(每天|天天|每日|明天)?\s*(\S+)\s+([\s\S]+)$/);
           if (!m) {
-            out(C.dim("  用法：/remind 10m 提醒内容（时间支持 10m / 2h / 13:30 / 明天 9:00）") + "\n");
+            out(
+              C.dim(
+                "  用法：/remind 10m 提醒内容（支持 10m / 2h / 13:30 / 明天 9:00 / 每天 9:00）",
+              ) + "\n",
+            );
             return prompt();
           }
-          const [, when, text] = m;
+          const [, prefix, clock, text] = m;
+          const when = prefix ? `${prefix} ${clock}` : clock;
           const r = scheduler.schedule(when, text, activeThread, (rm) => {
-            printLine(C.yellow(`⏰ [${rm.threadId}] 提醒：${rm.text}`));
+            const tag = rm.daily ? "每日提醒" : "提醒";
+            printLine(C.yellow(`⏰ [${rm.threadId}] ${tag}：${rm.text}`));
             if (!streamingTaskId) prompt();
           });
           if (!r.ok) {
@@ -475,7 +487,12 @@ function main() {
             hour: "2-digit",
             minute: "2-digit",
           });
-          out(C.green(`  ⏰ 已排定 ${at}`) + C.dim(`（${describeWait(r.waitMs)}）`) + `：${text}\n`);
+          const repeat = r.reminder.daily ? C.cyan(" 每天") : "";
+          out(
+            C.green(`  ⏰ 已排定${repeat} ${at}`) +
+              C.dim(`（${describeWait(r.waitMs)}）`) +
+              `：${text}\n`,
+          );
           return prompt();
         }
 
@@ -486,16 +503,87 @@ function main() {
             return prompt();
           }
           out("\n");
-          for (const rm of list) {
+          list.forEach((rm, i) => {
             const at = new Date(rm.at).toLocaleString("zh-CN", {
               month: "2-digit",
               day: "2-digit",
               hour: "2-digit",
               minute: "2-digit",
             });
-            out(`  ${at}  ${rm.text}  ${C.dim(`(${rm.threadId})`)}` + "\n");
+            const repeat = rm.daily ? C.cyan(" 每天") : "";
+            out(`  ${i + 1}. ${at}${repeat}  ${rm.text}  ${C.dim(`(${rm.threadId})`)}` + "\n");
+          });
+          out(C.dim("  → /unremind <序号> 取消") + "\n\n");
+          return prompt();
+        }
+
+        case "/unremind": {
+          const index = Number(arg.trim());
+          if (!Number.isInteger(index) || index <= 0) {
+            out(C.dim("  用法：/unremind <序号>，先用 /reminders 查看") + "\n");
+            return prompt();
+          }
+          const removed = scheduler.cancelByIndex(index);
+          out(
+            removed ? C.green(`  已取消：${removed.text}`) + "\n" : C.red(`  没有第 ${index} 个提醒`) + "\n",
+          );
+          return prompt();
+        }
+
+        case "/watch": {
+          if (!arg) {
+            out(C.dim("  用法：/watch <文件或目录路径>") + "\n");
+            return prompt();
+          }
+          const target = path.isAbsolute(arg) ? arg : path.join(config.workspace, arg);
+          const r = watcher.watch(target, activeThread, (e) => {
+            const label =
+              e.change === "gone"
+                ? "已删除"
+                : e.change === "appear"
+                  ? "有变化（新建/重命名）"
+                  : "已修改";
+            printLine(C.yellow(`◉ [${e.item.threadId}] ${path.basename(e.item.target)} ${label}`));
+            if (!streamingTaskId) prompt();
+          });
+          if (!r.ok) {
+            out(C.red("  " + r.error) + "\n");
+            return prompt();
+          }
+          out(
+            C.green(`  ◉ 已监听 ${r.item.target}`) +
+              C.dim("（/watches 查看，/unwatch 取消）") +
+              "\n",
+          );
+          return prompt();
+        }
+
+        case "/watches": {
+          const list = watcher.list();
+          if (list.length === 0) {
+            out(C.dim("  没有在监听的路径") + "\n");
+            return prompt();
           }
           out("\n");
+          list.forEach((w, i) => {
+            out(`  ${i + 1}. ${w.target}  ${C.dim(`(${w.threadId})`)}` + "\n");
+          });
+          out(C.dim("  → /unwatch <序号> 取消") + "\n\n");
+          return prompt();
+        }
+
+        case "/unwatch": {
+          const index = Number(arg.trim());
+          if (!Number.isInteger(index) || index <= 0) {
+            out(C.dim("  用法：/unwatch <序号>，先用 /watches 查看") + "\n");
+            return prompt();
+          }
+          const removed = watcher.unwatchByIndex(index);
+          out(
+            removed
+              ? C.green(`  已停止监听 ${removed.target}`) + "\n"
+              : C.red(`  没有第 ${index} 个监听`) + "\n",
+          );
           return prompt();
         }
 
@@ -563,6 +651,7 @@ function main() {
         case "/quit": {
           closed = true;
           scheduler.clear();
+          watcher.clear();
           watchdog.stop();
           void (async () => {
             await drain("等待");
