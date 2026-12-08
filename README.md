@@ -44,9 +44,9 @@ Super-agent 的定义是：**打破 Agent 与单次手动会话的绑定，成�
 
 | 特性 | 实现 |
 |---|---|
-| **统一性** | 一个常驻 Router 承接所有入口，无 per-session 绑定 |
+| **统一性** | 一个常驻 Router 承接所有入口（终端 / HTTP / webhook），无 per-session 绑定 |
 | **连续性** | 长期记忆让上下文跨会话存续 |
-| **机动性** | 异步工具（`start`/`stop`）解耦前台响应与后台执行 |
+| **机动性** | 异步工具（`start`/`stop`）解耦前台响应与后台执行；`serve` 模式让手机/脚本也能投任务 |
 | **统筹性** | 多任务并行推进、互不干扰，活跃会话上限（默认 5，对应「人只能同时跟进 3~5 个会话」） |
 | **主动性** | Watchdog 主动盯进度，定时器/回调可自动触发新事件 |
 
@@ -186,7 +186,7 @@ default › ⏰ [default] 提醒：起来喝口水
 
 ```bash
 pnpm typecheck        # 类型检查
-pnpm test             # 60 个单测（事件/记忆/Router/工具/权限/沙箱/定时/规划/会话/监听/恢复）
+pnpm test             # 69 个单测（事件/记忆/Router/工具/权限/沙箱/定时/规划/会话/监听/恢复/HTTP 入口）
 pnpm build            # 只编译到 dist/
 pnpm demo             # 无人交互的 mock 闭环（不读 .env，不花钱）
 ```
@@ -207,6 +207,41 @@ task2: done => mock-task 已完成（模拟结果）
 - pnpm 12
 
 > demo 用 mock LLM，无需 API key 即可跑通最小闭环。
+
+## 换个入口：`pocketagent serve`
+
+终端只是其中一个入口。同一套 Router/Worker/记忆/权限也能被 HTTP 驱动，不必为每个客户端重写 Agent 逻辑：
+
+```bash
+POCKETAGENT_TOKEN=换个口令 pnpm exec pocketagent serve --port 4318
+```
+
+```bash
+# 投递一句话，立即返回 taskId，不等它跑完
+curl -X POST localhost:4318/ingest \
+  -H "Authorization: Bearer 换个口令" -H "content-type: application/json" \
+  -d '{"text":"统计 src 下 ts 文件数","thread":"work"}'
+# → 202 {"ok":true,"threadId":"work","plan":{...},"tasks":[{...}]}
+
+# 订阅任务状态（SSE，一条 data: 一帧）
+curl -N "localhost:4318/events?token=换个口令"
+
+# 外部事件直接落进某个会话（IM / CI / 脚本）
+curl -X POST localhost:4318/webhook/ci -d "构建失败了，帮我看看"
+```
+
+| 接口 | 用途 |
+| --- | --- |
+| `POST /ingest` | 投递任务；可用 `thread` / `threadId` / `channel` 指定会话 |
+| `POST /webhook/:thread` | 外部事件入口，纯文本或 JSON 都收（认 `text`/`message`/`body`/`title`，也认 `{issue:{title,body}}` 这类嵌套） |
+| `GET /events` | SSE 任务状态流，带 15s 心跳 |
+| `GET /tasks` | 任务列表 + 上次中断待恢复的 |
+| `GET /health` | 探活，不受口令限制 |
+
+两处刻意的取舍：
+
+- **无人值守默认更保守**：没有终端可以弹审批，`ask` 级工具一律落到拒绝一侧；要放行就在 `config.json` 里显式写 `allow`。
+- **只做 SSE 不做 WebSocket**：这里只有服务端单向推送状态的需求，SSE 是 Node 内置能力；真需要双向再加，不为了「看起来完整」手写握手与分帧。
 
 ## 接入真实 DeepSeek
 
@@ -277,6 +312,8 @@ src/
   llm.ts        # DeepSeek（OpenAI 兼容，支持 tool_calls 流式）
   tools.ts      # 工具注册表：文件/目录/命令/记忆
   watchdog.ts   # 监督循环
+  server.ts     # HTTP 入口（POST /ingest、SSE /events、webhook）
+  serve.ts      # `pocketagent serve`：无人值守模式
   cli.ts        # 交互式对话终端（pnpm start 入口）
   demo.ts       # 最小闭环演示（mock LLM）
   demo-real.ts  # 真实 DeepSeek 闭环演示
@@ -288,7 +325,8 @@ test/
   scheduler.test.ts # 12 例：时间解析 / 定时触发 / 每日重复 / 取消
   planner.test.ts   # 17 例：任务拆分 / 并发与串行 / 会话落盘
   watcher.test.ts   # 4 例：文件监听 / 去抖 / 取消
-  tasks.test.ts     # 9 例：任务快照 / 中断恢复 / 中止 / Watchdog 硬超时
+  tasks.test.ts     # 10 例：任务快照 / 中断恢复 / 中止 / Watchdog 硬超时
+  server.test.ts    # 9 例：HTTP 投递 / webhook / 口令 / SSE 事件流
 ```
 
 ## 技术栈

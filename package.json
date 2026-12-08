@@ -1,6 +1,6 @@
 {
   "name": "pocketagent",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Personal assistant agent built on the Super-agent pattern: persistent Router + isolated Workers, event-driven dispatch, async ReAct loop with separation of cloud agent from on-device execution.",
   "type": "module",
   "main": "dist/index.js",
@@ -10,6 +10,7 @@
   },
   "scripts": {
     "start": "pnpm build && node --env-file-if-exists=.env dist/cli.js",
+    "serve": "pnpm build && node --env-file-if-exists=.env dist/cli.js serve",
     "demo": "node dist/demo.js",
     "demo:real": "node --env-file-if-exists=.env dist/demo-real.js",
     "build": "tsc -p tsconfig.json",
