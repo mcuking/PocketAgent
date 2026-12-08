@@ -50,9 +50,13 @@ stepping on itself, and pick up where it left off.
 4. **Memory** — `LongTermMemory` holds stable facts across sessions,
    `WorkingMemory` holds per-thread transient state. When a thread grows past its
    character budget, older turns are summarized inline instead of being dropped.
-5. **Proactive trigger & runtime** — `Watchdog` escalates from "no progress"
-   notice to a hard abort; schedulers and file watchers can start work on their
-   own. Task snapshots survive a crash, so nothing in flight is silently lost.
+5. **Proactive trigger & runtime** — when a task stops making progress, the
+   `Watchdog` does not just count seconds: it hands the evidence (tool trace,
+   artifacts, running jobs) to a separate judge session that answers
+   `continue` / `steer` / `abort`. A steer is injected before the next model
+   step, so the correction lands while it still matters. The hard timeout stays
+   outside the model as a backstop. Schedulers and file watchers can start work
+   on their own; task snapshots survive a crash, so nothing in flight is lost.
 6. **Full-duplex execution** — `run_shell` starts a `JobManager` job and returns
    `Started` immediately, so a three-minute build no longer blocks the
    conversation. Output accumulates in the background; when it settles it comes
@@ -91,6 +95,7 @@ OpenAI-compatible protocol over native `fetch`.
 | `/tasks` | Task list, including unfinished ones from last run |
 | `/retry 1` | Re-run an interrupted task |
 | `/cancel [n]` | Abort a running task |
+| `/steer <n> <note>` | Correct a running task; takes effect on its next step |
 | `/exit` | Exit (waits for in-flight tasks) |
 
 ### Crash safety
@@ -150,7 +155,7 @@ function references).
   from background execution; `serve` lets a phone or a script submit work.
 - **Coordination** — parallel threads, serialized within a thread, capped number
   of active threads.
-- **Proactivity** — Watchdog escalation, scheduled reminders, file watching, and
+- **Proactivity** — model-judged task supervision, scheduled reminders, file watching, and
   crash recovery that asks you what to do next.
 
 ## Layout
@@ -174,14 +179,18 @@ src/
   memory.ts     # long/short-term memory with file persistence
   llm.ts        # DeepSeek (OpenAI-compatible, streaming tool calls)
   tools.ts      # tool registry: files, dirs, shell, memory
-  watchdog.ts   # supervision loop
+  watchdog.ts   # supervision loop (threshold trigger)
+  watchdog-judge.ts # model judge: continue / steer / abort
+  trace.ts      # per-task action trace (progress vs. mere activity)
+  guidance.ts   # mid-run corrections, injected before the next step
+  jobs.ts       # background jobs behind run_shell
   server.ts     # HTTP entry (ingest, SSE, webhooks, retry)
   serve.ts      # `pocketagent serve` headless mode
   cli.ts        # interactive terminal
 docs/
-  ROADMAP.md    # P0..P6 plan and completion notes
+  ROADMAP.md    # P0..P7 plan and completion notes
   IMPLEMENTATION.md  # how it works, chapter by chapter (Chinese)
-test/           # 96 cases: events, memory, router, tools, permissions,
+test/           # 122 cases: events, memory, router, tools, permissions,
                 # planning, sessions, compaction, scheduling, watching,
-                # recovery, HTTP entry
+                # recovery, HTTP entry, background jobs, model watchdog
 ```

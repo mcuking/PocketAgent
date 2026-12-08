@@ -198,10 +198,38 @@ while (step < maxSteps):
 
 另一半是「跑着跑着卡住」。ReAct 循环接受 `AbortSignal`，`ensureAlive()` 在每一步开始前和每次工具调用后检查，命中就抛错退出。谁来决定该中止？`src/watchdog.ts` 每 5 秒巡检：
 
-- `stuckMs`（CLI 设 120s）无进展 → `onStuck` 提醒一次（`warned` 集合去重，不刷屏）。
+- `stuckMs`（CLI 设 120s）无进展 → 要么请判官看一眼（见下节），要么 `onStuck` 提醒一次（`warned` 集合去重，不刷屏）。
 - `abortMs`（CLI 设 600s）仍未动 → `abortTask()` 下发 abort，任务以 `failed` 收场，并提示可 `/retry`。
 
 `abortTask()` 只是 `controller.abort()`，真正的退出发生在下一次 `ensureAlive()`——这就是「协作式中止」，不需要硬杀线程。
+
+### 数秒表看不出「在动但方向错了」
+
+只有阈值时，监工分不清两件完全不同的事：一个任务在反复重试同一条失败命令（一直在动，但没有任何进展），另一个在等一个真的要跑十分钟的构建（也是「没动」，却完全正常）。前者该纠偏，后者不该打扰。
+
+所以阈值降级为「什么时候值得看一眼」，判决交给 `src/watchdog-judge.ts` 的独立会话。它拿到的材料（`renderReviewContext`）是事实而不是描述：任务目标、已跑多久、距上次动作多久、当前产出、在跑的后台作业、最近动作留痕。必要时它自己用 `read_file` / `list_dir` / `run_shell` 核实产物在不在，然后只回答三种结论：
+
+| 结论 | 含义 | 落地动作 |
+| --- | --- | --- |
+| `continue` | 在推进，或这个慢是正常的 | 什么都不做 |
+| `steer` | 方向偏了 / 陷在重复失败里 | 把 `note` 注入任务下一步（见下） |
+| `abort` | 确实卡死 | `abortTask()` |
+
+四条纪律写死在实现里：判官只允许取证类工具（不给 `write_file` / `edit_file`，它不该改东西）；`steer` 必须带一句能直接执行的动作，只写「请更仔细一点」被解析器直接拒收（`parseVerdict` 返回 null）；判官自己抛错或输出不可解析时一律按 `continue` 处理，宁可回到阈值兜底，也不凭一句猜疑杀任务；复审限频（`reviewCooldownMs` 120s）、限量（`maxReviews` 3）、限并发（`maxConcurrentReviews` 2），一个慢任务不会被反复叫去审、也不会一夜烧掉额度。
+
+**硬阈值不交给模型**：超过 `abortMs` 一律中止，判官连被调用都不会。模型可以判断「这个慢是正常的」，但不能替用户把一个真挂死的任务养到天荒地老。
+
+### 「多久没进展」不是「多久没动作」
+
+这一条是最容易写错的地方，而且错了会让整套监督失效。如果按「最后一次工具调用」算闲，一个死循环会一直显得很忙——每 5 秒都在调 `npm test`，`idleMs` 永远接近 0，Watchdog 永远不响，判官永远不会被叫。
+
+`src/trace.ts` 的 `TaskTrace` 因此记两种时间：`lastAt`（最后一次动作）和 `lastProgressAt`（最后一次**新**动作）。判据是「这个动作最近 8 条里没出现过」——同一条失败命令重试多少次都不推进 `lastProgressAt`。Watchdog 用后者算 `idleMs`，于是「原地打转」终于会显形。`looksRepetitive()` 再给一个粗判（窗口内动作一半以上重复），作为判官提示词里的一句附加事实。
+
+### 纠偏要抢在下一步，不能排队
+
+`steerTask()` 的语义是「排一个新任务在同一会话后面」，适合用户补充新需求；但用来纠偏就太晚了——它在等这一轮结束，而这一轮正是要跑偏的那一轮。
+
+`src/guidance.ts` 的 `GuidanceQueue` 是另一条通道：`push()` 只入队，Agent 循环**每一步开始前** `drain()` 一次，把它作为一条带 `GUIDANCE_HEADER` 抬头的 user 消息塞进上下文。不打断正在跑的这一步（那需要打断工具执行，收益不抵成本），但一定抢在下一步决策之前生效。`Router.guideTask()` 把它接到 Watchdog 的 `steer` 上，同时往留痕里记一条 `note`，事后能看出「这句纠正是谁在什么时候加的」。CLI 也直接暴露这条通道：`/steer <序号> <一句话>`（`guideTask` 优先，任务没在跑才回退到排队语义的 `steerTask`）。
 
 ## 第七章 没人看着的时候
 
@@ -240,6 +268,8 @@ Agent 接的是真实文件和真实命令，这是它区别于聊天机器人�
 再往下一层是**文件沙箱**：所有文件工具都过 `resolveInsideWorkspace()`（`src/config.ts`），`..` 和绝对路径都解析后比对，越界即拒。命令工作目录同样固定在 `workspace`，并有 `commandTimeoutMs`（默认 60s）超时。
 
 所有决策落 `~/.pocketagent/audit.jsonl`，一行一条，包含工具名、摘要、判定结果。出问题能查，是这类工具的最低要求。
+
+**监督者也在这一层之下**：模型化的 Watchdog 虽然自己有工具，但它拿到的是过滤后的注册表——只有 `read_file` / `list_dir` / `run_shell`，没有写文件能力。它可以查「产物在不在」，不能「顺手把它改好」。这是刻意划的界：一旦监督者能改东西，它的判断就从「观察」变成「介入」，出问题时你分不清是 Worker 做坏的还是 Watchdog 补坏的。
 
 ## 附录 A 一次任务的完整时序
 
@@ -297,6 +327,10 @@ Agent 接的是真实文件和真实命令，这是它区别于聊天机器人�
 | `maxChars` | 24000 字符 | `context.ts` | 保守阈值，不依赖具体分词器 |
 | `keepRecent` | 12 条 | `context.ts` | 保留最近几轮的原文，摘要只覆盖早已聊完的部分 |
 | `stuckMs` / `abortMs` | 120s / 600s | `cli.ts` | 两分钟提醒、十分钟中止，给长任务留足余量 |
+| `reviewCooldownMs` | 120s | `watchdog.ts` | 同一任务两次复审的最小间隔，防止慢任务被反复叫去审 |
+| `maxReviews` | 3 | `watchdog.ts` | 审过几次都判「继续」就不再花钱，回到阈值提醒 |
+| `maxConcurrentReviews` | 2 | `watchdog.ts` | 并发复审上限，防止峰值把额度烧光 |
+| 判官取证工具 | 只读 + run_shell | `watchdog-judge.ts` | 监督者只取证，不给它写文件的能力 |
 | `maxActiveThreads` | 5（CLI 6） | `router.ts` | 人的注意力上限，不是性能限制 |
 | `routerMaxSteps` | 6 | `router-session.ts` | 正常一轮 1–2 次调用，给多步派活留余量 |
 | 作业输出上限 | 20000 字符 | `jobs.ts` | 够长命令跑完，又不至于一次读回整份构建日志 |

@@ -28,6 +28,7 @@ import {
   ToolRegistry,
   Scheduler,
   Watchdog,
+  createModelJudge,
   Watcher,
   createEvent,
   describeWait,
@@ -252,12 +253,30 @@ function main() {
     printLine(C.dim(`  ${threadId} 的早期对话共 ${info.dropped} 条${how}，上下文继续可用`));
   };
 
-  // 巡检：任务长时间无进展时主动提示，再卡住就强制中止，不让它默默挂着
+  // 巡检：先由模型判「是在推进 / 偏了 / 卡死」，判不出来或久到离谱再按阈值兜底
+  const judge = createModelJudge({
+    llm,
+    registry: toolRegistry,
+    permissions,
+    // 监督者用同步 shell 取证：它要立刻拿到结果，不该在后台挂着等
+    toolContext: { ...toolContext, commandTimeoutMs: 20_000 },
+  });
   const watchdog = new Watchdog({
     router,
     intervalMs: 5000,
     stuckMs: 120_000,
     abortMs: 600_000,
+    judge,
+    reviewCooldownMs: 120_000,
+    maxReviews: 3,
+    onVerdict: (task, verdict) => {
+      if (verdict.verdict === "continue") return; // 正常推进就不打扰用户
+      const how = verdict.verdict === "steer" ? "已纠偏" : "已中止";
+      printLine(
+        C.yellow(`⚠ 巡检${how} ${task.id}：${verdict.reason}`) +
+          (verdict.note ? C.dim(`\n  注入指示：${verdict.note}`) : ""),
+      );
+    },
     onStuck: (task, idleMs) => {
       printLine(
         C.yellow(`⚠ 任务 ${task.id} 已 ${Math.round(idleMs / 1000)}s 无进展，可 /cancel 中止后 /retry`),
@@ -486,6 +505,7 @@ function main() {
               C.dim("  /tasks        查看任务列表（含上次中断未完成的）"),
               C.dim("  /retry <序号> 重跑中断的任务"),
               C.dim("  /cancel [序号] 中止正在跑的任务"),
+              C.dim("  /steer <序号> <一句话>  立即纠正正在跑的任务（下一步生效）"),
               C.dim("  /exit         退出（等未完成任务收尾）"),
               C.dim("  提示：↑/↓ 翻历史；行尾 \\ 可续行；Ctrl+C 清空当前行"),
               C.dim("  换个入口：pocketagent serve --port 4318（HTTP / SSE / webhook）"),
@@ -814,6 +834,30 @@ function main() {
             ok
               ? C.green(`  已取消 ${pick.id.slice(0, 16)}…`) + "\n"
               : C.red("  该任务已结束，无需取消") + "\n",
+          );
+          return prompt();
+        }
+
+        case "/steer": {
+          const [which, ...rest] = arg.trim().split(/\s+/);
+          const note = rest.join(" ").trim();
+          const running = router.listTasks().filter((t) => t.status === "running" && !t.hidden);
+          const pick = which
+            ? running.find((t) => t.id === which) ?? running[Number(which) - 1]
+            : running[running.length - 1];
+          if (!note) {
+            out(C.dim("  用法：/steer <序号或任务 id> <要纠正的一句话>") + "\n");
+            return prompt();
+          }
+          if (!pick) {
+            out(C.dim("  没有正在跑的任务可纠正") + "\n");
+            return prompt();
+          }
+          const ok = router.guideTask(pick.id, note);
+          out(
+            ok
+              ? C.green(`  已注入给 ${pick.id.slice(0, 16)}…（下一步生效）`) + "\n"
+              : C.red("  该任务已结束，没赶上") + "\n",
           );
           return prompt();
         }
