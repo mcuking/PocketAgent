@@ -1,5 +1,5 @@
-echo "node_modules/"
-echo "dist/"
-echo "*.log"
-echo ".env"
-echo ".DS_Store"
+node_modules/
+dist/
+*.log
+.env
+.DS_Store
