@@ -141,6 +141,8 @@ P0 是所有能力的前提。P1 决定日常可用性，且成本低，紧随�
 
 **P7.5 投机执行（待做）**。文章里的形态：后台先按猜测动手，用户真提了就直接交付，没提就丢弃。需要先有 P7.1 的异步底座。
 
+**P7.7 准入与授权（已完成）**。依据参考实现（`dsh-superagent-prototype` 的 002-authorization）补上「谁能让它动手」这一层。三档强度 `explicit` / `inferred` / `none` 由 `src/intake.ts` 的纯函数 `gate()` 判出，零模型调用；候选另有 `off` / `observe` / `auto` 三态，`observe` 记录「本会接受」但不派活（否则这个模式和关闭没有区别）。幂等靠 `AgentEvent.triggerId`（来源系统的原始消息 id）而不是 `event.id`，重投只处理一次——交给模型判断不可靠，它每次都认为这是新请求。放行留 `Mandate` 凭据（谁、凭什么、按哪个策略版本），`policyVersion()` 给策略打指纹，`revalidate()` 在**续做**前按今天的规则复核：候选要求仍是 `auto` 且命中的规则仍启用，任何凭据都要求发件人仍在名单内。`Router.findResumable()` 让已结束的任务能被同会话的一句人话叫起来（bot/CI 不行、本人叫停过的不行、凭据失效的不行），判定依据写进 `IntakeLedger`，`/intake` 可查。HTTP 入口 `extractPayload()` 归一 `user`/`sender.login`/`source`/`groupName`/`bot`/`mention`/`messageId`，事件信封带上发件人与信道，回复长度按信道自适应。未做：候选的逐条规则评估（现在只有强度与开关，还没有「命中哪条规则」的语义判定）、Eval 超时与 `unavailable` 记账、按平台配置不同准入表（现在全局一张）。
+
 **P7.6 计算/状态/环境分离（待做）**。云端无状态 + DB + 端侧 daemon，会改产品形态（不再是本地单进程），最后做。
 
 ## 五、验收基线

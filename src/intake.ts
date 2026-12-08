@@ -1,0 +1,278 @@
+/**
+ * 准入 —— 事件进门之前的那道闸
+ *
+ * 单机 CLI 里"用户说了话就干活"是成立的；接上群聊、邮件、CI 之后就不成立了：
+ * 绝大多数事件不需要助理介入，而每条都调一次模型既慢又贵。所以进门先分两级：
+ *
+ *  程序层（这里）：身份、是否 @、是不是 bot、该会话是否已有在办的活 —— 纯规则，零成本；
+ *  语义层（RouterSession）：过了闸的候选才交给模型判断"要不要行动、派给谁"。
+ *
+ * 闸只决定"这条事件有多大资格"，不决定"要不要干"：explicit 是明确请求，
+ * inferred 是值得看一眼的候选，none 是连看一眼都不必。
+ *
+ * 另一个必须由程序保证的事是**幂等**：同一条事件被重复投递（重连、重试、webhook
+ * 重发）只能产生一个任务。这件事不能交给模型——模型每次都判断"这是一个新请求"。
+ */
+
+import type { AgentEvent } from "./types.js";
+
+/** 一条事件作为"工作依据"的强度 */
+export type TriggerStrength = "explicit" | "inferred" | "none";
+
+/**
+ * 推断型候选怎么办：
+ *  - off     不评估，直接丢（团队还没建立信任时的默认）
+ *  - observe 评估但只记录"本会接受"，不真的派活（先看它想干什么）
+ *  - auto    评估通过就派活
+ * 明确请求（explicit）不受这个开关限制。
+ */
+export type AcceptMode = "off" | "observe" | "auto";
+
+export type DecisionKind = "accept" | "stop" | "ignore" | "unavailable";
+
+export interface IntakeRule {
+  id: string;
+  name: string;
+  /** 什么情况下算命中这条规则，给语义层读的说明 */
+  instruction: string;
+  /** 停用后不再作为放行依据。默认启用 */
+  enabled?: boolean;
+}
+
+/**
+ * 准入表：按"谁说的 × 有没有 @ 助理"决定强度。
+ * 只对没有明确请求语义的消息生效（有 @ 且在白名单里就是 explicit）。
+ */
+export interface AdmissionTable {
+  /** 不在白名单里的人明确 @ 了助理 */
+  mentionedByStranger?: "explicit" | "inferred" | "ignore";
+  /** 白名单里的人没 @，但那个会话里已有在办的事 */
+  followUpByKnown?: "explicit" | "inferred" | "ignore";
+  /** 白名单里的人没 @，也没有在办的事 */
+  unaddressedByKnown?: "explicit" | "inferred" | "ignore";
+  /**
+   * 不在白名单里的人，在"已经有过任务"的会话里补话。
+   * 默认 inferred：他可能是在跟进、也可能只是闲聊，交给语义层判断。
+   */
+  followUpByStranger?: "explicit" | "inferred" | "ignore";
+  /** 不在白名单里的人没 @ */
+  unaddressedByStranger?: "inferred" | "ignore";
+}
+
+export interface IntakePolicy {
+  mode: AcceptMode;
+  /** 允许发起工作的人；undefined = 不设限（单机、私聊场景） */
+  allowedSenders?: string[];
+  /** 允许作为推断候选的 bot；未列出的 bot 一律丢弃 */
+  botSenders?: string[];
+  admission?: AdmissionTable;
+  rules?: IntakeRule[];
+}
+
+/** 默认不设限：单机 CLI 里所有人都是"白名单用户"，行为与只在程序层过滤时一致 */
+export const DEFAULT_ADMISSION: AdmissionTable = {
+  mentionedByStranger: "ignore",
+  followUpByStranger: "inferred",
+  followUpByKnown: "explicit",
+  unaddressedByKnown: "inferred",
+  unaddressedByStranger: "ignore",
+};
+
+export const DEFAULT_INTAKE: IntakePolicy = {
+  mode: "auto",
+  admission: DEFAULT_ADMISSION,
+  rules: [],
+};
+
+export interface GateVerdict {
+  strength: TriggerStrength;
+  /** 给日志与面板看的一句话，必须写清依据，不能只写"被过滤" */
+  reason: string;
+}
+
+function senderOf(event: AgentEvent): string | undefined {
+  const value = event.meta?.sender;
+  return typeof value === "string" && value.trim() ? value : undefined;
+}
+
+function isBot(event: AgentEvent, sender?: string): boolean {
+  if (event.meta?.bot === true) return true;
+  return Boolean(sender && /\[bot\]$|bot$/i.test(sender));
+}
+
+function mentionsAgent(event: AgentEvent): boolean {
+  return event.meta?.mention === true || event.meta?.mentioned === true;
+}
+
+/**
+ * 程序层准入。同步、纯函数、可单测——这是它存在的全部意义：
+ * 在花一次模型调用之前，先把明显不成立的事件判掉。
+ */
+export function gate(
+  event: AgentEvent,
+  policy: IntakePolicy = DEFAULT_INTAKE,
+  ctx: { hasOpenTicket?: boolean } = {},
+): GateVerdict {
+  const table = { ...DEFAULT_ADMISSION, ...(policy.admission ?? {}) };
+
+  if (!event.text.trim()) return { strength: "none", reason: "空文本" };
+  // 自己被抄送的群消息：记一笔就够，不值得叫醒任何人
+  if (event.meta?.mute === true) return { strength: "none", reason: "标记为静默，只记录" };
+
+  // 系统自己的触发（定时、文件监听、任务回调）不需要任何人授权
+  if (event.source === "timer" || event.source === "watchdog" || event.source === "callback") {
+    return { strength: "explicit", reason: `系统触发（${event.source}）` };
+  }
+
+  const sender = senderOf(event);
+  const mentioned = mentionsAgent(event);
+
+  if (isBot(event, sender)) {
+    const allowed = policy.botSenders ?? [];
+    if (sender && allowed.includes(sender)) {
+      return { strength: "inferred", reason: `bot ${sender} 在白名单，只能作为推断候选` };
+    }
+    return { strength: "none", reason: "来自未授权 bot 的消息" };
+  }
+
+  const allowed = policy.allowedSenders;
+  const known = !allowed || (sender !== undefined && allowed.includes(sender));
+
+  if (!known) {
+    if (mentioned) {
+      const cell = table.mentionedByStranger;
+      if (cell === "explicit") return { strength: "explicit", reason: "陌生人明确 @ 了助理，准入表放行为明确请求" };
+      if (cell === "inferred") return { strength: "inferred", reason: "陌生人 @ 了助理，按准入表只作候选" };
+      return { strength: "none", reason: "陌生人 @ 但准入表忽略" };
+    }
+    if (ctx.hasOpenTicket) {
+      const cell = table.followUpByStranger;
+      if (cell === "explicit") return { strength: "explicit", reason: "陌生人在已有任务的会话里补话，准入表放行" };
+      if (cell === "inferred") return { strength: "inferred", reason: "陌生人在已有任务的会话里补话，按准入表作候选" };
+      return { strength: "none", reason: "陌生人在已有任务的会话里补话，准入表忽略" };
+    }
+    const cell = table.unaddressedByStranger;
+    if (cell === "inferred") return { strength: "inferred", reason: "陌生人未 @，按准入表作候选" };
+    return { strength: "none", reason: "来自白名单外的消息" };
+  }
+
+  // 白名单里的人：没设白名单（单机/私聊）等价于所有消息都是直接对话
+  if (mentioned || allowed === undefined) {
+    return { strength: "explicit", reason: mentioned ? "明确 @ 了助理" : "未设发件人白名单，按直接对话处理" };
+  }
+  if (ctx.hasOpenTicket) {
+    const cell = table.followUpByKnown;
+    if (cell === "explicit") return { strength: "explicit", reason: "该会话已有在办的活，视为跟进补充" };
+    if (cell === "inferred") return { strength: "inferred", reason: "该会话已有在办的活，按准入表作候选" };
+    return { strength: "none", reason: "准入表忽略该会话内的非 @ 消息" };
+  }
+  const cell = table.unaddressedByKnown;
+  if (cell === "explicit") return { strength: "explicit", reason: "白名单用户发言，准入表按明确请求处理" };
+  if (cell === "inferred") return { strength: "inferred", reason: "白名单用户未 @，按准入表作候选" };
+  return { strength: "none", reason: "白名单用户未 @，且没有在办的活" };
+}
+
+/**
+ * 策略版本：把"当时是哪套规则"变成可比较的值。
+ *
+ * 凭据记下版本，改规则时就能算出哪些在办的任务是"按旧规则放行的"。
+ * 不做这件事，改完规则要么全量重判（正在干的活被无故打断），
+ * 要么一律不管（放宽/收紧了都看不出来），两种都不可接受。
+ */
+export function policyVersion(policy: IntakePolicy): string {
+  const shape = JSON.stringify({
+    mode: policy.mode,
+    allowed: [...(policy.allowedSenders ?? [])].sort(),
+    bots: [...(policy.botSenders ?? [])].sort(),
+    admission: { ...DEFAULT_ADMISSION, ...(policy.admission ?? {}) },
+    rules: (policy.rules ?? []).map((r) => [r.id, r.enabled !== false]).sort(),
+  });
+  let hash = 5381;
+  for (let i = 0; i < shape.length; i++) hash = ((hash * 33) ^ shape.charCodeAt(i)) >>> 0;
+  return hash.toString(36);
+}
+
+/**
+ * 恢复一个已结束的任务之前，重新核对它的凭据。
+ *
+ * 规则可能已经变了：人可能被移出名单、候选处置可能从 auto 关掉、
+ * 当时命中过的规则可能停用。凭据是快照（当初合法就是合法），但**续做**必须
+ * 按今天的规则重新过一遍——否则一次放宽会被永久继承。
+ */
+export function revalidate(
+  mandate: { strength: string; sender?: string; ruleIds?: string[] },
+  policy: IntakePolicy,
+): { ok: boolean; reason: string } {
+  if (mandate.strength === "inferred") {
+    if (policy.mode !== "auto") {
+      return { ok: false, reason: `候选处置已不是 auto（当前 ${policy.mode}），推断型凭据不再放行` };
+    }
+    const rules = policy.rules ?? [];
+    const dead = (mandate.ruleIds ?? []).filter((id) => {
+      const rule = rules.find((r) => r.id === id);
+      return !rule || rule.enabled === false;
+    });
+    if (dead.length > 0) return { ok: false, reason: `当时命中的规则已停用：${dead.join("、")}` };
+  }
+  const allowed = policy.allowedSenders;
+  if (allowed && mandate.sender && !allowed.includes(mandate.sender)) {
+    return { ok: false, reason: `${mandate.sender} 已不在允许发起的名单里` };
+  }
+  return { ok: true, reason: "凭据仍成立" };
+}
+
+export interface IntakeDecision {
+  triggerId: string;
+  threadId?: string;
+  strength: TriggerStrength;
+  decision: DecisionKind;
+  /** 为什么这么判，必须能在事后复查 */
+  reason: string;
+  at: number;
+  /** observe 模式下"本会接受"的候选：这才是有价值的观察结果 */
+  wouldAccept?: boolean;
+  ruleIds?: string[];
+}
+
+/**
+ * 决定台账。
+ *
+ * 它存在的理由不是"留个日志"，而是三件功能都靠它：
+ *  1. 幂等——`claim` 保证同一条事件只接一次；
+ *  2. observe 模式的意义——记录"本会接受"，否则观察模式什么也观察不到；
+ *  3. 事后追问"这条群消息为什么没理"——`list` 直接给原因。
+ */
+export class IntakeLedger {
+  private decisions: IntakeDecision[] = [];
+  private accepted = new Set<string>();
+  private static readonly MAX = 200;
+
+  record(decision: Omit<IntakeDecision, "at"> & { at?: number }): IntakeDecision {
+    const item: IntakeDecision = { at: Date.now(), ...decision };
+    this.decisions.push(item);
+    if (this.decisions.length > IntakeLedger.MAX) {
+      this.decisions.splice(0, this.decisions.length - IntakeLedger.MAX);
+    }
+    return item;
+  }
+
+  /** 同一条事件只接一次；重复投递返回 false */
+  claim(triggerId: string): boolean {
+    if (!triggerId) return true;
+    if (this.accepted.has(triggerId)) return false;
+    this.accepted.add(triggerId);
+    return true;
+  }
+
+  list(limit = 20): IntakeDecision[] {
+    return this.decisions.slice(-limit);
+  }
+
+  /** 某条事件最后被判成了什么（排查用） */
+  find(triggerId: string): IntakeDecision | undefined {
+    for (let i = this.decisions.length - 1; i >= 0; i--) {
+      if (this.decisions[i].triggerId === triggerId) return this.decisions[i];
+    }
+    return undefined;
+  }
+}

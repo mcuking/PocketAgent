@@ -66,30 +66,63 @@ function readBody(req: http.IncomingMessage): Promise<string> {
   });
 }
 
-/** 从各种外部形状里抽出「要做什么」和「在哪个会话里做」 */
-function extractPayload(
-  raw: string,
-  contentType: string,
-): { text: string; thread?: string } {
+/**
+ * 从各种外部形状里抽出正文，同时带上「谁、从哪条信道来的」。
+ *
+ * 这些字段是 Router 判断回复长度与口径的依据：同一条消息在 IM 群和邮件里
+ * 该有不同说法，而正文里通常一个字都没提。各家的字段名不一样——Slack/飞书
+ * 用 user，GitHub 用 sender 对象——这里做一次归一，别让上层去猜。
+ */
+interface Payload {
+  text: string;
+  thread?: string;
+  meta?: Record<string, unknown>;
+  /** 来源系统的原始消息 id：重投时它不变，幂等去重靠它 */
+  triggerId?: string;
+}
+
+function extractPayload(raw: string, contentType: string): Payload {
   const trimmed = raw.trim();
   if (!trimmed) return { text: "" };
   if (!contentType.includes("json")) return { text: trimmed };
   try {
     const body = JSON.parse(trimmed) as Record<string, unknown>;
-    const threadRaw = body.thread ?? body.threadId ?? body.channel;
-    const thread = typeof threadRaw === "string" && threadRaw.trim() ? threadRaw.trim() : undefined;
-    const candidates = ["text", "message", "content", "body", "title"];
-    for (const key of candidates) {
-      const v = body[key];
-      if (typeof v === "string" && v.trim()) return { text: v.trim(), thread };
+    const str = (v: unknown): string | undefined =>
+      typeof v === "string" && v.trim() ? v.trim() : undefined;
+
+    const thread =
+      str(body.thread) ?? str(body.threadId) ?? str(body.channel);
+
+    const senderObj =
+      body.sender && typeof body.sender === "object" ? (body.sender as Record<string, unknown>) : undefined;
+    const meta: Record<string, unknown> = {};
+    const sender =
+      str(body.sender) ?? str(body.user) ?? str(body.from) ?? (senderObj ? str(senderObj.login) : undefined);
+    if (sender) meta.sender = sender;
+    const source = str(body.source);
+    if (source) meta.channel = source;
+    else if (thread) meta.channel = thread;
+    const groupName = str(body.groupName);
+    if (groupName) meta.groupName = groupName;
+    if (typeof body.bot === "boolean") meta.bot = body.bot;
+    else if (sender && /\[bot\]$/i.test(sender)) meta.bot = true;
+    if (typeof body.mention === "boolean") meta.mention = body.mention;
+
+    const triggerId = str(body.messageId) ?? str(body.deliveryId) ?? str(body.id);
+    const withMeta = Object.keys(meta).length ? meta : undefined;
+    const pack = (text: string): Payload => ({ text, thread, meta: withMeta, triggerId });
+
+    for (const key of ["text", "message", "content", "body", "title"]) {
+      const v = str(body[key]);
+      if (v) return pack(v);
     }
     // 兼容 {issue:{title,body}} 这类嵌套
     for (const v of Object.values(body)) {
       if (v && typeof v === "object") {
         const nested = v as Record<string, unknown>;
-        const title = typeof nested.title === "string" ? nested.title : "";
-        const text = typeof nested.body === "string" ? nested.body : "";
-        if (title || text) return { text: `${title}\n${text}`.trim(), thread };
+        const title = str(nested.title) ?? "";
+        const text = str(nested.body) ?? "";
+        if (title || text) return pack(`${title}\n${text}`.trim());
       }
     }
     return { text: "", thread };
@@ -217,12 +250,28 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
         // llm 形态：事件交给常驻会话，派几个任务由它决定，所以这里拿不到 task 列表，
         // 只回「已受理」；客户端尾随 /events 看结果。
         if (router.getMode() === "llm") {
-          router.post(createEvent("user", text, { threadId: thread }));
+          router.post(
+            createEvent("user", text, {
+              threadId: thread,
+              triggerId: payload.triggerId,
+              meta: payload.meta,
+            }),
+          );
           json(res, 202, { ok: true, threadId: thread, mode: "llm", accepted: true });
           return;
         }
 
-        const { tasks, plan } = await router.planAndSubmit(text, thread, opts.runOptions ?? {});
+        // program 形态不经常驻会话，但来源、幂等与凭据一样要带进去
+        const { tasks, plan } = await router.planAndSubmit(
+          text,
+          thread,
+          opts.runOptions ?? {},
+          createEvent("user", text, {
+            threadId: thread,
+            triggerId: payload.triggerId,
+            meta: payload.meta,
+          }),
+        );
         json(res, 202, {
           ok: true,
           threadId: thread,

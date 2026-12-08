@@ -103,6 +103,8 @@ run_shell 是后台作业：调用后立刻返回 job id，命令在后台跑，
 
 说话纪律：
 - 派完活用一句短话告诉用户你在做什么，例如「好，我去查一下」。
+- 回复长度跟着信道走：IM/群聊里控制在两三句、100 字内，细节等对方要；
+  终端/邮件里可以给完整结论与小标题。事件信封里写了信道就用它，没写就别猜。
 - 派完不等于交付：收到任务完成（来源=callback）必须把结论转述给用户，
   带上关键数字、路径或文件名；不要只说「已完成」，也不要让用户自己去猜。
 - 结果有事实（数字、退出码、输出）就直接转述。不要把同一件事再派一遍去
@@ -210,11 +212,30 @@ function clip(text: string, max = CALLBACK_CLIP): string {
 }
 
 /** 把一批积压事件渲染成一条用户消息（事件 id 保留，模型才能按 id 召回） */
+/**
+ * 事件信封：谁、在哪、通过什么渠道说的。
+ *
+ * 这些信息不该让模型从正文里猜——"老王在项目群里说"和"老王私聊说"
+ * 该有不同的回复长度与口径，而正文里通常一个字都没提。缺字段就不写，
+ * 别塞"未知"占位：那会让模型以为确实查过、只是没查到。
+ */
+function envelope(event: AgentEvent): string {
+  const parts: string[] = [];
+  const who = typeof event.meta?.sender === "string" ? event.meta.sender : undefined;
+  const channel = typeof event.meta?.channel === "string" ? event.meta.channel : undefined;
+  const group = typeof event.meta?.groupName === "string" ? event.meta.groupName : undefined;
+  if (who) parts.push(`发件人=${who}`);
+  if (channel) parts.push(`信道=${channel}`);
+  if (group) parts.push(`群=${group}`);
+  return parts.length ? ` ${parts.join(" ")}` : "";
+}
+
 export function renderBatch(batch: QueuedEvent[]): string {
   const parts = batch.map(({ event }, i) => {
     const head =
       `【事件 ${i + 1}/${batch.length}】id=${event.id} 来源=${event.source}` +
-      (event.threadId ? ` 会话=${event.threadId}` : "");
+      (event.threadId ? ` 会话=${event.threadId}` : "") +
+      envelope(event);
     const taskId = typeof event.meta?.taskId === "string" ? event.meta.taskId : undefined;
     const status = typeof event.meta?.status === "string" ? event.meta.status : undefined;
     const tail = taskId ? `\n任务=${taskId} 状态=${status ?? "未知"}` : "";
@@ -484,6 +505,19 @@ export class RouterSession {
           const id = str("taskId");
           const task = this.deps.getTask(id);
           if (!task) return `没有找到任务 ${id}`;
+          // 链式召回的一跳：本任务 → 同会话的其它任务 → 它们的 id。
+          // 每次只内联"下一跳的 id 与一句话摘要"，需要细节再按 id 取，
+          // 而不是把整段历史一次灌进上下文。
+          const siblings = this.deps
+            .listTasks()
+            .filter((t) => t.threadId === task.threadId && t.id !== task.id)
+            .slice(-5)
+            .map((t) => ({
+              taskId: t.id,
+              goal: t.goal.slice(0, 60),
+              status: t.status,
+              at: t.createdAt,
+            }));
           return JSON.stringify({
             taskId: task.id,
             threadId: task.threadId,
@@ -491,6 +525,8 @@ export class RouterSession {
             goal: task.goal,
             result: task.result ?? "",
             updatedAt: task.updatedAt,
+            mandate: task.mandate ?? null,
+            sameThread: siblings,
           });
         }
         case "steer_task": {
