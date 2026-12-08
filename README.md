@@ -71,14 +71,25 @@ pnpm install
 
 ### 3. 跑起来
 
+**最简单：一条命令**
+
+```bash
+pnpm start
+```
+
+它会先编译，再并发跑两个会话。配了 `.env`（真实 DeepSeek）就用真实模型；没配则自动降级为模拟模型，照样跑通。
+
+**其他命令**
+
 ```bash
 pnpm typecheck        # 类型检查
 pnpm test             # 6 个单测
-pnpm build            # 编译到 dist/
-node dist/demo.js     # 最小闭环：两个会话并发跑完
+pnpm build            # 只编译到 dist/
+node dist/demo.js     # 纯 mock 闭环（不读 .env，不花钱）
+pnpm demo:real        # 强制真实模型（无 key 时降级）
 ```
 
-期望输出：
+`node dist/demo.js` 的期望输出：
 
 ```
 task1: done => mock-task 已完成（模拟结果）
