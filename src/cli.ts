@@ -429,6 +429,7 @@ function main() {
               C.dim("  /cancel [序号] 中止正在跑的任务"),
               C.dim("  /exit         退出（等未完成任务收尾）"),
               C.dim("  提示：↑/↓ 翻历史；行尾 \\ 可续行；Ctrl+C 清空当前行"),
+              C.dim("  换个入口：pocketagent serve --port 4318（HTTP / SSE / webhook）"),
               "",
             ].join("\n"),
           );
@@ -805,4 +806,11 @@ function firstLine(s: string | undefined): string {
   return s.split("\n")[0].slice(0, 160);
 }
 
-main();
+/** 入口分发：`pocketagent serve` 起 HTTP 入口，其余进交互终端 */
+const command = process.argv[2];
+if (command === "serve") {
+  const { runServe } = await import("./serve.js");
+  await runServe(process.argv.slice(3));
+} else {
+  main();
+}

@@ -1,0 +1,225 @@
+/**
+ * 多入口 —— 「统一性」的最后一块
+ *
+ * 之前只有一个入口：终端。但同一套 Router 可以被任何客户端驱动，
+ * 手机、快捷指令、GitHub 事件都不该另写一份 Agent 逻辑。
+ *
+ * 这里只做三件事，刻意保持零依赖（不引 express / ws）：
+ *   1. POST /ingest          投递一句话，立刻返回 taskId（不阻塞）
+ *   2. GET  /events          用 SSE 推送任务状态，客户端自己渲染
+ *   3. POST /webhook/:thread  接外部事件（IM、CI、脚本）
+ *
+ * 不用 WebSocket 的原因：单向推送 SSE 就够，且 Node 内置支持；
+ * 真需要双向时再加，不必现在为了“看起来完整”手写握手和分帧。
+ */
+
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import type { Router } from "./router.js";
+import type { Task } from "./types.js";
+
+export interface ServerOptions {
+  router: Router;
+  /** 监听端口，0 表示随机（测试用） */
+  port?: number;
+  host?: string;
+  /** 访问口令；不传则不校验（只建议在本机回环地址上这么用） */
+  token?: string;
+  /** 投递任务时附带的执行参数（工具、权限、步数等） */
+  runOptions?: Parameters<Router["planAndSubmit"]>[2];
+  /** 是否把任务开始就返回的默认会话名写进响应 */
+  defaultThread?: string;
+}
+
+export interface ServerHandle {
+  url: string;
+  port: number;
+  close(): Promise<void>;
+}
+
+function json(res: http.ServerResponse, status: number, body: unknown): void {
+  const payload = JSON.stringify(body);
+  res.writeHead(status, {
+    "content-type": "application/json; charset=utf-8",
+    "content-length": Buffer.byteLength(payload),
+  });
+  res.end(payload);
+}
+
+/** 读取请求体，限制 1MB，防止误把大文件打进来 */
+function readBody(req: http.IncomingMessage): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    req.on("data", (c: Buffer) => {
+      size += c.length;
+      if (size > 1_000_000) {
+        reject(new Error("请求体超过 1MB"));
+        req.destroy();
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    req.on("error", reject);
+  });
+}
+
+/** 从各种外部形状里抽出「要做什么」和「在哪个会话里做」 */
+function extractPayload(
+  raw: string,
+  contentType: string,
+): { text: string; thread?: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { text: "" };
+  if (!contentType.includes("json")) return { text: trimmed };
+  try {
+    const body = JSON.parse(trimmed) as Record<string, unknown>;
+    const threadRaw = body.thread ?? body.threadId ?? body.channel;
+    const thread = typeof threadRaw === "string" && threadRaw.trim() ? threadRaw.trim() : undefined;
+    const candidates = ["text", "message", "content", "body", "title"];
+    for (const key of candidates) {
+      const v = body[key];
+      if (typeof v === "string" && v.trim()) return { text: v.trim(), thread };
+    }
+    // 兼容 {issue:{title,body}} 这类嵌套
+    for (const v of Object.values(body)) {
+      if (v && typeof v === "object") {
+        const nested = v as Record<string, unknown>;
+        const title = typeof nested.title === "string" ? nested.title : "";
+        const text = typeof nested.body === "string" ? nested.body : "";
+        if (title || text) return { text: `${title}\n${text}`.trim(), thread };
+      }
+    }
+    return { text: "", thread };
+  } catch {
+    return { text: trimmed };
+  }
+}
+
+export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
+  const { router } = opts;
+  const token = opts.token?.trim();
+  const sseClients = new Set<http.ServerResponse>();
+
+  const unsubscribe = router.onTaskChange((task: Task) => {
+    const frame = `data: ${JSON.stringify({ type: "task", task })}\n\n`;
+    for (const client of sseClients) client.write(frame);
+  });
+
+  const authorized = (req: http.IncomingMessage, url: URL): boolean => {
+    if (!token) return true;
+    const header = req.headers.authorization ?? "";
+    if (header === `Bearer ${token}`) return true;
+    return url.searchParams.get("token") === token;
+  };
+
+  const server = http.createServer((req, res) => {
+    void (async () => {
+      const url = new URL(req.url ?? "/", "http://localhost");
+      const path = url.pathname;
+
+      if (path === "/health") {
+        json(res, 200, { ok: true, threads: router.listThreads(), mode: router.getPlannerMode() });
+        return;
+      }
+
+      if (!authorized(req, url)) {
+        json(res, 401, { error: "未授权：需要 Authorization: Bearer <token>" });
+        return;
+      }
+
+      // 任务状态流
+      if (path === "/events" && req.method === "GET") {
+        res.writeHead(200, {
+          "content-type": "text/event-stream; charset=utf-8",
+          "cache-control": "no-cache",
+          connection: "keep-alive",
+        });
+        res.write(`retry: 3000\n\n`);
+        sseClients.add(res);
+        // 心跳，别让中间代理把连接掐了
+        const beat = setInterval(() => res.write(": ping\n\n"), 15_000);
+        beat.unref?.();
+        req.on("close", () => {
+          clearInterval(beat);
+          sseClients.delete(res);
+        });
+        return;
+      }
+
+      if (path === "/tasks" && req.method === "GET") {
+        json(res, 200, {
+          tasks: router.listTasks().map((t) => ({
+            id: t.id,
+            threadId: t.threadId,
+            goal: t.goal,
+            status: t.status,
+            result: t.result,
+            updatedAt: t.updatedAt,
+          })),
+          interrupted: router.listInterrupted(),
+        });
+        return;
+      }
+
+      if (path === "/threads" && req.method === "GET") {
+        json(res, 200, { threads: router.listThreads() });
+        return;
+      }
+
+      // 投递任务
+      const isIngest = path === "/ingest" && req.method === "POST";
+      const webhookMatch = path.match(/^\/webhook(?:\/([^/]+))?$/);
+      if (isIngest || (webhookMatch && req.method === "POST")) {
+        const raw = await readBody(req);
+        const payload = extractPayload(raw, String(req.headers["content-type"] ?? ""));
+        const text = payload.text;
+        if (!text) {
+          json(res, 400, { error: "没有可执行的内容（需要 text / message / body 字段）" });
+          return;
+        }
+        const thread =
+          (webhookMatch?.[1] && decodeURIComponent(webhookMatch[1])) ||
+          url.searchParams.get("thread") ||
+          payload.thread ||
+          opts.defaultThread ||
+          "default";
+
+        const { tasks, plan } = await router.planAndSubmit(text, thread, opts.runOptions ?? {});
+        json(res, 202, {
+          ok: true,
+          threadId: thread,
+          plan: { goals: plan.goals, from: plan.from },
+          tasks: tasks.map((t) => ({ id: t.id, threadId: t.threadId, goal: t.goal })),
+        });
+        return;
+      }
+
+      json(res, 404, { error: `未知路径 ${path}` });
+    })().catch((err: unknown) => {
+      const message = err instanceof Error ? err.message : String(err);
+      if (!res.headersSent) json(res, 500, { error: message });
+      else res.end();
+    });
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(opts.port ?? 4318, opts.host ?? "127.0.0.1", () => resolve());
+  });
+
+  const address = server.address() as AddressInfo;
+
+  return {
+    url: `http://${opts.host ?? "127.0.0.1"}:${address.port}`,
+    port: address.port,
+    close: () =>
+      new Promise<void>((resolve) => {
+        unsubscribe();
+        for (const client of sseClients) client.end();
+        sseClients.clear();
+        server.close(() => resolve());
+      }),
+  };
+}

@@ -33,7 +33,7 @@
 
 ## 三、分期计划
 
-进度：P0 已完成，P1 已完成，P2 已完成，P3 已完成（长期记忆 + 会话落盘/恢复），P4 已完成（定时提醒含每日重复 + 文件监听），P5 已完成（任务快照、中断恢复、硬超时中止），P6 未开始。
+进度：P0–P5 已全部完成，P6 已完成（HTTP/SSE/webhook 入口，未做 WebSocket）。
 
 ### P0 工具系统与权限（阻塞项，最先做）
 
@@ -110,13 +110,15 @@
 
 验收：`curl` 一个 webhook 能把事件投进指定 thread。
 
+**状态：已完成**。`pocketagent serve` 起 `src/server.ts`（零依赖，只用 `node:http`）：`POST /ingest` 投递、`POST /webhook/:thread` 接外部事件（纯文本/JSON，含 `{issue:{title,body}}` 嵌套）、`GET /events` 用 SSE 推任务状态（带 15s 心跳）、`GET /tasks` 与 `/threads` 查状态、`GET /health` 探活不受口令限制。`POCKETAGENT_TOKEN` 启用 Bearer 口令（也支持 `?token=`，方便浏览器打开）。**未做 WebSocket**：当前只有服务端单向推送需求，SSE 足够且是 Node 内置能力；双向实时协作等真有场景再加。
+
 ## 四、执行顺序与理由
 
 ```
 P0 工具+权限  →  P1 交互  →  P3 记忆持久化  →  P2 Router 智能  →  P4 主动  →  P5 自愈  →  P6 多入口
 ```
 
-P0 是所有能力的前提。P1 决定日常可用性，且成本低，紧随其后。P3 提前到 P2 之前，因为 Router 的语义判断需要跨会话记忆才有意义。P0–P5 已全部落地，剩下的 P6 是多入口（HTTP / WebSocket / webhook），属于可选扩展，不影响单人本机使用。
+P0 是所有能力的前提。P1 决定日常可用性，且成本低，紧随其后。P3 提前到 P2 之前，因为 Router 的语义判断需要跨会话记忆才有意义。P0–P6 已全部落地：P5 是「跑不丢」，P6 是「换入口不重写逻辑」。
 
 ## 五、验收基线
 
