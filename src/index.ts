@@ -5,6 +5,7 @@ export * from "./llm.js";
 export * from "./config.js";
 export * from "./planner.js";
 export * from "./sessions.js";
+export * from "./watcher.js";
 export * from "./permissions.js";
 export * from "./tools.js";
 export * from "./agent.js";

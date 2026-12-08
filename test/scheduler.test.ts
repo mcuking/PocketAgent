@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { parseWhen, describeWait, Scheduler } from "../src/scheduler.js";
+import { parseWhen, parseWhenSpec, describeWait, Scheduler } from "../src/scheduler.js";
 
 afterEach(() => {
   vi.useRealTimers();
@@ -32,6 +32,22 @@ describe("时间解析", () => {
   it("无法识别时返回 null", () => {
     expect(parseWhen("下午茶时间", now)).toBeNull();
     expect(parseWhen("", now)).toBeNull();
+  });
+
+  it("每天 HH:MM 解析为重复任务", () => {
+    const spec = parseWhenSpec("每天 9:00", now)!;
+    expect(spec.daily).toEqual({ hour: 9, minute: 0 });
+    // 10:00 已过 9:00，首次触发在明天
+    expect(new Date(spec.at).getDate()).toBe(now.getDate() + 1);
+
+    const later = parseWhenSpec("每天 18:00", now)!;
+    expect(later.daily).toEqual({ hour: 18, minute: 0 });
+    expect(new Date(later.at).getDate()).toBe(now.getDate());
+  });
+
+  it("每天不带分钟也能解析，非法时刻返回 null", () => {
+    expect(parseWhenSpec("每天 9", now)!.daily).toEqual({ hour: 9, minute: 0 });
+    expect(parseWhenSpec("每天 25:00", now)).toBeNull();
   });
 
   it("剩余时间描述", () => {
@@ -72,5 +88,36 @@ describe("Scheduler", () => {
     const s = new Scheduler();
     const r = s.schedule("待会儿", "x", "default", () => {});
     expect(r.ok).toBe(false);
+  });
+
+  it("每天重复：触发后自动排下一次，不会从列表消失", () => {
+    vi.useFakeTimers();
+    const now = new Date("2026-12-08T10:00:00");
+    vi.setSystemTime(now);
+    const s = new Scheduler();
+    const fired: string[] = [];
+    const r = s.schedule("每天 10:01", "日报", "default", (rm) => fired.push(rm.text), now);
+    if (!r.ok) throw new Error(r.error);
+    expect(r.reminder.daily).toEqual({ hour: 10, minute: 1 });
+
+    vi.advanceTimersByTime(60_000);
+    expect(fired).toEqual(["日报"]);
+    const list = s.list();
+    expect(list).toHaveLength(1);
+    // 下一次在前一天后一天的同一点
+    expect(new Date(list[0].at).getDate()).toBe(now.getDate() + 1);
+
+    vi.advanceTimersByTime(24 * 3600_000);
+    expect(fired).toEqual(["日报", "日报"]);
+  });
+
+  it("可按序号取消", () => {
+    const s = new Scheduler();
+    s.schedule("10s", "first", "default", () => {});
+    s.schedule("20s", "second", "default", () => {});
+    const removed = s.cancelByIndex(1);
+    expect(removed?.text).toBe("first");
+    expect(s.list().map((r) => r.text)).toEqual(["second"]);
+    expect(s.cancelByIndex(9)).toBeNull();
   });
 });

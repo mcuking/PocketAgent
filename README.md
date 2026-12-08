@@ -134,8 +134,11 @@ default › 已创建 notes/todo.md，三条待办分别是……
 | `/resume <名字>` | 恢复某个历史会话，接着上次聊 |
 | `/planner [模式]` | 查看或切换任务拆分：`off` / `heuristic` / `llm` |
 | `/perm` | 查看当前权限策略 |
-| `/remind 10m 开会` | 定时提醒（`10m` / `2h` / `13:30` / `明天 9:00`） |
-| `/reminders` | 查看待触发的提醒 |
+| `/remind 10m 开会` | 定时提醒（`10m` / `2h` / `13:30` / `明天 9:00` / `每天 9:00`） |
+| `/reminders` | 列出待触发的提醒（带序号） |
+| `/unremind 2` | 按序号取消提醒 |
+| `/watch <路径>` | 文件或目录变化时主动提示 |
+| `/watches` / `/unwatch 1` | 查看 / 取消正在监听的路径 |
 | `/help` | 帮助 |
 | `/exit` | 退出（会等未完成任务收尾） |
 
@@ -160,13 +163,17 @@ default › /remind 15s 起来喝口水
 default › ⏰ [default] 提醒：起来喝口水
 ```
 
+`/remind 每天 9:00 看板` 是重复提醒，触发后自动排下一天，不用每天重新交代。
+
+另一条主动通道是 `/watch src/cli.ts`：文件被改动会主动出声，适合「等构建产物出来」「等别人改完这个文件」类场景，`/watches` 可查列表。
+
 后台还有一个 Watchdog 每 5 秒巡检一次，任务超过 2 分钟没有进展会主动提示你，不会默默卡死。
 
 **其他命令**
 
 ```bash
 pnpm typecheck        # 类型检查
-pnpm test             # 42 个单测（事件过滤/记忆/Router/工具/权限/沙箱/定时/规划/会话落盘）
+pnpm test             # 50 个单测（事件/记忆/Router/工具/权限/沙箱/定时/规划/会话落盘/文件监听）
 pnpm build            # 只编译到 dist/
 pnpm demo             # 无人交互的 mock 闭环（不读 .env，不花钱）
 ```
@@ -248,7 +255,8 @@ src/
   router.ts     # 常驻路由中枢（并发调度 + 会话聚合）
   planner.ts    # 任务拆分（启发式 + 可选模型规划）
   sessions.ts   # 会话落盘（~/.pocketagent/sessions/）
-  scheduler.ts  # 定时触发（主动性）
+  scheduler.ts  # 定时触发（主动性：一次性 + 每天重复）
+  watcher.ts    # 文件变化监听（主动性：等某件事发生）
   worker.ts     # 隔离 ReActWorker
   agent.ts      # ReAct 执行循环（工具调用与审批）
   memory.ts     # 长短期记忆（含文件持久化）
@@ -263,8 +271,9 @@ docs/
 test/
   core.test.ts  # 6 例：两级过滤 / 记忆 / Router+Worker 闭环
   agent.test.ts # 11 例：路径沙箱 / 权限三态 / ReAct 工具循环
-  scheduler.test.ts # 8 例：时间解析 / 定时触发 / 取消
+  scheduler.test.ts # 12 例：时间解析 / 定时触发 / 每日重复 / 取消
   planner.test.ts   # 17 例：任务拆分 / 并发与串行 / 会话落盘
+  watcher.test.ts   # 4 例：文件监听 / 去抖 / 取消
 ```
 
 ## 技术栈
