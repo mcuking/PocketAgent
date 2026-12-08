@@ -1,27 +1,38 @@
 /**
  * PocketAgent 交互式 CLI
  *
- * 常驻对话终端：输入问题回车即可看到流式回复；支持多会话并行，
- * 切到别的会话时，原会话的任务继续在后台推进，完成后会提示。
+ * 一个常驻的对话终端：输入问题回车即可看到流式回复，Agent 可以读写文件、
+ * 执行命令，每一次有风险的操作都会先向你申请授权。
  *
  * 命令：
  *   /new [名字]     新建会话并切换
  *   /use <名字>     切换会话
  *   /threads        列出会话及状态
+ *   /perm           查看权限策略
  *   /help           帮助
  *   /exit           退出（会等未完成任务收尾）
  */
 
+import fs from "node:fs";
+import path from "node:path";
 import readline from "node:readline";
 import {
   Router,
   ReActWorker,
   DeepSeekLLM,
-  InMemoryLongTerm,
+  FileLongTerm,
   InMemoryWorking,
+  PermissionManager,
+  ToolRegistry,
+  loadConfig,
+  historyPath,
+  ensureStateDir,
   type ChatMessage,
+  type Decision,
   type LLM,
+  type PermissionRequest,
   type Task,
+  type ToolEvent,
 } from "./index.js";
 
 const useColor = process.stdout.isTTY === true;
@@ -37,15 +48,16 @@ const C = {
 
 /** 无 key 时的降级模型：保证 CLI 在任何环境下都能完整演示交互 */
 class MockLLM implements LLM {
+  constructor(private note = "") {}
   async complete(messages: ChatMessage[]): Promise<string> {
     const q = messages[messages.length - 1]?.content ?? "";
-    return `（模拟模型）收到：「${q}」。\n配置 DEEPSEEK_API_KEY 后即可得到真实回答。`;
+    return `（模拟模型${this.note}）收到：「${q}」\n配置 DEEPSEEK_API_KEY 后即可得到真实回答，并解锁文件与命令操作。`;
   }
   async stream(messages: ChatMessage[], onDelta: (d: string) => void): Promise<string> {
     const full = await this.complete(messages);
     for (const ch of full) {
       onDelta(ch);
-      await new Promise((r) => setTimeout(r, 10));
+      await new Promise((r) => setTimeout(r, 8));
     }
     return full;
   }
@@ -61,35 +73,98 @@ function pickLLM(): { llm: LLM; label: string } {
   };
 }
 
+function loadHistory(): string[] {
+  try {
+    const file = historyPath();
+    if (!fs.existsSync(file)) return [];
+    return fs
+      .readFileSync(file, "utf8")
+      .split("\n")
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .slice(-500)
+      .reverse(); // readline 的约定是最近的在最前
+  } catch {
+    return [];
+  }
+}
+
+function saveHistory(lines: string[]): void {
+  try {
+    ensureStateDir();
+    const dedup: string[] = [];
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      if (line === "/exit" || line === "/quit") continue;
+      if (dedup[dedup.length - 1] === line) continue;
+      dedup.push(line);
+    }
+    // rl.history 是「新的在前」，文件里存「旧的在前」，加载时再反转
+    fs.writeFileSync(historyPath(), dedup.slice(-500).reverse().join("\n") + "\n", "utf8");
+  } catch {
+    // 历史存不下不影响使用
+  }
+}
+
 function main() {
+  const config = loadConfig();
   const { llm, label } = pickLLM();
 
-  const router = new Router({
-    llm,
-    longTerm: new InMemoryLongTerm(),
-    working: new InMemoryWorking(),
-    workers: [1, 2, 3].map((i) => new ReActWorker(`w${i}`)),
-    maxActiveThreads: 6,
-  });
+  let approvalResolver: ((answer: Decision | "always") => void) | null = null;
+  /** 审批期间挂起的通知，等审批结束后再显示，避免打断输入 */
+  const deferred: string[] = [];
 
   const rl = readline.createInterface({
     input: process.stdin,
     output: process.stdout,
     terminal: process.stdin.isTTY === true,
+    historySize: 500,
+  }) as readline.Interface & { history: string[] };
+  // readline 的 history 属性在 @types/node 里未声明，但运行时存在，用于上/下键回溯
+  rl.history = loadHistory();
+
+  const longTerm = new FileLongTerm(path.join(ensureStateDir(), "memory"));
+
+  const router = new Router({
+    llm,
+    longTerm,
+    working: new InMemoryWorking(),
+    workers: [1, 2, 3].map((i) => new ReActWorker(`w${i}`)),
+    maxActiveThreads: 6,
   });
+
+  const toolRegistry = new ToolRegistry();
+  const permissions = new PermissionManager(config.permissions, (req) => askApproval(req));
+  const toolContext = {
+    workspace: config.workspace,
+    commandTimeoutMs: config.commandTimeoutMs,
+    remember: (ns: string, key: string, value: unknown) => longTerm.set(ns, key, value),
+    recall: async (ns: string) =>
+      (await longTerm.all(ns)).map((i) => ({ key: i.key, value: i.value })),
+  };
+
+  /** 把长期记忆整理成几行上下文，随任务一起交给模型 */
+  const buildNotes = async (): Promise<string[]> => {
+    const notes: string[] = [];
+    for (const ns of ["user", "project"]) {
+      const items = await longTerm.all(ns);
+      for (const item of items.slice(0, 12)) {
+        notes.push(`${ns}/${item.key}：${typeof item.value === "string" ? item.value : JSON.stringify(item.value)}`);
+      }
+    }
+    return notes;
+  };
 
   let activeThread = "default";
   let threadSeq = 0;
   let closed = false;
-  /** 正在前台流式打印的 task id（这类任务的文本已边生成边输出，不再整段重打） */
   let streamingTaskId: string | null = null;
-  /** 未完成任务，用于 /exit 等待 */
+  /** 多行输入缓冲（行尾反斜杠续行） */
+  let continuation = "";
   const pendingTasks = new Set<string>();
-  /** 后台会话产出的结果，切过去时展示 */
   const inbox = new Map<string, string>();
 
   const out = (s: string) => process.stdout.write(s);
-
   const clearLine = () => {
     if (process.stdout.isTTY) {
       readline.clearLine(process.stdout, 0);
@@ -98,16 +173,59 @@ function main() {
   };
 
   const prompt = () => {
-    if (closed) return;
+    if (closed || approvalResolver) return;
     rl.setPrompt(`${C.cyan(activeThread)} › `);
     rl.prompt();
   };
 
-  /** 统一处理任务完成：三种情况分别呈现 */
+  /** 在任务运行中打印一行，不破坏当前输入行 */
+  const printLine = (s: string) => {
+    if (approvalResolver) {
+      deferred.push(s);
+      return;
+    }
+    clearLine();
+    out(s + "\n");
+  };
+
+  function askApproval(req: PermissionRequest): Promise<Decision | "always"> {
+    if (!process.stdin.isTTY) {
+      // 管道/脚本模式无法交互审批，按拒绝处理（由 PermissionManager 记录）
+      return Promise.resolve("deny");
+    }
+    return new Promise((resolve) => {
+      approvalResolver = resolve;
+      clearLine();
+      out("\n" + C.yellow("需要授权") + " " + C.bold(req.tool) + "\n");
+      out("  " + req.summary + "\n");
+      out(C.dim("  [y] 本次允许   [a] 本会话总是允许   [n] 拒绝   [?] 查看参数") + "\n");
+      out(C.yellow("  > "));
+    });
+  }
+
+  const finishApproval = (answer: Decision | "always") => {
+    const resolve = approvalResolver;
+    approvalResolver = null;
+    out("\n");
+    resolve?.(answer);
+    while (deferred.length) out(deferred.shift() + "\n");
+  };
+
+  const renderTool = (e: ToolEvent) => {
+    const head = `  ${C.dim("⎿")} ${e.tool} ${C.dim("·")} ${e.summary}`;
+    if (e.phase === "request") return; // 审批面板自己会展示
+    if (e.phase === "allowed") return;
+    if (e.phase === "denied") return printLine(C.red(`  ${"⎿"} ${e.tool} 已拒绝`) + C.dim(`：${e.output ?? ""}`));
+    if (e.phase === "error") return printLine(C.red(`  ${"⎿"} ${e.tool} 失败`) + C.dim(`：${firstLine(e.output)}`));
+    const size = e.output ? `${e.output.split("\n").length} 行` : "无输出";
+    printLine(C.dim(`  ⎿ ${e.tool} 完成（${size}）`));
+    void head;
+  };
+
   const onDone = (task: Task) => {
     pendingTasks.delete(task.id);
 
-    // 1) 前台流式任务：文本已经逐字输出，只需换行并恢复提示符
+    // 1) 前台流式任务：文本已逐字输出，补一个换行即可
     if (task.id === streamingTaskId) {
       streamingTaskId = null;
       clearLine();
@@ -117,14 +235,14 @@ function main() {
       return prompt();
     }
 
-    // 2) 当前会话的后台任务：直接打印完整结果
+    // 2) 当前会话的后台任务：直接展示结果
     if (task.threadId === activeThread) {
       clearLine();
       out(C.green(`${task.threadId} › `) + (task.result ?? "") + "\n\n");
       return prompt();
     }
 
-    // 3) 其他会话：存起来并提示，不打断前台
+    // 3) 其他会话：存起来并提示
     inbox.set(task.threadId, task.result ?? "");
     clearLine();
     out(C.yellow("↩ ") + C.dim(`[${task.threadId}] 已完成，/use ${task.threadId} 查看`) + "\n");
@@ -135,7 +253,7 @@ function main() {
     if (task.status === "done" || task.status === "failed") onDone(task);
   });
 
-  const submit = (text: string) => {
+  const submit = async (text: string) => {
     const thread = activeThread;
     const isForeground = streamingTaskId === null;
 
@@ -144,8 +262,10 @@ function main() {
       out(C.dim("思考中…"));
     }
 
+    const notes = await buildNotes();
     let first = true;
     const task = router.submit(text, thread, {
+      notes,
       onDelta: isForeground
         ? (delta) => {
             if (first) {
@@ -156,6 +276,11 @@ function main() {
             out(delta);
           }
         : undefined,
+      onToolEvent: renderTool,
+      registry: toolRegistry,
+      permissions,
+      toolContext,
+      maxSteps: config.maxToolSteps,
     });
     pendingTasks.add(task.id);
     if (isForeground) streamingTaskId = task.id;
@@ -165,13 +290,35 @@ function main() {
     "",
     "  " + C.bold("PocketAgent") + C.dim(" · Super-agent 个人助理"),
     C.dim(`  模型：${label}`),
+    C.dim(`  工作区：${config.workspace}`),
     C.dim("  直接输入问题回车；/help 查看命令"),
     "",
   ].join("\n");
   out(banner + "\n");
 
   rl.on("line", (line) => {
-    const input = line.trim();
+    // 审批答复优先
+    if (approvalResolver) {
+      // 审批输入不该进历史，否则上翻全是 y/a/n
+      if (rl.history[0] === line) rl.history.shift();
+      const answer = line.trim().toLowerCase();
+      if (answer === "?") {
+        out(C.dim("  （参数见上方摘要，输入 y/a/n 继续）") + "\n" + C.yellow("  > "));
+        return;
+      }
+      if (answer === "a" || answer === "always") return finishApproval("always");
+      if (answer === "y" || answer === "yes" || answer === "") return finishApproval("allow");
+      return finishApproval("deny");
+    }
+
+    // 续行：行尾反斜杠表示下一行还有
+    if (line.endsWith("\\")) {
+      continuation += line.slice(0, -1) + "\n";
+      rl.setPrompt(C.dim("… "));
+      return rl.prompt();
+    }
+    const input = (continuation + line).trim();
+    continuation = "";
     if (!input) return prompt();
 
     if (input.startsWith("/")) {
@@ -183,9 +330,11 @@ function main() {
             [
               "",
               C.dim("  /new [名字]   新建会话并切换"),
-              C.dim("  /use <名字>   切换会话（保留该会话的历史上下文）"),
+              C.dim("  /use <名字>   切换会话（保留历史上下文）"),
               C.dim("  /threads      列出会话及状态"),
+              C.dim("  /perm         查看当前权限策略"),
               C.dim("  /exit         退出（等未完成任务收尾）"),
+              C.dim("  提示：↑/↓ 翻历史；行尾 \\ 可续行；Ctrl+C 清空当前行"),
               "",
             ].join("\n"),
           );
@@ -230,17 +379,27 @@ function main() {
           return prompt();
         }
 
+        case "/perm": {
+          out("\n");
+          for (const [tool, policy] of Object.entries(config.permissions)) {
+            const color = policy === "allow" ? C.green : policy === "deny" ? C.red : C.yellow;
+            const session = permissions.listSessionAllowed().includes(tool) ? C.dim("  (本会话已放行)") : "";
+            out(`  ${tool.padEnd(14)} ${color(policy)}${session}\n`);
+          }
+          out(C.dim(`  配置文件：${path.join(ensureStateDir(), "config.json")}`) + "\n\n");
+          return prompt();
+        }
+
         case "/exit":
         case "/quit": {
           closed = true;
           void (async () => {
             if (pendingTasks.size > 0) {
               out(C.dim(`  等待 ${pendingTasks.size} 个任务收尾…`) + "\n");
-              while (pendingTasks.size > 0) {
-                await new Promise((r) => setTimeout(r, 100));
-              }
+              while (pendingTasks.size > 0) await new Promise((r) => setTimeout(r, 100));
             }
             out(C.dim("  再见。") + "\n");
+            saveHistory(rl.history);
             rl.close();
             process.exit(0);
           })();
@@ -255,20 +414,46 @@ function main() {
 
     submit(input);
   });
+  // Ctrl+C：空行时提示两次退出，有内容时只清空当前行
+  let lastSigint = 0;
+  rl.on("SIGINT", () => {
+    if (approvalResolver) {
+      finishApproval("deny");
+      return;
+    }
+    if (rl.line && rl.line.length > 0) {
+      clearLine();
+      rl.write(null, { ctrl: true, name: "u" });
+      return prompt();
+    }
+    const now = Date.now();
+    if (now - lastSigint < 1500) {
+      closed = true;
+      saveHistory(rl.history);
+      rl.close();
+      process.exit(0);
+    }
+    lastSigint = now;
+    out("\n" + C.dim("  再按一次 Ctrl+C 退出，或输入 /exit") + "\n");
+    prompt();
+  });
 
   rl.on("close", () => {
     closed = true;
-    // 管道输入结束时也要等任务跑完，否则回复会被截断
+    saveHistory(rl.history);
     void (async () => {
-      while (pendingTasks.size > 0) {
-        await new Promise((r) => setTimeout(r, 100));
-      }
+      while (pendingTasks.size > 0) await new Promise((r) => setTimeout(r, 100));
       out("\n");
       process.exit(0);
     })();
   });
 
   prompt();
+}
+
+function firstLine(s: string | undefined): string {
+  if (!s) return "";
+  return s.split("\n")[0].slice(0, 160);
 }
 
 main();

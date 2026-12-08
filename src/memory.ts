@@ -7,6 +7,9 @@
  *  - WorkingMemory：一个 thread 进行中的临时上下文，随会话结束收敛/清理。
  */
 
+import fs from "node:fs";
+import path from "node:path";
+
 export interface MemoryItem {
   /** 所属命名空间（如 "user" 存用户偏好，"project" 存项目约定） */
   ns: string;
@@ -63,5 +66,44 @@ export class InMemoryWorking implements WorkingMemory {
 
   clearThread(threadId: string): void {
     this.store.delete(threadId);
+  }
+}
+
+/** 文件实现：一个命名空间一个 JSON 文件，启动即加载，重启不失忆。 */
+export class FileLongTerm implements LongTermMemory {
+  constructor(private dir: string) {}
+
+  private file(ns: string): string {
+    return path.join(this.dir, `${ns.replace(/[^\w.-]/g, "_")}.json`);
+  }
+
+  private read(ns: string): Map<string, MemoryItem> {
+    const map = new Map<string, MemoryItem>();
+    try {
+      const raw = JSON.parse(fs.readFileSync(this.file(ns), "utf8")) as MemoryItem[];
+      for (const item of raw) map.set(item.key, item);
+    } catch {
+      // 文件不存在或损坏时从空开始，不让记忆层拖垮启动
+    }
+    return map;
+  }
+
+  private write(ns: string, map: Map<string, MemoryItem>): void {
+    fs.mkdirSync(this.dir, { recursive: true });
+    fs.writeFileSync(this.file(ns), JSON.stringify([...map.values()], null, 2) + "\n", "utf8");
+  }
+
+  async get(ns: string, key: string): Promise<unknown | undefined> {
+    return this.read(ns).get(key)?.value;
+  }
+
+  async set(ns: string, key: string, value: unknown): Promise<void> {
+    const map = this.read(ns);
+    map.set(key, { ns, key, value, updatedAt: Date.now() });
+    this.write(ns, map);
+  }
+
+  async all(ns: string): Promise<MemoryItem[]> {
+    return [...this.read(ns).values()].sort((a, b) => b.updatedAt - a.updatedAt);
   }
 }
