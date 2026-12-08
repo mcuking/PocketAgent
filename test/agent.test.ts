@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { runAgent } from "../src/agent.js";
+import { JobManager } from "../src/jobs.js";
 import { ToolRegistry } from "../src/tools.js";
 import { PermissionManager } from "../src/permissions.js";
 import { resolveInsideWorkspace } from "../src/config.js";
@@ -199,5 +200,89 @@ describe("ReAct 工具循环", () => {
     // 前 3 次真的执行，第 4、5 次被拦在权限检查之前
     expect(runs).toBe(3);
     expect(answer).toContain("先汇报现状");
+  });
+
+  it("job_output 会等作业结束，直接返回终态而不是「运行中」", async () => {
+    const llm = new ScriptedLLM([
+      { toolCalls: [call("run_shell", { command: "sleep 0.3 && echo LATE_DONE" }, "c_start")] },
+      { toolCalls: [call("job_output", { jobId: "PLACEHOLDER", waitMs: 5000 }, "c_read")] },
+      { content: "命令跑完了。" },
+    ]);
+    // job id 是运行期生成的，读之前把脚本里的占位符换掉
+    const jobs = new JobManager();
+    const recorded: string[] = [];
+    const originalChat = llm.chat.bind(llm);
+    llm.chat = async (messages, opts) => {
+      const turn = await originalChat(messages, opts);
+      const jobsSeen = jobs.list();
+      for (const c of turn.toolCalls) {
+        if (c.function.name === "job_output" && jobsSeen[0]) {
+          c.function.arguments = JSON.stringify({ jobId: jobsSeen[0].id, waitMs: 5000 });
+        }
+      }
+      return turn;
+    };
+
+    const answer = await runAgent("跑一条 0.3 秒的命令再读结果", deps(llm, { run_shell: "allow" }), {
+      jobs,
+      onToolEvent: (e) => {
+        if (e.tool === "job_output" && e.phase === "done") recorded.push(e.output ?? "");
+      },
+    });
+
+    // 关键：一次 job_output 就拿到了终态，没有反复轮询
+    expect(recorded.join("\n")).toContain("LATE_DONE");
+    expect(answer).toContain("命令跑完了");
+    jobs.dispose();
+  });
+
+  it("后台作业不继承工具调用的 60s 超时，长命令按作业预算跑", async () => {
+    const llm = new ScriptedLLM([
+      { toolCalls: [call("run_shell", { command: "sleep 0.5 && echo LONG_OK", timeoutMs: 120_000 }, "c_l")] },
+      { content: "跑完了。" },
+    ]);
+    const jobs = new JobManager();
+    await runAgent("跑一条要 0.5 秒的命令", deps(llm, { run_shell: "allow" }), {
+      jobs,
+      jobWaitMs: 5000,
+    });
+    const [job] = jobs.list();
+    // 关键：不是 ctx.commandTimeoutMs（10s 测试值），也不是被压到 60s
+    expect(job.status).toBe("done");
+    expect(job.output).toContain("LONG_OK");
+    jobs.dispose();
+  });
+
+  it("纯等作业的轮次不消耗步数，长命令不会把 maxSteps 耗光", async () => {
+    const llm = new ScriptedLLM([
+      { toolCalls: [call("run_shell", { command: "sleep 0.4 && echo SLOW_OK" }, "c_start")] },
+      { toolCalls: [call("list_jobs", {}, "c_l1")] },
+      { toolCalls: [call("list_jobs", {}, "c_l2")] },
+      { toolCalls: [call("list_jobs", {}, "c_l3")] },
+      { toolCalls: [call("list_jobs", {}, "c_l4")] },
+      { content: "长命令仍在后台跑，其余部分已完成。" },
+    ]);
+    const jobs = new JobManager();
+    // 记录每一轮送进模型的消息，用来判断走的是「正常收尾」还是「步数耗尽」
+    const seen: ChatMessage[][] = [];
+    const originalChat = llm.chat.bind(llm);
+    llm.chat = async (messages, opts) => {
+      seen.push([...messages]);
+      return originalChat(messages, opts);
+    };
+
+    const answer = await runAgent(
+      "起一条慢命令，中间反复看清单",
+      { ...deps(llm, { run_shell: "allow" }), maxSteps: 2 },
+      { jobs, jobWaitMs: 5000 },
+    );
+
+    // maxSteps=2 但 4 轮轮询不该把它顶掉
+    expect(answer).toContain("其余部分已完成");
+    const exhausted = seen.some((msgs) =>
+      msgs.some((m) => typeof m.content === "string" && m.content.includes("步数已达上限")),
+    );
+    expect(exhausted).toBe(false);
+    jobs.dispose();
   });
 });

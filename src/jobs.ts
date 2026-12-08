@@ -283,7 +283,9 @@ export function renderJobEvent(job: JobInfo, clip = 1200): string {
       ? `后台命令已完成：${job.command}`
       : job.status === "stopped"
         ? `后台命令已终止：${job.command}`
-        : `后台命令失败（退出码 ${job.code ?? "未知"}）：${job.command}`;
+        : job.timedOut
+          ? `后台命令超时被终止（超过时间预算）：${job.command}`
+          : `后台命令失败（退出码 ${job.code ?? "未知"}）：${job.command}`;
   const body =
     job.output.length > clip
       ? `${job.output.slice(0, clip)}…（共 ${job.output.length} 字，用 job_output 取全文）`

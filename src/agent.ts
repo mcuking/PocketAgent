@@ -67,13 +67,19 @@ export const JOB_TOOLS: OpenAITool[] = [
     type: "function",
     function: {
       name: "job_output",
-      description: "读取一个后台作业的完整输出（run_shell 启动后得到 job id）。",
+      description:
+        "读取一个后台作业的输出（run_shell 启动后得到 job id）。作业还在跑时会等一会儿，" +
+        "等到结束就直接返回终态与输出——不要反复轮询，一次调用等结果即可。",
       parameters: {
         type: "object",
         properties: {
           jobId: { type: "string", description: "作业 id，形如 job_xxx" },
           offset: { type: "number", description: "从第几个字符开始读，默认 0" },
           limit: { type: "number", description: "最多读多少字符，默认 4000" },
+          waitMs: {
+            type: "number",
+            description: "作业还在跑时最多等多少毫秒，默认 30000，0 表示立刻返回",
+          },
         },
         required: ["jobId"],
       },
@@ -115,8 +121,14 @@ const BASE_PROMPT = `你是 PocketAgent 的个人助理，运行在常驻 Router
 
 const MAX_TOOL_OUTPUT = 8000;
 const DEFAULT_JOB_WAIT_MS = 10 * 60_000;
+/** job_output 默认等待时长：与其让模型空转轮询，不如一次调用就等它结束 */
+const DEFAULT_JOB_OUTPUT_WAIT_MS = 30_000;
+/** 后台作业默认时间预算（10 分钟）：长命令的主要场合，与同步工具调用的 60s 无关 */
+const DEFAULT_JOB_TIMEOUT_MS = 10 * 60_000;
 /** 同一次工具调用最多执行几次；第 4 次起直接拦截，逼模型换路 */
 const MAX_IDENTICAL_CALLS = 3;
+/** 只管作业管理、不干实事的工具：用它们的那一轮不该消耗步数 */
+const JOB_MGMT_TOOLS = new Set(["job_output", "list_jobs", "stop_job"]);
 
 export async function runAgent(
   goal: string,
@@ -182,7 +194,13 @@ export async function runAgent(
     Boolean(jobs) && [...myJobs].some((id) => jobs!.get(id)?.status === "running");
 
   try {
-    for (let step = 0; step < maxSteps; step++) {
+    // 不能用 for 计数：纯粹等作业/查作业的那几轮不该消耗步数，否则一条 20 秒的
+    // 命令就能把 maxSteps 耗光，任务带着「结束状态未知」收尾——真正跑着的作业还在后台。
+    let steps = 0;
+    let iterations = 0;
+    const maxIterations = maxSteps * 3 + 6;
+    while (steps < maxSteps && iterations < maxIterations) {
+      iterations++;
       ensureAlive();
       // 纠偏优先于继续乱试：这一步开始前先把监督者/用户的指示塞进上下文
       const notes = opts.guidance?.drain() ?? [];
@@ -228,6 +246,8 @@ export async function runAgent(
       });
       if (response.content?.trim()) interim.push(response.content.trim());
 
+      const pollOnly = Boolean(jobs) && response.toolCalls.every((c) => JOB_MGMT_TOOLS.has(c.function.name));
+
       for (const call of response.toolCalls) {
         ensureAlive();
         const key = `${call.function.name}:${call.function.arguments}`;
@@ -252,6 +272,18 @@ export async function runAgent(
         }
         messages.push({ role: "tool", tool_call_id: call.id, content: result });
       }
+      if (!pollOnly) steps++;
+    }
+
+    // 步数耗尽时，如果自己的命令还在跑：先等它（有上限），把结果收进上下文再收尾。
+    // 否则就会出现「命令确实起来了、结论是未知」这种半成品交付。
+    if (jobs && hasRunningMine()) {
+      const until = Date.now() + Math.min(opts.jobWaitMs ?? DEFAULT_JOB_WAIT_MS, 120_000);
+      while (hasRunningMine() && Date.now() < until) {
+        await jobs.waitNext(Math.min(15_000, until - Date.now()), (job) => myJobs.has(job.id));
+        drainSettled();
+      }
+      drainSettled();
     }
 
     // 步数耗尽：让模型基于已有信息收尾，而不是硬切断
@@ -345,26 +377,32 @@ async function startShellJob(
     ctx.workspace,
     typeof args.cwd === "string" && args.cwd ? args.cwd : ".",
   );
+  // 后台作业的时间预算单独算：默认十分钟，模型可以按活的长短自己声明，
+  // 但一律不许超过上限——否则一条写错的命令会永久占着进程。
+  const cap = ctx.jobTimeoutMs ?? DEFAULT_JOB_TIMEOUT_MS;
+  const asked = Number(args.timeoutMs);
+  const timeoutMs = Number.isFinite(asked) && asked > 0 ? Math.min(asked, cap) : cap;
   const job = jobs.start(command, {
     cwd,
     owner: ownerId ?? "worker",
-    timeoutMs: ctx.commandTimeoutMs,
+    timeoutMs,
   });
   emit({ phase: "done", tool: "run_shell", summary: `后台启动 ${job.id}`, output: job.id });
   return [
     `已启动（Started）：${job.id}`,
     `命令：${command}`,
+    `超时上限：${Math.round(timeoutMs / 1000)}s${asked > cap ? `（你要求的 ${Math.round(asked / 1000)}s 已按上限收敛）` : ""}`,
     "它正在后台跑，不会阻塞你。可以继续读文件或先回复用户；",
     "结束时会有「后台作业结果」消息进来，再用 job_output 看全文，或 stop_job 掐掉。",
   ].join("\n");
 }
 
-function runJobTool(
+async function runJobTool(
   name: string,
   call: ToolCall,
   jobs: JobManager,
   emit: (e: ToolEvent) => void,
-): string {
+): Promise<string> {
   let args: Record<string, unknown>;
   try {
     args = call.function.arguments ? JSON.parse(call.function.arguments) : {};
@@ -394,8 +432,29 @@ function runJobTool(
     return out;
   }
 
-  const job = jobs.get(jobId);
+  let job = jobs.get(jobId);
   if (!job) return `没有找到作业 ${jobId}`;
+  // 还在跑就等它：模型最常犯的错是不停轮询，每轮浪费一次工具调用，
+  // 步数耗光时给出「状态未知」。一次调用等到终态，问题就消失了。
+  if (job.status === "running") {
+    const raw = Number(args.waitMs ?? DEFAULT_JOB_OUTPUT_WAIT_MS);
+    const waitMs = Number.isFinite(raw) ? Math.max(0, Math.min(300_000, raw)) : DEFAULT_JOB_OUTPUT_WAIT_MS;
+    if (waitMs > 0) {
+      const startedAt = Date.now();
+      emit({ phase: "allowed", tool: name, summary: `${summary}（等待中）` });
+      await jobs.waitNext(waitMs, (j) => j.id === jobId);
+      job = jobs.get(jobId) ?? job;
+      if (job.status === "running") {
+        const out = `作业 ${job.id} 仍在运行（已等 ${Math.round(
+          (Date.now() - startedAt) / 1000,
+        )}s）。命令本身没出错，只是还没结束；不要反复轮询，稍后再读或用 stop_job 终止。\n${
+          job.output.slice(-1200) || "（暂无输出）"
+        }`;
+        emit({ phase: "done", tool: name, summary, output: out });
+        return out;
+      }
+    }
+  }
   const offset = Math.max(0, Number(args.offset ?? 0));
   const limit = Math.max(1, Math.min(20_000, Number(args.limit ?? 4000)));
   const slice = job.output.slice(offset, offset + limit);

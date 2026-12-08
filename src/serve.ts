@@ -67,6 +67,7 @@ export async function runServe(argv: string[]): Promise<void> {
   const toolContext = {
     workspace: config.workspace,
     commandTimeoutMs: config.commandTimeoutMs,
+    jobTimeoutMs: config.jobTimeoutMs,
     remember: (ns: string, key: string, value: unknown) => longTerm.set(ns, key, value),
     recall: async (ns: string) =>
       (await longTerm.all(ns)).map((i) => ({ key: i.key, value: i.value })),

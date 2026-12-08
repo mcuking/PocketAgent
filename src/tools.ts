@@ -20,6 +20,12 @@ const execAsync = promisify(exec);
 export interface ToolContext {
   workspace: string;
   commandTimeoutMs: number;
+  /**
+   * 后台作业（run_shell 走 jobs.start()）的默认超时。
+   * 必须与 commandTimeoutMs 分开：那个是「同步工具调用等人」的上限（60s），
+   * 而后台作业的存在意义就是跑长命令。两者混用会让 sleep 300 在 60 秒被杀。
+   */
+  jobTimeoutMs?: number;
   /** 长期记忆写入入口（update_memory 工具用） */
   remember?: (ns: string, key: string, value: unknown) => Promise<void>;
   recall?: (ns: string) => Promise<{ key: string; value: unknown }[]>;
@@ -157,6 +163,12 @@ export const runShellTool: ToolSpec = {
     properties: {
       command: { type: "string", description: "要执行的命令" },
       cwd: { type: "string", description: "相对工作区的执行目录，默认根目录" },
+      timeoutMs: {
+        type: "number",
+        description:
+          "后台作业的时间预算（毫秒）。长命令（构建、抓取、等待）请显式给一个值；" +
+          "不填就按默认上限（通常 10 分钟），超过上限会被收敛。",
+      },
     },
     required: ["command"],
   },
