@@ -207,6 +207,38 @@ describe("Router 保留基础干活能力", () => {
     jobs.dispose();
   });
 
+  it("调度层拒绝「在这里等」：sleep 60 被挡回，短 sleep 照跑", async () => {
+    const dir = tmpWorkspace();
+    const llm = new ScriptedLLM([
+      { toolCalls: [call("run_shell", { command: "sleep 60 && echo TOO_LATE" })] },
+      { content: "这条不该等，我派给 Worker。" },
+    ]);
+    const { session, replies, jobs } = makeRouterSession(llm, dir);
+    session.offer(createEvent("user", "等一分钟再告诉我"));
+    await session.drain();
+    const toolResult = JSON.stringify(llm.calls[1] ?? []);
+    expect(toolResult).toContain("不要在这里等");
+    // 关键：没有真的起一个占 60 秒的作业
+    expect(jobs.list().length).toBe(0);
+    expect(replies.at(-1)).toContain("Worker");
+    jobs.dispose();
+  });
+
+  it("调度层起命令的预算被收窄到 30 秒，长任务留给 Worker", async () => {
+    const dir = tmpWorkspace();
+    const llm = new ScriptedLLM([
+      { toolCalls: [call("run_shell", { command: "echo QUICK" })] },
+      { content: "起好了。" },
+    ]);
+    const { session, jobs } = makeRouterSession(llm, dir);
+    session.offer(createEvent("user", "看一眼"));
+    await session.drain();
+    const [job] = jobs.list();
+    expect(job).toBeDefined();
+    expect(job.timeoutMs).toBeLessThanOrEqual(30_000);
+    jobs.dispose();
+  });
+
   it("直通给 Worker 的事件下一轮以概要出现，细节用 read_events", async () => {
     const dir = tmpWorkspace();
     const llm = new ScriptedLLM([{ content: "知道了。" }]);

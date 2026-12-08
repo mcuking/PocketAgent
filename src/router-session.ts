@@ -122,6 +122,38 @@ run_shell 是后台作业：调用后立刻返回 job id，命令在后台跑，
 
 Worker 完成后会以「来源=callback」的事件通知你，那时再决定是否向用户汇报结果。`;
 
+/**
+ * 调度层自己起的命令，预算只给 30 秒。
+ *
+ * 理由不是性能，是可用性：Router 是唯一的入口，它卡住一秒，这一秒进来的
+ * 新事件就全在排队。它需要的只是「看一眼」，不是「跑一遍构建」。真要跑长的，
+ * 派给 Worker——那边独立进程、独立预算、还能被 Watchdog 盯着。
+ */
+const ROUTER_SHELL_BUDGET_MS = 30_000;
+
+/** 单次 sleep 超过这个秒数，就不是「看一眼」而是「等」 */
+const ROUTER_MAX_SLEEP_SEC = 5;
+
+/**
+ * 拒绝「在这里等」的命令。
+ *
+ * 只拒明确的长时间等待（`sleep 60`、`watch`、`tail -f`、`until`），
+ * 不拒 `sleep 0.2 && echo ok` 这种把等待当副作用的短命令——一刀切会把
+ * 正常的快速探活也砍掉，而它恰恰是调度层该做的事。
+ */
+function refuseWaiting(command: string): string | undefined {
+  for (const m of command.matchAll(/\bsleep\s+(\d+(?:\.\d+)?)\s*([smhd])?/g)) {
+    const value = Number(m[1]) * (m[2] === "m" ? 60 : m[2] === "h" ? 3600 : m[2] === "d" ? 86400 : 1);
+    if (value >= ROUTER_MAX_SLEEP_SEC) {
+      return `不要在这里等：命令里有 sleep ${m[1]}${m[2] ?? "s"}。调度层一卡住，这期间进来的新事件全在排队。`;
+    }
+  }
+  if (/^\s*watch\b/.test(command)) return "不要在这里等：watch 会一直占着不返回。";
+  if (/\btail\s+-[a-zA-Z]*[fF]/.test(command)) return "不要在这里等：tail -f 不会自己结束。";
+  if (/^\s*until\b/.test(command)) return "不要在这里等：until 循环的结束时间不确定。";
+  return undefined;
+}
+
 const MANAGEMENT_TOOLS: OpenAITool[] = [
   {
     type: "function",
@@ -683,6 +715,10 @@ export class RouterSession {
       const jobs = this.deps.jobs;
       const command = typeof args.command === "string" ? args.command : "";
       if (!command.trim()) return "错误：command 不能为空";
+      const waiting = refuseWaiting(command);
+      if (waiting) {
+        return `${waiting}\n要做的事派给 Worker（它有独立预算、不挡新消息），或者直接告诉用户稍等、稍后再来查。`;
+      }
       if (!jobs) return await spec.run(args, local.context);
       // 与 Worker 走同一道闸门：危险命令照样拦、该审批照样问。
       // 绕过它等于给调度层开了一个没有审批的后门。
@@ -699,15 +735,15 @@ export class RouterSession {
         local.context.workspace,
         typeof args.cwd === "string" && args.cwd ? args.cwd : ".",
       );
-      // Router 自己起的命令同样按作业预算算，不继承「同步工具调用」的 60s
-      const job = jobs.start(command, {
-        cwd,
-        owner: "router",
-        timeoutMs: local.context.jobTimeoutMs ?? local.context.commandTimeoutMs,
-      });
-      return `已启动（Started）：${job.id}\n命令：${command}\n它正在后台跑（时间预算 ${
-        Math.round((local.context.jobTimeoutMs ?? local.context.commandTimeoutMs) / 1000)
-      }s），你先继续；结束时会有结果事件，细节用 job_output 取，跑偏了用 stop_job。`;
+      // 调度层的命令预算单独收窄：长任务属于 Worker，不属于这里
+      const budget = Math.min(
+        local.context.jobTimeoutMs ?? local.context.commandTimeoutMs,
+        ROUTER_SHELL_BUDGET_MS,
+      );
+      const job = jobs.start(command, { cwd, owner: "router", timeoutMs: budget });
+      return `已启动（Started）：${job.id}\n命令：${command}\n它正在后台跑（预算 ${Math.round(
+        budget / 1000,
+      )}s，调度层只跑短命令），你先继续；结束时会有结果事件，细节用 job_output 取，跑偏了用 stop_job。`;
     }
 
     let summary = `${name} ${JSON.stringify(args).slice(0, 80)}`;
