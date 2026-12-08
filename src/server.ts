@@ -17,6 +17,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import type { Router } from "./router.js";
 import type { Task } from "./types.js";
+import { createEvent } from "./events.js";
 
 export interface ServerOptions {
   router: Router;
@@ -212,6 +213,14 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
           payload.thread ||
           opts.defaultThread ||
           "default";
+
+        // llm 形态：事件交给常驻会话，派几个任务由它决定，所以这里拿不到 task 列表，
+        // 只回「已受理」；客户端尾随 /events 看结果。
+        if (router.getMode() === "llm") {
+          router.post(createEvent("user", text, { threadId: thread }));
+          json(res, 202, { ok: true, threadId: thread, mode: "llm", accepted: true });
+          return;
+        }
 
         const { tasks, plan } = await router.planAndSubmit(text, thread, opts.runOptions ?? {});
         json(res, 202, {

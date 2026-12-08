@@ -35,8 +35,12 @@ stepping on itself, and pick up where it left off.
    into one persistent `Router`; nothing is bound to a single session.
 2. **Event dispatch** — `EventBus` applies a two-tier filter (program fast-path
    + semantic slow-path) before routing to the owning thread.
-3. **Routing & execution** — `Router` turns intent into `Task`s and hands them to
-   free `ReActWorker`s. Different threads run in parallel; the same thread is
+3. **Routing & execution** — `Router` runs in one of two modes. In `llm` mode
+   (default) a persistent model session reads each batch of events and decides:
+   answer directly, `dispatch_worker`, or `steer_task` an in-flight job; it is the
+   only voice the user hears. In `program` mode it dispatches purely by
+   `threadId` with a keyword planner and never calls the model. Both share the
+   same worker pool. Different threads run in parallel; the same thread is
    serialized so two tasks never mutate one history at once.
 4. **Memory** — `LongTermMemory` holds stable facts across sessions,
    `WorkingMemory` holds per-thread transient state. When a thread grows past its
@@ -67,7 +71,8 @@ OpenAI-compatible protocol over native `fetch`.
 | `/use <name>` | Switch thread (keeps its history) |
 | `/threads` | List live threads |
 | `/sessions` / `/resume <name>` | List on-disk history / resume one after a restart |
-| `/planner [mode]` | Show or set task splitting (`off`/`heuristic`/`llm`) |
+| `/planner [mode]` | Show or set task splitting (`off`/`heuristic`/`llm`, `program` mode only) |
+| `/router [mode]` | Show or set dispatch mode (`llm`/`program`) |
 | `/perm` | Show the current permission policy |
 | `/remind 10m X` | One-off or daily reminder (`10m`, `2h`, `13:30`, `每天 9:00`) |
 | `/reminders` / `/unremind 1` | List / cancel reminders |
@@ -147,6 +152,7 @@ src/
   config.ts     # config, state dir, path sandboxing
   permissions.ts# allow/ask/deny, command blacklist, audit log
   router.ts     # persistent router (concurrency + aggregation)
+  router-session.ts # resident model session: intent, ownership, batching
   planner.ts    # task splitting (heuristic + optional model planning)
   sessions.ts   # thread history on disk
   context.ts    # context compaction (summary inline, idempotent)
@@ -165,7 +171,7 @@ src/
 docs/
   ROADMAP.md    # P0..P6 plan and completion notes
   IMPLEMENTATION.md  # how it works, chapter by chapter (Chinese)
-test/           # 84 cases: events, memory, router, tools, permissions,
+test/           # 96 cases: events, memory, router, tools, permissions,
                 # planning, sessions, compaction, scheduling, watching,
                 # recovery, HTTP entry
 ```

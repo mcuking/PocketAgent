@@ -1,11 +1,17 @@
 /**
  * Router —— 常驻协调中枢（Super-agent 的「统一性」与「统筹性」载体）
  *
- * 职责：
+ * 两种形态，由 mode 决定：
+ *  - program：程序分发。按 threadId 找空闲 Worker，用词表判断要不要拆（planner.ts）。
+ *    零成本、可预测，适合脚本与测试。
+ *  - llm：常驻 LLM 会话（router-session.ts）。每轮看着积压的事件自己判断是直接回答、
+ *    派 Worker、还是给在跑的任务追加要求；Worker 的结果回到它这里，由它统一对外说。
+ *    这是 Super-agent 文章里 Router 的样子，代价是每条事件多一次模型调用。
+ *
+ * 两种形态共用的职责：
  *  1. 统一承接所有事件（用户/定时/回调）；
- *  2. 判断一句话是一个任务还是几件事（见 planner.ts）；
- *  3. 把任务分派给空闲 Worker，并发执行，同时保证同一会话不自我踩踏；
- *  4. 维护会话历史并落盘（连续性），维护活跃会话上限（人的注意力 3~5 个）。
+ *  2. 把任务分派给空闲 Worker，并发执行，同时保证同一会话不自我踩踏；
+ *  3. 维护会话历史并落盘（连续性），维护活跃会话上限（人的注意力 3~5 个）。
  *
  * 两条并发规则，缺一不可：
  *  - 不同会话之间并行：这是 Worker 池存在的意义；
@@ -21,6 +27,10 @@ import type { SessionStore } from "./sessions.js";
 import type { TaskStore } from "./tasks.js";
 import { planTasks, type PlannerMode, type TaskPlan } from "./planner.js";
 import { compactHistory, DEFAULT_BUDGET, type ContextBudget } from "./context.js";
+import { RouterSession, type RouterTurnInfo } from "./router-session.js";
+
+/** program = 程序分发（默认，兼容脚本）；llm = 常驻模型调度会话 */
+export type RouterMode = "program" | "llm";
 
 export interface RouterOptions {
   llm: LLM;
@@ -30,7 +40,7 @@ export interface RouterOptions {
   /** 活跃会话上限（默认 5，对应"人只能同时跟进 3~5 个会话"） */
   maxActiveThreads?: number;
   /** 默认下发给 Worker 的能力（工具/权限/步数），可被单次 submit 覆盖 */
-  agentDefaults?: Omit<RunOptions, "onDelta" | "onToolEvent" | "history">;
+  agentDefaults?: RunOptions;
   /** 会话历史持久化；不传则只在内存里 */
   sessions?: SessionStore;
   /** 任务快照；传了才能在崩溃重启后提示「上次哪些没做完」 */
@@ -41,6 +51,18 @@ export interface RouterOptions {
   contextBudget?: ContextBudget | false;
   /** 上下文被压缩时通知（UI 用来提示「历史已压成摘要」） */
   onCompact?: (threadId: string, info: CompactInfo) => void;
+  /** 分发形态，默认 program（保持脚本与测试行为不变） */
+  mode?: RouterMode;
+  /** llm 模式下 Router 对用户说的话（CLI/IM 在这里输出） */
+  onReply?: (text: string, info: RouterTurnInfo) => void;
+  /** llm 模式下 Router 单轮最多几次模型调用（默认 6） */
+  routerMaxSteps?: number;
+  /** 每次派活前取一份上下文（长期记忆摘要），避免调度决策脱离事实 */
+  notes?: () => Promise<string[]> | string[];
+  /** Router 会话本身出错时通知（模型不可用等）；不影响后续事件 */
+  onRouterError?: (err: Error) => void;
+  /** 每一轮调度结束（无论是否说话），UI 用来收尾提示符 */
+  onRouterTurn?: (info: RouterTurnInfo) => void;
 }
 
 export interface CompactInfo {
@@ -77,12 +99,21 @@ export class Router {
   private working: WorkingMemory;
   private workers: WorkerHandle[];
   private maxActiveThreads: number;
-  private agentDefaults: Omit<RunOptions, "onDelta" | "onToolEvent" | "history">;
+  private agentDefaults: RunOptions;
   private contextBudget: ContextBudget | false;
   private onCompact?: (threadId: string, info: CompactInfo) => void;
   private sessions?: SessionStore;
   private taskStore?: TaskStore;
   private plannerMode: PlannerMode;
+  private mode: RouterMode;
+  private onReply?: (text: string, info: RouterTurnInfo) => void;
+  private routerMaxSteps: number;
+  private notesProvider?: () => Promise<string[]> | string[];
+  private onRouterError?: (err: Error) => void;
+  private onRouterTurn?: (info: RouterTurnInfo) => void;
+  private routerSession?: RouterSession;
+  /** llm 模式下自动分配的会话序号 */
+  private autoThreadSeq = 0;
 
   private tasks = new Map<string, Task>();
   /** 每个任务的中止控制器（Watchdog 硬超时用） */
@@ -113,11 +144,33 @@ export class Router {
     // 默认开启：未超预算时零成本（不调模型），超了才有动作
     this.contextBudget = opts.contextBudget === false ? false : (opts.contextBudget ?? DEFAULT_BUDGET);
     this.onCompact = opts.onCompact;
+    this.mode = opts.mode ?? "program";
+    this.onReply = opts.onReply;
+    this.routerMaxSteps = opts.routerMaxSteps ?? 6;
+    this.notesProvider = opts.notes;
+    this.onRouterError = opts.onRouterError;
+    this.onRouterTurn = opts.onRouterTurn;
     this.interrupted = opts.tasks?.loadInterrupted() ?? [];
   }
 
   setPlannerMode(mode: PlannerMode): void {
     this.plannerMode = mode;
+  }
+
+  /** 当前分发形态（HTTP 入口据此选择同步派发还是交给常驻会话） */
+  getMode(): RouterMode {
+    return this.mode;
+  }
+
+  /** 运行时切换分发形态；切回 program 时关掉常驻会话，避免它继续接管回调 */
+  setMode(mode: RouterMode): void {
+    this.mode = mode;
+    if (mode === "program") this.routerSession = undefined;
+  }
+
+  /** 运行时补齐下发参数（CLI 先建 Router、后建权限与工具，只能后挂） */
+  setAgentDefaults(patch: RunOptions): void {
+    this.agentDefaults = { ...this.agentDefaults, ...patch };
   }
 
   getPlannerMode(): PlannerMode {
@@ -164,12 +217,138 @@ export class Router {
     return task;
   }
 
-  /** 中止一个正在跑的任务：ReAct 循环会在下一步入口抛错退出 */
+  /** 中止一个任务：在跑的下发中止信号，排队的直接标失败（否则它会一直占着会话） */
   abortTask(id: string, reason = "任务被中止"): boolean {
+    const task = this.tasks.get(id);
     const controller = this.aborts.get(id);
-    if (!controller) return false;
-    controller.abort(reason);
+    if (controller) {
+      controller.abort(reason);
+      return true;
+    }
+    if (task && task.status === "queued") {
+      task.status = "failed";
+      task.result = reason;
+      task.updatedAt = Date.now();
+      this.emit(task);
+      this.maybeConvergeThread(task.threadId);
+      this.pump();
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * 事件入口（llm 形态的主路径）。
+   *
+   * 程序层先过一道快路径：某会话已经有任务在跑时，属于它的后续事件直接排进该会话，
+   * 不再唤醒 Router——这是文章里的「订阅直通」，省钱且不会因为模型误判而走错地方。
+   * 其余事件交给常驻会话判断。
+   */
+  post(event: AgentEvent): void {
+    if (this.mode !== "llm") {
+      void this.ingest(event).catch(() => {});
+      return;
+    }
+    const threadId = event.threadId;
+    if (threadId && event.source === "user" && this.hasActiveTask(threadId)) {
+      const prevId = this.lastTaskIdOf(threadId);
+      // 订阅直通：后续事件直接排进该会话，不唤醒 Router（省一次模型调用，也不会被误判成新任务）
+      this.submit(event.text, threadId, (prevId && this.taskOpts.get(prevId)) || this.agentDefaults);
+      return;
+    }
+    this.ensureRouterSession().offer(event);
+  }
+
+  /** 某个会话最近一个任务（直通时沿用它的下发参数） */
+  private lastTaskIdOf(threadId: string): string | undefined {
+    let found: string | undefined;
+    let latest = -1;
+    for (const t of this.tasks.values()) {
+      if (t.threadId !== threadId || t.groupId) continue;
+      if (t.createdAt >= latest) {
+        latest = t.createdAt;
+        found = t.id;
+      }
+    }
+    return found;
+  }
+
+  /** 懒创建常驻会话：program 形态下永远不会被创建 */
+  private ensureRouterSession(): RouterSession {
+    if (!this.routerSession) {
+      this.routerSession = new RouterSession({
+        llm: this.llm,
+        sessions: this.sessions,
+        contextBudget: this.contextBudget,
+        maxSteps: this.routerMaxSteps,
+        reply: (text) =>
+          this.onReply?.(text, this.lastTurnInfo ?? { batch: 1, steps: 0, dispatched: [], replied: true }),
+        dispatch: (goal, threadId) => this.dispatchFromRouter(goal, threadId),
+        listTasks: () => [...this.tasks.values()].filter((t) => !t.hidden),
+        getTask: (id) => this.tasks.get(id),
+        steer: (id, note) => this.steerTask(id, note),
+        cancel: (id) => this.abortTask(id),
+        onTurn: (info) => {
+          this.lastTurnInfo = info;
+          this.onRouterTurn?.(info);
+        },
+        onError: (err) => this.onRouterError?.(err),
+      });
+    }
+    return this.routerSession;
+  }
+
+  private lastTurnInfo?: RouterTurnInfo;
+
+  /** 还有活没干完（含 Router 自己正在思考的那一轮） */
+  isBusy(): boolean {
+    if (this.routerSession?.busy) return true;
+    for (const t of this.tasks.values()) {
+      if (t.status === "running" || t.status === "queued") return true;
+    }
+    return false;
+  }
+
+  /** Router 派活：没指定会话就自动开一个，保证不同话题并行 */
+  private dispatchFromRouter(goal: string, threadId?: string): Task {
+    const thread = threadId || `th_${++this.autoThreadSeq}`;
+    return this.submit(goal, thread, this.agentDefaults);
+  }
+
+  /**
+   * 给在跑的任务追加要求：不打断当前步，而是在同一会话里排一条后续指令。
+   * 会话是串行的，所以它会拿到前一步的完整结果接着做。
+   */
+  steerTask(id: string, note: string): boolean {
+    const task = this.tasks.get(id);
+    if (!task) return false;
+    if (task.status !== "running" && task.status !== "queued") return false;
+    this.submit(
+      `补充要求（在上一件事的基础上调整）：${note}`,
+      task.threadId,
+      this.taskOpts.get(id) ?? this.agentDefaults,
+    );
     return true;
+  }
+
+  /** 把任务结果作为 callback 事件送回常驻会话，由它决定是否向用户汇报 */
+  private notifyRouter(task: Task, source: "task" | "follow-up" = "task"): void {
+    if (this.mode !== "llm") return;
+    const session = this.routerSession ?? this.ensureRouterSession();
+    const ok = task.status === "done";
+    const head =
+      source === "follow-up"
+        ? `用户往会话 ${task.threadId} 补了一条，已排入队列：${task.goal.slice(0, 120)}`
+        : ok
+          ? `任务完成（会话 ${task.threadId}）：${task.goal.slice(0, 120)}`
+          : `任务失败（会话 ${task.threadId}）：${task.goal.slice(0, 120)}`;
+    const body = ok ? task.result ?? "" : `错误：${task.result ?? "未知"}`;
+    session.offer(
+      createEvent("callback", `${head}\n${body}`, {
+        threadId: task.threadId,
+        meta: { taskId: task.id, status: task.status },
+      }),
+    );
   }
 
   /** 会话历史：首次访问时从磁盘恢复 */
@@ -352,13 +531,18 @@ export class Router {
     const controller = new AbortController();
     this.aborts.set(task.id, controller);
 
+    // 记忆摘要每次现取：长期记忆可能在两轮之间变了
+    const runOpts: RunOptions = { ...this.agentDefaults, ...opts, history, signal: controller.signal };
+    if (!runOpts.notes && this.notesProvider) {
+      try {
+        runOpts.notes = await this.notesProvider();
+      } catch {
+        // 取不到记忆不影响干活
+      }
+    }
+
     try {
-      task.result = await worker.run(task, this.llm, this.working, {
-        ...this.agentDefaults,
-        ...opts,
-        history,
-        signal: controller.signal,
-      });
+      task.result = await worker.run(task, this.llm, this.working, runOpts);
       task.status = "done";
 
       history.push({ role: "user", content: task.goal });
@@ -380,6 +564,8 @@ export class Router {
       this.emit(task);
       this.maybeConvergeThread(task.threadId);
       if (task.groupId) this.settleGroup(task);
+      // 子任务的结果先由聚合任务统一呈现，不单独惊动 Router
+      else if (!task.hidden) this.notifyRouter(task);
       this.pump();
     }
   }
@@ -421,6 +607,7 @@ export class Router {
     };
     this.tasks.set(summary.id, summary);
     this.emit(summary);
+    this.notifyRouter(summary);
 
     // 清掉子任务记录，避免 /threads 里长期堆积
     for (const id of group.results.keys()) {

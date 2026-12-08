@@ -1,0 +1,378 @@
+import { describe, it, expect } from "vitest";
+import { RouterSession, renderBatch, trunkOnly } from "../src/router-session.js";
+import { Router } from "../src/router.js";
+import { ReActWorker, type WorkerHandle } from "../src/worker.js";
+import { InMemoryLongTerm, InMemoryWorking } from "../src/memory.js";
+import { createEvent } from "../src/events.js";
+import type { AgentEvent, Task } from "../src/types.js";
+import type { ChatMessage, ChatOptions, ChatResponse, LLM, ToolCall } from "../src/llm.js";
+
+function call(name: string, args: Record<string, unknown>, id = `c_${name}`): ToolCall {
+  return { id, type: "function", function: { name, arguments: JSON.stringify(args) } };
+}
+
+/** 按脚本应答的假模型；gate 用来制造「上一轮还没结束」的窗口以测试批处理 */
+class ScriptedLLM implements LLM {
+  calls: ChatMessage[][] = [];
+  private turns: { content?: string; toolCalls?: ToolCall[] }[];
+  private gate?: Promise<void>;
+  private openGate?: () => void;
+
+  constructor(turns: { content?: string; toolCalls?: ToolCall[] }[], holdFirst = false) {
+    this.turns = [...turns];
+    if (holdFirst) {
+      this.gate = new Promise((resolve) => {
+        this.openGate = resolve;
+      });
+    }
+  }
+
+  release(): void {
+    this.openGate?.();
+    this.openGate = undefined;
+    this.gate = undefined;
+  }
+
+  async complete(messages: ChatMessage[]): Promise<string> {
+    this.calls.push(messages);
+    const turn = this.turns.shift();
+    return turn?.content ?? "（脚本已用完）";
+  }
+
+  async chat(messages: ChatMessage[], _opts?: ChatOptions): Promise<ChatResponse> {
+    this.calls.push(messages.map((m) => ({ ...m })));
+    if (this.gate) {
+      const gate = this.gate;
+      this.gate = undefined;
+      await gate;
+    }
+    const turn = this.turns.shift() ?? { content: "（脚本已用完）" };
+    return { content: turn.content ?? "", toolCalls: turn.toolCalls ?? [] };
+  }
+}
+
+function event(text: string, extra?: Partial<AgentEvent>): AgentEvent {
+  return createEvent("user", text, extra);
+}
+
+const tick = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms));
+
+describe("RouterSession 上下文形状", () => {
+  it("单条事件渲染出 id 与来源，保留原话", () => {
+    const text = renderBatch([{ event: event("帮我看下 README", { threadId: "work" }), at: 0 }]);
+    expect(text).toContain("来源=user");
+    expect(text).toContain("会话=work");
+    expect(text).toContain("帮我看下 README");
+    expect(text).not.toContain("积压");
+  });
+
+  it("多条事件合并成一条消息，并标明积压条数", () => {
+    const text = renderBatch([
+      { event: event("查天气"), at: 0 },
+      { event: event("写周报"), at: 1 },
+      { event: event("看日程"), at: 2 },
+    ]);
+    expect(text).toContain("3 条事件");
+    expect(text).toContain("查天气");
+    expect(text).toContain("看日程");
+  });
+
+  it("回调事件带上任务 id 与状态，超长结果被截断", () => {
+    const long = "x".repeat(5000);
+    const text = renderBatch([
+      {
+        event: createEvent("callback", long, { threadId: "t1", meta: { taskId: "task_1", status: "done" } }),
+        at: 0,
+      },
+    ]);
+    expect(text).toContain("任务=task_1");
+    expect(text).toContain("状态=done");
+    expect(text.length).toBeLessThan(long.length);
+    expect(text).toContain("read_task");
+  });
+
+  it("落盘只留主干：工具往返与空回复都被丢掉", () => {
+    const trunk = trunkOnly([
+      { role: "system", content: "prompt" },
+      { role: "user", content: "帮我看下 README" },
+      { role: "assistant", content: "好，我去看", tool_calls: [call("dispatch_worker", { goal: "读 README" })] },
+      { role: "tool", tool_call_id: "c_dispatch_worker", content: "{\"taskId\":\"t1\"}" },
+      { role: "assistant", content: "" },
+    ]);
+    expect(trunk).toEqual([
+      { role: "user", content: "帮我看下 README" },
+      { role: "assistant", content: "好，我去看" },
+    ]);
+  });
+});
+
+describe("RouterSession 决策", () => {
+  function makeSession(llm: LLM) {
+    const replies: string[] = [];
+    const dispatched: { goal: string; threadId?: string }[] = [];
+    const tasks: Task[] = [];
+    const session = new RouterSession({
+      llm,
+      reply: (text) => replies.push(text),
+      dispatch: (goal, threadId) => {
+        dispatched.push({ goal, threadId });
+        const task: Task = {
+          id: `task_${tasks.length + 1}`,
+          threadId: threadId ?? `th_${tasks.length + 1}`,
+          goal,
+          status: "queued",
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        };
+        tasks.push(task);
+        return task;
+      },
+      listTasks: () => tasks,
+      getTask: (id) => tasks.find((t) => t.id === id),
+      steer: () => true,
+      cancel: () => true,
+    });
+    return { session, replies, dispatched, tasks };
+  }
+
+  it("简单问题直接回答，不派任务", async () => {
+    const llm = new ScriptedLLM([{ content: "现在是下午五点。" }]);
+    const { session, replies, dispatched } = makeSession(llm);
+    session.offer(event("几点了"));
+    await session.drain();
+    expect(replies).toEqual(["现在是下午五点。"]);
+    expect(dispatched).toHaveLength(0);
+  });
+
+  it("模型调 dispatch_worker 时把目标完整交给 Worker，并把 taskId 回填给它", async () => {
+    const llm = new ScriptedLLM([
+      { content: "好，我去查", toolCalls: [call("dispatch_worker", { goal: "统计 src 下 ts 文件数" })] },
+      { content: "已经派下去了。" },
+    ]);
+    const { session, dispatched } = makeSession(llm);
+    session.offer(event("帮我数一下 ts 文件"));
+    await session.drain();
+
+    expect(dispatched).toEqual([{ goal: "统计 src 下 ts 文件数", threadId: undefined }]);
+    const toolMessage = llm.calls[1].find((m) => m.role === "tool");
+    expect(toolMessage?.content).toContain("task_1");
+  });
+
+  it("同一会话的后续事件在忙时积压，合并成一次模型调用", async () => {
+    const llm = new ScriptedLLM([{ content: "收到" }, { content: "都收到" }], true);
+    const { session } = makeSession(llm);
+
+    session.offer(event("第一件"));
+    await tick(10); // 第一轮已进入模型、尚未返回
+    session.offer(event("第二件"));
+    session.offer(event("第三件"));
+    expect(session.pendingCount).toBe(2);
+
+    llm.release();
+    await session.drain();
+
+    expect(llm.calls).toHaveLength(2);
+    const second = llm.calls[1].at(-1)?.content ?? "";
+    expect(second).toContain("2 条事件");
+    expect(second).toContain("第二件");
+    expect(second).toContain("第三件");
+    expect(session.lastBatchSize).toBe(2);
+  });
+
+  it("派活后 Router 自己说过的话也要进主干，否则下一轮会失忆", async () => {
+    const saved: Record<string, ChatMessage[]> = {};
+    const sessions = {
+      load: (id: string) => saved[id] ?? [],
+      save: (id: string, messages: ChatMessage[]) => {
+        saved[id] = messages.map((m) => ({ ...m }));
+      },
+      list: () => [],
+      remove: () => true,
+    };
+    const llm = new ScriptedLLM([
+      { content: "好，我去数", toolCalls: [call("dispatch_worker", { goal: "数 ts 文件" })] },
+      { content: "已经派下去了。" },
+    ]);
+    // 用真实落盘路径跑一遍
+    const withStore = new RouterSession({
+      llm,
+      sessions,
+      reply: () => {},
+      dispatch: (goal) => ({
+        id: "task_1",
+        threadId: "t1",
+        goal,
+        status: "queued" as const,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      }),
+      listTasks: () => [],
+      getTask: () => undefined,
+      steer: () => false,
+      cancel: () => false,
+      contextBudget: false,
+    });
+    withStore.offer(event("数一下 ts 文件"));
+    await withStore.drain();
+
+    const trunk = saved.router ?? [];
+    expect(trunk.map((m) => m.role)).toEqual(["user", "assistant", "assistant"]);
+    expect(trunk[1].content).toBe("好，我去数");
+    expect(trunk[2].content).toBe("已经派下去了。");
+    expect(trunk.some((m) => m.role === "tool")).toBe(false);
+  });
+
+  it("模型异常不会让常驻会话停摆，后续事件照常处理", async () => {
+    let boom = true;
+    const replies: string[] = [];
+    const errors: Error[] = [];
+    const llm: LLM = {
+      async complete() {
+        return "";
+      },
+      async chat() {
+        if (boom) {
+          boom = false;
+          throw new Error("模型不可用");
+        }
+        return { content: "恢复后正常回答", toolCalls: [] };
+      },
+    };
+    const session = new RouterSession({
+      llm,
+      reply: (t) => replies.push(t),
+      dispatch: () => {
+        throw new Error("不该派活");
+      },
+      listTasks: () => [],
+      getTask: () => undefined,
+      steer: () => false,
+      cancel: () => false,
+      onError: (err) => errors.push(err),
+    });
+
+    session.offer(event("第一条"));
+    await session.drain();
+    session.offer(event("第二条"));
+    await session.drain();
+
+    expect(errors.map((e) => e.message)).toEqual(["模型不可用"]);
+    expect(replies).toEqual(["恢复后正常回答"]);
+  });
+});
+
+class GatedWorker implements WorkerHandle {
+  readonly id = "w1";
+  started = 0;
+  private release!: () => void;
+  private gate = new Promise<void>((resolve) => {
+    this.release = resolve;
+  });
+
+  async run(): Promise<string> {
+    this.started++;
+    await this.gate;
+    return "ok";
+  }
+
+  finish(): void {
+    this.release();
+  }
+}
+
+/** Router 与 Worker 共用同一个模型时，按系统提示区分调用来源 */
+class SplitLLM implements LLM {
+  routerCalls = 0;
+  workerCalls = 0;
+
+  async complete(messages: ChatMessage[]): Promise<string> {
+    this.workerCalls++;
+    expect(messages[0]?.content ?? "").toContain("个人助理");
+    return "6*7 等于 42";
+  }
+
+  async chat(messages: ChatMessage[], _opts?: ChatOptions): Promise<ChatResponse> {
+    this.routerCalls++;
+    const last = messages.at(-1)?.content ?? "";
+    if (last.includes("来源=callback")) {
+      return { content: "算好了，等于 42。", toolCalls: [] };
+    }
+    // 同一轮里已经派过活（历史里有 tool 消息），不再重复派，收尾等回调
+    if (messages.some((m) => m.role === "tool")) {
+      return { content: "已派下去，等结果。", toolCalls: [] };
+    }
+    return { content: "好，我去算", toolCalls: [call("dispatch_worker", { goal: "算 6*7" })] };
+  }
+}
+
+describe("Router 的 llm 形态", () => {
+  it("派活 → Worker 跑完 → 结果回到 Router → Router 统一对用户汇报", async () => {
+    const llm = new SplitLLM();
+    const replies: string[] = [];
+    const router = new Router({
+      llm,
+      longTerm: new InMemoryLongTerm(),
+      working: new InMemoryWorking(),
+      workers: [new ReActWorker("w1")],
+      mode: "llm",
+      onReply: (text) => replies.push(text),
+    });
+
+    router.post(createEvent("user", "6*7 等于多少", { threadId: "t1" }));
+
+    for (let i = 0; i < 100 && !replies.some((r) => r.includes("42")); i++) await tick(10);
+
+    expect(llm.routerCalls).toBeGreaterThanOrEqual(2);
+    expect(llm.workerCalls).toBe(1);
+    expect(replies[0]).toBe("好，我去算");
+    expect(replies.at(-1)).toContain("42");
+    expect(router.listTasks().some((t) => t.goal === "算 6*7" && t.status === "done")).toBe(true);
+  });
+
+  it("会话已有任务在跑时，后续事件直通该会话，不再问模型", async () => {
+    const llm = new SplitLLM();
+    const worker = new GatedWorker();
+    const router = new Router({
+      llm,
+      longTerm: new InMemoryLongTerm(),
+      working: new InMemoryWorking(),
+      workers: [worker],
+      mode: "llm",
+      onReply: () => {},
+    });
+
+    router.submit("任务 A", "t1");
+    for (let i = 0; i < 50 && worker.started === 0; i++) await tick(5);
+
+    const before = llm.routerCalls;
+    router.post(createEvent("user", "补充一句", { threadId: "t1" }));
+    await tick(20);
+
+    expect(llm.routerCalls).toBe(before);
+    expect(router.listTasks().filter((t) => t.threadId === "t1")).toHaveLength(2);
+    expect(router.isBusy()).toBe(true);
+
+    worker.finish();
+    for (let i = 0; i < 50 && router.isBusy(); i++) await tick(5);
+  });
+
+  it("program 形态完全不创建 Router 会话，行为与改造前一致", async () => {
+    const llm = new SplitLLM();
+    const replies: string[] = [];
+    const router = new Router({
+      llm,
+      longTerm: new InMemoryLongTerm(),
+      working: new InMemoryWorking(),
+      workers: [new ReActWorker("w1")],
+      onReply: (text) => replies.push(text),
+    });
+    expect(router.getMode()).toBe("program");
+
+    const task = router.submit("你好", "t1");
+    for (let i = 0; i < 50 && task.status !== "done"; i++) await tick(5);
+
+    expect(task.status).toBe("done");
+    expect(llm.routerCalls).toBe(0);
+    expect(replies).toHaveLength(0);
+  });
+});

@@ -14,6 +14,9 @@ export type PermissionAction = "allow" | "ask" | "deny";
 /** 任务拆分策略：off 永不拆 / heuristic 规则切分（默认）/ llm 允许模型规划 */
 export type PlannerSetting = "off" | "heuristic" | "llm";
 
+/** 事件分发形态：program 程序分发（零成本）/ llm 常驻模型调度会话（默认） */
+export type RouterSetting = "program" | "llm";
+
 export interface PocketConfig {
   /** 工作区根目录，文件工具与 shell 都被限制在这里 */
   workspace: string;
@@ -25,6 +28,11 @@ export interface PocketConfig {
   commandTimeoutMs: number;
   /** 一句话多件事时是否拆分并发执行 */
   planner: PlannerSetting;
+  /**
+   * 谁来判事件：llm = 常驻模型调度会话（默认，能读怯意图与归属）；
+   * program = 纯程序分发（按 threadId 派给空闲 Worker，不调模型）。
+   */
+  router: RouterSetting;
 }
 
 export const DEFAULT_CONFIG: PocketConfig = {
@@ -41,6 +49,7 @@ export const DEFAULT_CONFIG: PocketConfig = {
   maxToolSteps: 12,
   commandTimeoutMs: 60_000,
   planner: "heuristic",
+  router: "llm",
 };
 
 export function stateDir(): string {
