@@ -71,22 +71,43 @@ pnpm install
 
 ### 3. 跑起来
 
-**最简单：一条命令**
+**最简单：一条命令进入对话终端**
 
 ```bash
 pnpm start
 ```
 
-它会先编译，再并发跑两个会话。配了 `.env`（真实 DeepSeek）就用真实模型；没配则自动降级为模拟模型，照样跑通。
+会先编译，然后进入一个常驻的交互界面：
+
+```
+  PocketAgent · Super-agent 个人助理
+  模型：DeepSeek-V4-1-Flash @ http://127.0.0.1:61057/v1
+  直接输入问题回车；/help 查看命令
+
+default › 帮我总结一下今天要做的事
+```
+
+输入问题回车即可，回复会**流式逐字打印**。配了 `.env` 用真实 DeepSeek；没配则自动降级为模拟模型，界面照样可用。
+
+**会话命令**
+
+| 命令 | 说明 |
+|---|---|
+| `/new [名字]` | 新建会话并切换 |
+| `/use <名字>` | 切换会话（带走该会话的历史上下文） |
+| `/threads` | 列出所有会话及状态 |
+| `/help` | 帮助 |
+| `/exit` | 退出（会等未完成任务收尾） |
+
+多会话是这套架构的核心：在一个会话里提问后立刻 `/new` 切走，原会话的 Worker 仍在后台推进，跑完会提示 `↩ [会话名] 已完成，/use <名> 查看`，互不干扰。
 
 **其他命令**
 
 ```bash
 pnpm typecheck        # 类型检查
-pnpm test             # 6 个单测
+pnpm test             # 6 个单测（事件过滤/记忆/Router+Worker 闭环）
 pnpm build            # 只编译到 dist/
-node dist/demo.js     # 纯 mock 闭环（不读 .env，不花钱）
-pnpm demo:real        # 强制真实模型（无 key 时降级）
+pnpm demo             # 无人交互的 mock 闭环（不读 .env，不花钱）
 ```
 
 `node dist/demo.js` 的期望输出：
@@ -167,6 +188,7 @@ src/
   llm.ts        # DeepSeek（OpenAI 兼容）
   tools.ts      # 工具 + 异步工具样例
   watchdog.ts   # 监督循环
+  cli.ts        # 交互式对话终端（pnpm start 入口）
   demo.ts       # 最小闭环演示（mock LLM）
   demo-real.ts  # 真实 DeepSeek 闭环演示
 test/
