@@ -28,6 +28,7 @@ import {
   type IntakePolicy,
 } from "./intake.js";
 import type { AgentEvent, Mandate, Task } from "./types.js";
+import { BACKGROUND_GRACE_MS, deriveStage } from "./stage.js";
 import type { ChatMessage, LLM } from "./llm.js";
 import type { RunOptions, WorkerHandle } from "./worker.js";
 import type { LongTermMemory, WorkingMemory } from "./memory.js";
@@ -147,7 +148,7 @@ export class Router {
    * 任务一旦标成 done，Worker 就不再消费这些作业，它们的输出本来会永久失踪；
    * 这里接管，等它们结束时作为 callback 回到 Router，才有机会告诉用户。
    */
-  private orphanJobs = new Map<string, { taskId: string; threadId: string }>();
+  private orphanJobs = new Map<string, { taskId: string; threadId: string; since: number }>();
   /** 会话还没建起来时先攒着，建好后一次交给它 */
   private pendingBypassed: ObservedEvent[] = [];
   private admit: (event: AgentEvent) => Admission;
@@ -723,13 +724,53 @@ export class Router {
     for (const job of this.jobs.list()) {
       if (job.owner !== task.id || job.consumed) continue;
       if (job.status === "running") {
-        this.orphanJobs.set(job.id, { taskId: task.id, threadId: task.threadId });
+        this.orphanJobs.set(job.id, {
+          taskId: task.id,
+          threadId: task.threadId,
+          since: Date.now(),
+        });
       } else {
         done.push(job);
       }
     }
     // 一次汇总成一条事件：三条结果分别投会把会话刷成三问三答
     if (done.length) this.deliverJobResults(done, task.id, task.threadId);
+  }
+
+  /**
+   * 每个任务现在在等什么（`/tasks` 与 read_task 用）。
+   * 不是存下来的字段，是从任务状态与作业表现场算的——见 `src/stage.ts`。
+   */
+  stages(): { task: Task; view: ReturnType<typeof deriveStage> }[] {
+    const all = this.jobs.list();
+    return this.listTasks().map((task) => ({
+      task,
+      view: deriveStage(task, all.filter((j) => j.owner === task.id)),
+    }));
+  }
+
+  /**
+   * 收尾中的后台命令有个上限（`BACKGROUND_GRACE_MS`）。
+   *
+   * 主体已经结束、执行者已经走了，这些作业没有任何东西会来看它：不扫的话
+   * 一个 `tail -f` 能挂到进程重启，而用户以为早就完事了。超时就掐掉并补投结果，
+   * 让"超时被终止"这件事本身成为一条可见的事实，而不是悄悄消失。
+   */
+  reapBackground(capMs = BACKGROUND_GRACE_MS): string[] {
+    const now = Date.now();
+    const killed: string[] = [];
+    for (const [jobId, orphan] of [...this.orphanJobs]) {
+      if (now - orphan.since < capMs) continue;
+      const job = this.jobs.get(jobId);
+      if (!job || job.status !== "running") {
+        // 已经结束的交给 onSettled 补投，这里只把账清了
+        if (job && job.status !== "running") this.orphanJobs.delete(jobId);
+        continue;
+      }
+      this.jobs.stop(jobId, "收尾期后台命令超过时间上限");
+      killed.push(jobId);
+    }
+    return killed;
   }
 
   /** 补投一条没人认领的作业结果，交回常驻会话决定怎么说 */
@@ -975,6 +1016,9 @@ export class Router {
 
   /** 找空闲 Worker 并把队列里能跑的任务都发出去 */
   private pump(): void {
+    // 每次调度顺带清一次超期的收尾期作业：调度本来就在动，不必再造一个定时器，
+    // 也就不用担心测试里忘了 dispose 一个 interval。
+    this.reapBackground();
     for (const task of this.tasks.values()) {
       if (task.status !== "queued") continue;
       // 同一会话内串行：前一个任务没结束就不发下一个
