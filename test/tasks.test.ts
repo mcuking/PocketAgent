@@ -163,6 +163,41 @@ describe("中断恢复与中止", () => {
   });
 });
 
+describe("收尾期的后台命令", () => {
+  it("任务结束后命令还在跑：阶段是「收尾」，超期被掐掉并留下原因", async () => {
+    let router: Router;
+    class JobStarter implements WorkerHandle {
+      constructor(readonly id = "w1") {}
+      async run(task: Task): Promise<string> {
+        router.jobs.start("sleep 30", { owner: task.id, timeoutMs: 60_000 });
+        return "主体完成";
+      }
+    }
+    router = new Router({
+      llm: okLLM,
+      longTerm: new InMemoryLongTerm(),
+      working: new InMemoryWorking(),
+      workers: [new JobStarter()],
+      mode: "llm",
+      onReply: () => {},
+    });
+    const task = router.submit("跑个构建", "default");
+    await new Promise((r) => setTimeout(r, 80));
+
+    expect(router.getTask(task.id)?.status).toBe("done");
+    const view = router.stages().find((x) => x.task.id === task.id);
+    expect(view?.view.stage).toBe("background");
+    expect(view?.view.label).toBe("收尾");
+
+    const killed = router.reapBackground(0);
+    expect(killed).toHaveLength(1);
+    const job = router.jobs.get(killed[0])!;
+    expect(job.status).toBe("stopped");
+    expect(job.output).toContain("收尾期");
+    router.jobs.dispose();
+  });
+});
+
 describe("Watchdog 硬超时", () => {
   it("超过 abortMs 仍无进展就中止任务", async () => {
     const { Watchdog } = await import("../src/watchdog.js");

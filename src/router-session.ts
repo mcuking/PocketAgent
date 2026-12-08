@@ -18,6 +18,7 @@
 import type { ChatMessage, ChatOptions, ChatResponse, LLM, OpenAITool, ToolCall } from "./llm.js";
 import type { AgentEvent, Task } from "./types.js";
 import type { IntakeRule } from "./intake.js";
+import { deriveStage } from "./stage.js";
 import type { SessionStore } from "./sessions.js";
 import type { PermissionManager } from "./permissions.js";
 import type { ToolContext, ToolRegistry } from "./tools.js";
@@ -645,6 +646,11 @@ export class RouterSession {
             result: task.result ?? "",
             updatedAt: task.updatedAt,
             mandate: task.mandate ?? null,
+            // 现在在等什么：状态说"进度到哪"，这个说"卡在谁身上"
+            stage: (() => {
+              const view = deriveStage(task, this.deps.jobs?.list().filter((j) => j.owner === task.id) ?? []);
+              return { stage: view.stage, label: view.label, waitingFor: view.waitingFor };
+            })(),
             sameThread: siblings,
           });
         }

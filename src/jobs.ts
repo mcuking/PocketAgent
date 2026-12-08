@@ -151,10 +151,11 @@ export class JobManager {
   }
 
   /** 主动终止；返回是否命中一个在跑的作业 */
-  stop(id: string): boolean {
+  /** 终止作业。`reason` 会写进输出，让"谁掐的、为什么"留在结果里 */
+  stop(id: string, reason = "已手动终止"): boolean {
     const record = this.jobs.get(id);
     if (!record || record.status !== "running") return false;
-    record.output += "\n（已手动终止）";
+    record.output += `\n（${reason}）`;
     record.child?.kill("SIGKILL");
     record.status = "stopped";
     record.endedAt = Date.now();

@@ -796,16 +796,30 @@ function main() {
             return prompt();
           }
           out("\n");
-          for (const t of running) {
+          // 序号与 /cancel、/steer 一致：只给正在跑的编号，别的只用标记区分。
+          // 否则用户看到 /tasks 里的 1、2、3，去 /cancel 1 却取消了另一个任务。
+          const runningIds = router
+            .listTasks()
+            .filter((t) => t.status === "running" && !t.hidden)
+            .map((t) => t.id);
+          for (const { task: t, view } of router.stages().filter((x) => !x.task.hidden)) {
             const color =
-              t.status === "done"
-                ? C.green
-                : t.status === "failed"
-                  ? C.red
-                  : t.status === "running"
-                    ? C.yellow
-                    : C.dim;
-            out(`  ${color(t.status.padEnd(11))} [${t.threadId}] ${t.goal.slice(0, 50)}` + "\n");
+              view.stage === "failed"
+                ? C.red
+                : view.stage === "working" || view.stage === "background"
+                  ? C.yellow
+                  : view.stage === "queued"
+                    ? C.dim
+                    : view.stage === "stopped"
+                      ? C.dim
+                      : C.green;
+            const idx = runningIds.indexOf(t.id);
+            const num = idx >= 0 ? `${idx + 1}` : "·";
+            out(
+              `  ${num} ${color(view.label.padEnd(4))} [${t.threadId}] ${t.goal.slice(0, 44)}` +
+                C.dim(` — ${view.waitingFor}`) +
+                "\n",
+            );
           }
           interrupted.forEach((t, i) => {
             out(
@@ -814,6 +828,9 @@ function main() {
             );
           });
           if (interrupted.length > 0) out(C.dim("  → /retry <序号> 重跑中断的任务") + "\n");
+          if (runningIds.length > 0) {
+            out(C.dim("  → 序号用于 /cancel <序号> 和 /steer <序号> <一句话>") + "\n");
+          }
           out("\n");
           return prompt();
         }
