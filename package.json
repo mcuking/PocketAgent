@@ -1,6 +1,6 @@
 {
   "name": "pocketagent",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Personal assistant agent built on the Super-agent pattern: persistent Router + isolated Workers, event-driven dispatch, async ReAct loop with separation of cloud agent from on-device execution.",
   "type": "module",
   "main": "dist/index.js",

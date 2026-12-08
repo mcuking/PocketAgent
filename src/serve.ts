@@ -59,16 +59,8 @@ export async function runServe(argv: string[]): Promise<void> {
   const token = process.env.POCKETAGENT_TOKEN?.trim() || undefined;
 
   const stateDir = ensureStateDir();
+  const line = (s = "") => process.stdout.write(s + "\n");
   const longTerm = new FileLongTerm(path.join(stateDir, "memory"));
-  const router = new Router({
-    llm,
-    longTerm,
-    working: new InMemoryWorking(),
-    workers: [1, 2, 3].map((i) => new ReActWorker(`w${i}`)),
-    sessions: new FileSessionStore(path.join(stateDir, "sessions")),
-    tasks: new FileTaskStore(path.join(stateDir, "tasks.json")),
-    plannerMode: config.planner,
-  });
 
   // 没有终端可弹审批：一律走「拒绝并说明」，需要放行的工具在 config.json 里显式 allow
   const permissions = new PermissionManager(config.permissions, async () => "deny" as const);
@@ -79,6 +71,7 @@ export async function runServe(argv: string[]): Promise<void> {
     recall: async (ns: string) =>
       (await longTerm.all(ns)).map((i) => ({ key: i.key, value: i.value })),
   };
+  const toolRegistry = new ToolRegistry();
 
   const notesOf = async (): Promise<string[]> => {
     const notes: string[] = [];
@@ -90,13 +83,33 @@ export async function runServe(argv: string[]): Promise<void> {
     return notes;
   };
 
+  const router = new Router({
+    llm,
+    longTerm,
+    working: new InMemoryWorking(),
+    workers: [1, 2, 3].map((i) => new ReActWorker(`w${i}`)),
+    sessions: new FileSessionStore(path.join(stateDir, "sessions")),
+    tasks: new FileTaskStore(path.join(stateDir, "tasks.json")),
+    plannerMode: config.planner,
+    mode: config.router,
+    onReply: (text) => line(`router › ${text}`),
+    onRouterError: (err) => line(`router 出错：${err.message}`),
+    notes: () => notesOf(),
+    agentDefaults: {
+      registry: toolRegistry,
+      permissions,
+      toolContext,
+      maxSteps: config.maxToolSteps,
+    },
+  });
+
   const server = await startServer({
     router,
     port,
     token,
     defaultThread: "default",
     runOptions: {
-      registry: new ToolRegistry(),
+      registry: toolRegistry,
       permissions,
       toolContext,
       maxSteps: config.maxToolSteps,
@@ -104,9 +117,9 @@ export async function runServe(argv: string[]): Promise<void> {
     },
   });
 
-  const line = (s = "") => process.stdout.write(s + "\n");
   line(`PocketAgent 服务已启动：${server.url}`);
   line(`模型：${label}`);
+  line(`分发：${config.router === "llm" ? "常驻模型调度（router 会话）" : "程序分发（不调模型）"}`);
   line(`工作区：${config.workspace}`);
   line(`鉴权：${token ? "已启用 Bearer 口令" : "未设 POCKETAGENT_TOKEN，仅建议本机使用"}`);
   line("");

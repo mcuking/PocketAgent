@@ -8,6 +8,7 @@
                  ┌──────────────────────────────────────┐
   终端 / HTTP /  │            Router（常驻进程）          │
   webhook  ────► │  接单 → 判断几件事 → 派活 → 收口       │
+                 │  └ 常驻会话：判意图 / 判归属 / 汇总     │
                  └───────────┬──────────────────────────┘
                              │ 每个任务一个空闲 Worker
               ┌──────────────┼──────────────┐
@@ -25,15 +26,49 @@
 
 第二个朴素做法是「一个全局会话数组，来了就追加」。这样能连续对话，但接着撞上第二堵墙：用户切去问别的事，原来那件事的通知和上下文就混进同一条历史里，两件不相干的事互相污染。
 
-所以需要一个**常驻的调度者**，它不负责思考，只负责分派。这就是 `src/router.ts` 的 `Router`：
+第三个做法是「按会话名分桶 + 程序分发」：用户自己切 thread，程序按 `threadId` 找空闲 Worker，用词表判断要不要拆。这一版能跑、零成本，但撞上第三堵墙——**它读不懂用户在说什么**。三句真实的话它就废了：
+
+- 「刚才那个结果再算一遍」——哪个结果？程序不知道。
+- 「算了，改成只要数字」——这是给在跑的那件事追加要求，程序只会当成新任务。
+- 「今天有什么要处理的」——得先看清全局（哪些任务在跑、哪些排着），才谈得上回答。
+
+这三件事都不是「按名字找槽位」能解决的，它们是语义判断。于是 `src/router.ts` 的 `Router` 有了两种形态，由 `RouterOptions.mode` 决定：
+
+- `program`：上面那套程序分发。零成本、可预测，脚本与测试用它。
+- `llm`（默认，`config.router`）：一个**常驻模型会话**，就是 `src/router-session.ts` 的 `RouterSession`。每轮看着积压的事件自己决定：直接回答、派 Worker、给在跑的任务追加要求、查状态。
+
+程序形态的 `submit()` 仍然在，`llm` 形态下它是 Router 派活的底座；两种形态共用同一套 Worker 池、任务表、会话存储。
 
 - 进程活着，它就在；所有入口（终端、HTTP、webhook、定时器）都往它这里投任务，没有「绑定到某一次会话」的概念。
 - 它持有会话历史 `histories: Map<threadId, ChatMessage[]>`，每个会话名（`default`、`work`、`ci`……）一条独立历史。
-- 它持有 Worker 池 `workers: WorkerHandle[]`，自己不调模型、不碰工具。
+- 它持有 Worker 池 `workers: WorkerHandle[]`，并保存每个任务的派发参数（`taskOpts`），因为同一会话的后续任务要沿用同一套工具与权限。
+- 真正的活永远不在它身上：Worker 干活，Router 只做判新、分派与收口。
 
 一句话进来先变成 `Task`，进 `tasks` 表，状态 `queued`，然后 `pump()` 找空闲 Worker 派出去。`submit()` 立刻返回 `Task`，不等结果——这是「前台不阻塞」的根，终端能一边跑一边继续输入。
 
 这里有个容易忽略的取舍：`Router` 有 `maxActiveThreads`（默认 5，`cli.ts` 里设成 6）。不是性能限制，是**人的注意力上限**——同时跟进十几个会话，人自己也记不住谁在等什么，所以宁可提前拒绝并让用户先收敛。
+
+### 常驻会话长什么样
+
+`RouterSession` 手里只有一个模型、一份自己的历史、一张任务表。它的全部能力就是一个提示词加五个工具（`TOOLS`）：
+
+| 工具 | 做什么 |
+| --- | --- |
+| `dispatch_worker` | 派一个新任务，立刻返回 `taskId`，不等结果 |
+| `list_tasks` | 看清全局：哪些在跑、哪些排着、各自结果 |
+| `read_task` | 按 id 取单个任务的完整信息 |
+| `steer_task` | 给在跑的任务追加要求或改方向 |
+| `cancel_task` | 中止跑偏的任务 |
+
+「说话」不是一个工具。模型输出文本就是对用户说话（`deps.reply`），工具调用就是动作，同一轮里可以混着来——「好，我去查」这句话和 `dispatch_worker` 在同一条 assistant 消息里发出。
+
+有三个形状约束值得单独说，它们都是为了这条常驻会话别越跑越慢：
+
+**一、只留主干。** 落盘（`sessions.save`）的不是完整对话，而是 `trunkOnly()` 过滤后的结果：`system` 与 `tool` 消息全丢，带 `tool_calls` 的 assistant 消息只留文字。中间的调度细节对后续判断没有价值，留着只是让每轮 prefill 更长。要找回某次派活的细节，用 `read_task` 顺着 id 取——文章里叫「链式召回」，这里就是一张任务表加一个工具。
+
+**二、积压即批处理。** 上一轮推理还没结束时到达的事件不会各触发一次调用，而是攒在队列里（`offer()` 只入队），下一轮 `loop()` 一次性 `splice` 出来，用 `renderBatch()` 合并成一条消息注入。模型在 prefill 阶段并行吃下这一批，单次耗时增长远慢于批量数——这是文章里 batch 概念的实现处。队列深度可以直接看 `pendingCount` 与 `lastBatchSize`。
+
+**三、程序先过一道快路径。** `post()` 里有个短路：某会话已经有任务在跑、用户又往同一个会话补话，直接把这句话排进该会话（`submit()`），**不唤醒 Router**。省一次调用，也不会因为模型一时判断失误把跟进当成新任务派到别处。`llm` 形态只在真正需要判断时付费。
 
 ## 第二章 一个 Worker 怎么把活干完
 
@@ -81,7 +116,9 @@ while (step < maxSteps):
 
 上一章假设「一句话 = 一个任务」。真实输入经常是「查一下明天天气，另外帮我写个周报模板」。如果整句丢给一个 Worker，它会串行做完两件事，本来可以并行的时间白白浪费。
 
-于是要判断：这句话是一件还是几件？`src/planner.ts` 给两级策略，理由很实际——**不能为每句话都付一次模型调用**。
+于是要判断：这句话是一件还是几件？`program` 形态下由 `src/planner.ts` 判断，两级策略，理由很实际——**不能为每句话都付一次模型调用**。
+
+（`llm` 形态下不再走 planner：拆不拆本身就是语义判断，交给常驻会话——想并行就派两个 `dispatch_worker`、给不同 `threadId`，想串行就派一个。）
 
 **启发式（默认，`mode: "heuristic"`）**：认并列标记 `另外 / 还有就是 / 还有一件事 / 顺便 / 再帮我 / 同时帮我 / 第二件事 / 最后帮我`，按标记切段，逐段检查是否各自成立。零成本、毫秒级。
 
@@ -185,18 +222,25 @@ Agent 接的是真实文件和真实命令，这是它区别于聊天机器人�
 
 ```
 用户输入
-  └─ CLI → router.planAndSubmit(text, thread)
-       ├─ planTasks()           启发式判断 1 件还是 N 件
-       ├─ submitPlan()          建 Task（groupId/hidden 视情况）
-       └─ pump()                找空闲 Worker
-            └─ runTask()
-                 ├─ compactThread()     超预算才压成摘要
-                 ├─ AbortController     登记，供 /cancel 与 Watchdog
-                 ├─ worker.run()
-                 │    └─ runAgent()     ReAct：想→调工具→看结果
-                 │         └─ permissions.check() → 工具执行
-                 ├─ 成功：历史追加 user/assistant，sessions.save()
-                 ├─ 失败：status=failed，result=错误文本
+  └─ CLI → router.post(event)
+       ├─ llm 形态：交给 RouterSession
+       │    ├─ 入队（上一轮未结束则积压，下一轮合并）
+       │    ├─ 调模型（带 dispatch_worker / list_tasks / read_task …）
+       │    ├─ 模型输出文字 → 直接对用户说
+       │    └─ 模型调 dispatch_worker → submit()
+       └─ program 形态：router.planAndSubmit(text, thread)
+            ├─ planTasks()           启发式判断 1 件还是 N 件
+            ├─ submitPlan()          建 Task（groupId/hidden 视情况）
+            └─ pump()                找空闲 Worker
+                 └─ runTask()
+                      ├─ compactThread()     超预算才压成摘要
+                      ├─ AbortController     登记，供 /cancel 与 Watchdog
+                      ├─ worker.run()
+                      │    └─ runAgent()     ReAct：想→调工具→看结果
+                      │         └─ permissions.check() → 工具执行
+                      ├─ 成功：历史追加 user/assistant，sessions.save()
+                      ├─ 失败：status=failed，result=错误文本
+                      └─ 结束：llm 形态下结果作为 callback 事件回 RouterSession
                  └─ finally：释放 workerBusy/threadBusy，persist()，pump()
 ```
 
@@ -226,6 +270,8 @@ Agent 接的是真实文件和真实命令，这是它区别于聊天机器人�
 | `keepRecent` | 12 条 | `context.ts` | 保留最近几轮的原文，摘要只覆盖早已聊完的部分 |
 | `stuckMs` / `abortMs` | 120s / 600s | `cli.ts` | 两分钟提醒、十分钟中止，给长任务留足余量 |
 | `maxActiveThreads` | 5（CLI 6） | `router.ts` | 人的注意力上限，不是性能限制 |
+| `routerMaxSteps` | 6 | `router-session.ts` | 正常一轮 1–2 次调用，给多步派活留余量 |
+| `CALLBACK_CLIP` | 1200 字符 | `router-session.ts` | 回调结果太长时只给摘要，细节用 `read_task` 取 |
 | SSE 心跳 | 15s | `server.ts` | 低于常见代理的 60s 空闲断连阈值 |
 
 ## 延伸阅读

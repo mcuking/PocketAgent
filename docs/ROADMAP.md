@@ -73,6 +73,8 @@
 
 注：原验收句「先查一下天气，再帮我写个周报模板」按顺序表达处理为**单任务**。这是实现后对原计划的修正：有依赖关系的一句话拆给两个 Worker，只会让后一个重做前一个的工作，更慢也更贵。真正的并行拆分场景是「查明天天气，另外帮我写个周报模板」。
 
+**补做（2026-12-08）：常驻 LLM Session**。此前 P2 只落到「程序分发 + 词表拆分」，Router 从不调模型，读不懂意图与归属（「刚才那个结果再算一遍」不知道指哪件事、「算了，改成只要数字」被当成新任务）。现补上 Super-agent 文章里 Router 的真形：`src/router-session.ts` 的 `RouterSession`，一个常驻模型会话，带 `dispatch_worker` / `list_tasks` / `read_task` / `steer_task` / `cancel_task` 五个工具，每轮决定「直接回答 / 派 Worker / 追加要求 / 查状态」。三个形状约束：落盘只留主干（`trunkOnly`，工具往返全丢，细节靠 `read_task` 链式召回）；事件积压合并成一批（`renderBatch`，`lastBatchSize` 可观测）；同会话已有任务在跑时后续事件直通不回模型。`RouterOptions.mode` 选 `llm`（默认，`config.router`）/ `program`（旧行为，脚本与测试用；关闭常驻会话），`/router [llm|program]` 运行时可切。真实模型验收：Router 把「统计 src 下 ts 文件数」派给 Worker（`thread=work-ts-count`），Worker 回 24，Router 汇总「24」；紧接着「刚才那个数字乘以 2」直接答 48，未派活。
+
 ### P3 记忆持久化（对应「连续性」）
 
 - 长期记忆落 `~/.pocketagent/memory/<ns>.json`，启动加载。

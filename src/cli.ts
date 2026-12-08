@@ -29,6 +29,7 @@ import {
   Scheduler,
   Watchdog,
   Watcher,
+  createEvent,
   describeWait,
   loadConfig,
   historyPath,
@@ -136,6 +137,8 @@ function main() {
 
   /** 上下文压缩的提示要等 printLine 定义好才能落地，这里先留个转接点 */
   let compactNotice: ((threadId: string, info: CompactInfo) => void) | null = null;
+  /** 「思考中…」是否还占着当前行 */
+  let thinkingShown = false;
 
   const router = new Router({
     llm,
@@ -146,7 +149,16 @@ function main() {
     sessions,
     tasks: taskStore,
     plannerMode: config.planner,
+    mode: config.router,
     onCompact: (threadId, info) => compactNotice?.(threadId, info),
+    onReply: (text) => {
+      flushThinking();
+      printLine(C.green("router › ") + text);
+    },
+    onRouterTurn: () => prompt(),
+    onRouterError: (err) => printLine(C.red("router 出错：" + err.message)),
+    // 延迟到调用时求值：buildNotes / renderTool 定义在本段之后
+    notes: () => buildNotes(),
   });
 
   const permissions = new PermissionManager(config.permissions, (req) => askApproval(req));
@@ -159,6 +171,15 @@ function main() {
   };
 
   const toolRegistry = new ToolRegistry();
+
+  // llm 形态下任务由 Router 派发，能力必须在这里就挂好，否则派出来的任务调不了工具
+  router.setAgentDefaults({
+    registry: toolRegistry,
+    permissions,
+    toolContext,
+    maxSteps: config.maxToolSteps,
+    onToolEvent: (e) => renderTool(e),
+  });
 
   /** 定时提醒：到点在对应会话里主动发声 */
   const scheduler = new Scheduler();
@@ -187,7 +208,7 @@ function main() {
   const pendingTasks = new Set<string>();
   /** 正在规划/下发中的请求：规划是异步的，这段时间还不能算“已结束” */
   let inflightSubmits = 0;
-  const busyCount = () => inflightSubmits + pendingTasks.size;
+  const busyCount = () => inflightSubmits + pendingTasks.size + (router.isBusy() ? 1 : 0);
   const drain = async (label?: string) => {
     if (busyCount() > 0 && label) out(C.dim(`  ${label} ${busyCount()} 个任务收尾…`) + "\n");
     while (busyCount() > 0) await new Promise((r) => setTimeout(r, 100));
@@ -216,6 +237,14 @@ function main() {
     }
     clearLine();
     out(s + "\n");
+    thinkingShown = false;
+  };
+
+  /** 「思考中…」占着当前行时，先把它收掉再打印 */
+  const flushThinking = () => {
+    if (!thinkingShown) return;
+    thinkingShown = false;
+    clearLine();
   };
 
   compactNotice = (threadId, info) => {
@@ -280,6 +309,9 @@ function main() {
     // 子任务的中间结果不单独播报，等 Router 聚合成一条
     if (task.hidden) return;
 
+    // llm 形态：结果由 Router 统一对用户说（onReply），这里只做收尾
+    if (config.router === "llm") return;
+
     // 1) 前台流式任务：文本已逐字输出，补一个换行即可
     if (task.id === streamingTaskId) {
       streamingTaskId = null;
@@ -310,6 +342,22 @@ function main() {
 
   const submit = async (text: string) => {
     const thread = activeThread;
+
+    // llm 形态：不由本地 planner 拆，也不由 CLI 展示 Worker 结果。
+    // 事件交给常驻会话，它自己决定直接回答、派几个 Worker、还是跟进已有任务。
+    if (config.router === "llm") {
+      clearLine();
+      // 提示行已被覆盖，回答前先换行，否则会显示成「思考中…router › 你好」
+      if (process.stdout.isTTY) {
+        out(C.dim("思考中…"));
+        thinkingShown = true;
+      } else {
+        out(C.dim("思考中…") + "\n");
+      }
+      router.post(createEvent("user", text, { threadId: thread }));
+      return;
+    }
+
     inflightSubmits++;
     try {
       const isForeground = streamingTaskId === null;
@@ -429,6 +477,7 @@ function main() {
               C.dim("  /sessions     列出磁盘上的历史会话（重启后可恢复）"),
               C.dim("  /resume <名>  恢复某个历史会话，接着上次聊"),
               C.dim("  /planner [模式] 查看或设置任务拆分（off/heuristic/llm）"),
+              C.dim("  /router  [模式] 查看或设置分发形态（llm/program）"),
               C.dim("  /perm         查看当前权限策略"),
               C.dim("  /remind 10m X 定时提醒（支持 10m / 2h / 13:30 / 明天 9:00 / 每天 9:00）"),
               C.dim("  /reminders    查看待触发的提醒，/unremind <序号> 取消"),
@@ -677,6 +726,25 @@ function main() {
           router.setPlannerMode(mode);
           config.planner = mode;
           out(C.green(`  → 任务拆分：${mode}`) + C.dim("（仅本次运行，持久化请改 config.json）") + "\n");
+          return prompt();
+        }
+
+        case "/router": {
+          if (!arg) {
+            out(
+              C.dim(`  当前：${router.getMode()}（llm = 常驻模型调度 / program = 程序分发）`) +
+                "\n",
+            );
+            return prompt();
+          }
+          const mode = arg.trim().toLowerCase();
+          if (mode !== "llm" && mode !== "program") {
+            out(C.red("  只支持 llm / program") + "\n");
+            return prompt();
+          }
+          router.setMode(mode);
+          config.router = mode;
+          out(C.green(`  → 分发形态：${mode}`) + C.dim("（仅本次运行，持久化请改 config.json）") + "\n");
           return prompt();
         }
 
