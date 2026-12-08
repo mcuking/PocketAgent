@@ -34,20 +34,30 @@ stepping on itself, and pick up where it left off.
 1. **Front-end interaction** — every surface (terminal, HTTP, webhook) funnels
    into one persistent `Router`; nothing is bound to a single session.
 2. **Event dispatch** — `EventBus` applies a two-tier filter (program fast-path
-   + semantic slow-path) before routing to the owning thread.
+   + semantic slow-path) before routing to the owning thread. Workers subscribe
+   to their thread, so follow-ups go straight to them (many-to-many, no model
+   call) — but every bypassed event still lands in the Router's observation
+   ring, so the coordinator never goes blind.
 3. **Routing & execution** — `Router` runs in one of two modes. In `llm` mode
    (default) a persistent model session reads each batch of events and decides:
    answer directly, `dispatch_worker`, or `steer_task` an in-flight job; it is the
    only voice the user hears. In `program` mode it dispatches purely by
    `threadId` with a keyword planner and never calls the model. Both share the
    same worker pool. Different threads run in parallel; the same thread is
-   serialized so two tasks never mutate one history at once.
+   serialized so two tasks never mutate one history at once. The Router also
+   keeps a few read-only tools (`read_file` / `list_dir` / `run_shell`) for
+   one-look questions; anything multi-step is delegated.
 4. **Memory** — `LongTermMemory` holds stable facts across sessions,
    `WorkingMemory` holds per-thread transient state. When a thread grows past its
    character budget, older turns are summarized inline instead of being dropped.
 5. **Proactive trigger & runtime** — `Watchdog` escalates from "no progress"
    notice to a hard abort; schedulers and file watchers can start work on their
    own. Task snapshots survive a crash, so nothing in flight is silently lost.
+6. **Full-duplex execution** — `run_shell` starts a `JobManager` job and returns
+   `Started` immediately, so a three-minute build no longer blocks the
+   conversation. Output accumulates in the background; when it settles it comes
+   back as a new message and the loop continues. `list_jobs` / `job_output` /
+   `stop_job` manage them.
 
 ## Quick start
 

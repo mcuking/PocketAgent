@@ -14,6 +14,7 @@ import type { WorkingMemory } from "./memory.js";
 import type { PermissionManager } from "./permissions.js";
 import type { ToolContext, ToolRegistry } from "./tools.js";
 import { runAgent, type ToolEvent } from "./agent.js";
+import type { JobManager } from "./jobs.js";
 
 export interface RunOptions {
   /** 流式增量回调；不传则一次性返回 */
@@ -31,6 +32,8 @@ export interface RunOptions {
   maxSteps?: number;
   /** 中止信号：Watchdog 判定卡死时下发，ReAct 循环在步与步之间检查 */
   signal?: AbortSignal;
+  /** 后台作业管理器；传了 run_shell 就变成异步 start()，会话不再被命令卡住 */
+  jobs?: JobManager;
 }
 
 export interface WorkerHandle {
@@ -75,6 +78,7 @@ export class ReActWorker implements WorkerHandle {
         history: opts.history,
         notes: opts.notes,
         signal: opts.signal,
+        jobs: opts.jobs,
       });
     } else {
       // 无工具：保持原有纯文本行为
