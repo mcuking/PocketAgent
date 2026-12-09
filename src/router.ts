@@ -25,6 +25,7 @@ import {
   gate,
   policyVersion,
   revalidate,
+  validateRules,
   type IntakePolicy,
 } from "./intake.js";
 import type { AgentEvent, Mandate, Task } from "./types.js";
@@ -520,6 +521,12 @@ export class Router {
    * "这条活是按旧规则放的，规则改过了"。
    */
   setIntake(policy: IntakePolicy): { version: string; affected: string[] } {
+    // 先自检再落地：写错的规则要么恒不命中、要么恒命中，两种都是静默的，
+    // 落地以后用户只会看到「配了规则反而不对」，查不出是哪条。
+    const problems = validateRules(policy.rules ?? []);
+    if (problems.length > 0) {
+      throw new Error(`准入规则有 ${problems.length} 处问题，未生效：\n- ${problems.join("\n- ")}`);
+    }
     const next = { ...DEFAULT_INTAKE, ...policy };
     const nextVersion = policyVersion(next);
     const changed = nextVersion !== this.intakeVersion;

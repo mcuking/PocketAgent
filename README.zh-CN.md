@@ -212,7 +212,7 @@ default › ⏰ [default] 提醒：起来喝口水
 
 ```bash
 pnpm typecheck        # 类型检查
-pnpm test             # 202 个单测（事件/记忆/Router/工具/权限/沙箱/定时/规划/会话/监听/恢复/压缩/HTTP/调度会话/全双工与作业/准入闸与授权/模型化巡检）
+pnpm test             # 204 个单测（事件/记忆/Router/工具/权限/沙箱/定时/规划/会话/监听/恢复/压缩/HTTP/调度会话/全双工与作业/准入闸与授权/模型化巡检）
 pnpm build            # 只编译到 dist/
 pnpm demo             # 无人交互的 mock 闭环（不读 .env，不花钱）
 ```
@@ -362,7 +362,7 @@ docs/
   BATCH.md          # 批处理实测数据（scripts/batch-probe.mjs 可复算）
 test/
   core.test.ts  # 6 例：两级过滤 / 记忆 / Router+Worker 闭环
-  intake.test.ts # 31 例：准入强度 / 幂等去重 / observe 只记不派 / 授权凭据 / 策略版本 / 续接边界
+  intake.test.ts # 34 例：准入强度 / 幂等去重 / observe 只记不派 / 授权凭据 / 策略版本 / 续接边界 / 规则自检
   agent.test.ts # 15 例：路径沙箱 / 权限三态 / ReAct 工具循环
   scheduler.test.ts # 12 例：时间解析 / 定时触发 / 每日重复 / 取消
   planner.test.ts   # 17 例：任务拆分 / 并发与串行 / 会话落盘

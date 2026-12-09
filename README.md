@@ -216,7 +216,7 @@ docs/
   IMPLEMENTATION.md  # how it works, chapter by chapter (Chinese)
   ALIGNMENT.md # point-by-point against two public Super-agent articles
   BATCH.md     # measured batching data (reproducible via scripts/batch-probe.mjs)
-test/           # 202 cases: events, memory scoping, router, tools, permissions,
+test/           # 204 cases: events, memory scoping, router, tools, permissions,
                 # planning, sessions, compaction, scheduling, watching,
                 # recovery, HTTP entry, background jobs, intake gate and
                 # mandates, model watchdog, message ledger, drafts, stage view,

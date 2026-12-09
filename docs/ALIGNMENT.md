@@ -15,7 +15,7 @@
 | Router 不干重活 | A1 建议 Router 不配 Bash；A2 认为完全禁止偏激进 | 取 A2：`LOCAL_TOOL_NAMES` 只留读文件/列目录/跑短命令，提示词要求多步活派 Worker | 对齐（有取舍） |
 | Router 的命令预算 | 未提 | `ROUTER_SHELL_BUDGET_MS` 30 秒 + 拒 `sleep ≥5s`、`watch`、`tail -f`、`until` | 自加 |
 | 事件批处理 | 上一轮推理期间积压的事件合并进下一次调用 | `RouterSession` 的排队队列按批注入，一轮一次模型调用；实测见 `docs/BATCH.md`（60 条突发零丢弃、约 400 条/秒，且单会话零重叠） | 对齐 |
-| 两级过滤 | 程序层 Fast Path + 语义层 Slow Path | `intake.gate()` 纯函数判三档强度；语义层是 `renderPolicy()` 把规则写进提示词，由模型自评 | 部分（语义层无机械判据） |
+| 两级过滤 | 程序层 Fast Path + 语义层 Slow Path | `intake.gate()` 纯函数判三档强度；写了 `match` 的规则有机械判据（`matchRules`）并会硬拦"配了却没命中"的候选，只写 `instruction` 的由模型按 `renderPolicy()` 自评；`validateRules()` 在落地前拒掉"恒不命中/恒命中"的坏规则 | 对齐（`instruction` 型仍是自评） |
 | 准入策略可配置 | 按来源设「仅明确请求 / 候选 / 忽略」 | `DEFAULT_ADMISSION` 四格 + `IntakePolicy.mode`（off/observe/auto） | 对齐 |
 | 幂等 | 未提（A1 只说要连续） | `AgentEvent.triggerId` 去重，重投返回原任务 | 自加 |
 | 订阅直通 | Worker 订阅 Thread，后续事件程序直投 | `EventBus.deliverToSubscribers`，多对多；Router 只留概要进观测环 | 对齐 |
@@ -54,8 +54,9 @@
 
 ## 还没做的，按值不值得做排序
 
-1. `replyToMessageId` 的自动推导：消息账本已有 id 与引用骨架，但「这条在回哪条」仍要模型自己说，不能从时间线推出来。
-2. 语义层过滤的机械判据（现在是模型按提示词自评，规则写错了没人拦；写了 `match` 的规则才有机械判据）。
-3. 端侧 daemon 与历史/记忆也搬上状态后端——会改产品形态，最后做。
-4. 按平台的准入表（现在全局一张，多入口接不同 IM 时需要分开）。
-5. Eval 超时与 `unavailable` 记账：模型不可用时现在只当「这轮没做判断」。
+1. 端侧 daemon 与历史/记忆也搬上状态后端——会改产品形态（不再单进程），要拍板才动。
+2. 只写 `instruction` 的规则仍然靠模型自评，写错条件没人拦（能写成 `match` 的已经能硬拦）。
+3. 按平台的准入表（现在全局一张，多入口接不同 IM 时需要分开）。
+4. Eval 超时与 `unavailable` 记账：模型不可用时现在只当「这轮没做判断」。
+
+**明确不做的一项：`replyTo` 自动推导。** 来源系统给了 `meta.replyToMessageId` 就照用，账本 `chain()` 能沿引用链翻、`repliesTo()` 能反查、断链显式报 `gap`；但来源没给时**不由我们从时间线猜**。猜错的代价不对称：没有引用，模型最多多问一句；猜错了，引用链就把「谁在回谁」永久记错，而后面所有追溯都建立在这条错链上。宁可缺，不可错。

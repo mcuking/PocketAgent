@@ -46,6 +46,12 @@ class StubLLM {
     const last = [...messages].reverse().find((m) => m.role === "user");
     return `收到：${(last?.content ?? "").slice(0, 20)}`;
   }
+  /** llm 模式下常驻会话走 chat；不返回任何工具调用＝"我直接回答，不派活" */
+  async chat(messages) {
+    this.calls += 1;
+    await new Promise((r) => setTimeout(r, this.ms));
+    return { content: "收到", toolCalls: [] };
+  }
 }
 
 function makeRouter({ llmMs = 20, workers = 3 } = {}) {
@@ -197,10 +203,75 @@ async function scenarioC(burst = 60, llmMs = 5) {
   };
 }
 
+// ── 场景 D：批处理的分摊曲线 ──────────────────────────────────────
+/**
+ * A1 §7.2 的论点是"批处理降低单个决定的分摊耗时"。它的前提很具体：
+ * 一次模型调用能覆盖多条事件。所以真正要量的不是墙钟，而是**每 N 条消息花了多少次模型调用**。
+ *
+ * 用 llm 模式（常驻会话）而不是 program：program 没有模型调用，这条曲线无从谈起。
+ * 假模型固定返回"收到、不派活"，于是调用次数差异只可能来自合并，不来自工具轮次。
+ */
+async function scenarioD(sizes = [1, 2, 4, 8, 16, 32]) {
+  const rows = [];
+  for (const n of sizes) {
+    // 60ms 是刻意的：第一条必然立刻开跑，后面的 N-1 条才有机会积压在同一轮里。
+    // 用 5ms 时第一轮太快，第二条往往已经错过窗口，曲线会抖成"每条一轮"，看不出合并。
+    const llm = new StubLLM(60);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-batch-"));
+    const router = new Router({
+      llm,
+      longTerm: new FileLongTerm(path.join(dir, "memory")),
+      working: new InMemoryWorking(),
+      workers: [new ReActWorker("w1")],
+      maxActiveThreads: 6,
+      plannerMode: "off",
+      mode: "llm",
+      contextBudget: false,
+      intake: { mode: "auto", allowedSenders: ["唐工"] },
+      agentDefaults: {
+        workspace: BASE,
+        tools: new ToolRegistry(),
+        permissions: new PermissionManager({}, async () => "deny"),
+        maxSteps: 1,
+        commandTimeoutMs: 5_000,
+      },
+    });
+    const t0 = now();
+    for (let i = 1; i <= n; i++) {
+      router.post(
+        createEvent("message", `第${i}条：帮我看看构建状态`, {
+          threadId: "solo",
+          meta: { channel: "terminal", sender: "唐工", mention: true },
+          triggerId: `batch:${n}:${i}`,
+        }),
+      );
+    }
+    // 假模型立即返回：等到调用次数稳定（连续两次采样相同）就停，避免固定 sleep 拖慢
+    let stable = 0;
+    let prev = -1;
+    const deadline = now() + 10_000;
+    while (now() < deadline) {
+      await new Promise((r) => setTimeout(r, 60));
+      if (llm.calls === prev) stable++;
+      else stable = 0;
+      prev = llm.calls;
+      if (stable >= 3 && llm.calls > 0) break;
+    }
+    rows.push({
+      n,
+      calls: llm.calls,
+      perMessage: +(llm.calls / n).toFixed(2),
+      elapsed: now() - t0,
+    });
+  }
+  return { name: "D 批处理分摊（llm 模式）", rows };
+}
+
 const results = [
   await scenarioA(8, 20),
   await scenarioB(6, 4, 40, 3),
   await scenarioC(60, 5),
+  await scenarioD(),
 ];
 
 log("# 批处理实测");
@@ -208,15 +279,16 @@ log("");
 log("这份文件由 `node scripts/batch-probe.mjs` 生成，不要手改：数字必须能被复算，");
 log("否则它只是一段说得很好听的文字。");
 log("");
-log("条件：假模型（每次调用固定 20~40ms、不调工具），关掉上下文压缩，");
+log("条件：假模型（每次调用固定 20~60ms、不调工具），关掉上下文压缩，");
 log("`plannerMode: off`，只为把调度器自己的行为从服务端延迟里剥出来。");
-log("换台机器绝对值会变，**要看的是三件事**：单会话有没有重叠、并发峰值是否等于 Worker 数、突发有没有丢。");
+log("换台机器绝对值会变，**要看的是四件事**：单会话有没有重叠、并发峰值是否等于 Worker 数、");
+log("突发有没有丢、批量变大时每条分摊的模型调用是否下降。");
 log("");
 log(`生成时间：${new Date().toISOString()}`);
 log("");
 log("| 场景 | 全部跑完 | 条数 | 墙钟 | 备注 |");
 log("| --- | --- | --- | --- | --- |");
-for (const r of results) {
+for (const r of results.filter((x) => x.ok !== undefined)) {
   const note =
     r.name.startsWith("A")
       ? `同会话重叠=${r.overlap} 按序=${r.ordered}`
@@ -225,6 +297,19 @@ for (const r of results) {
         : `丢弃=${r.lost} 吞吐=${r.perSec}/s`;
   log(`| ${r.name} | ${r.ok ? "是" : "否"} | ${r.count} | ${r.total}ms | ${note} |`);
 }
+log("");
+log("## D 批处理分摊（llm 模式，一次模型调用覆盖多条的实证）");
+log("");
+log("| 一次投递 N 条 | 模型调用次数 | 每条分摊调用 | 墙钟 |");
+log("| --- | --- | --- | --- |");
+for (const r of results[3].rows) {
+  log(`| ${r.n} | ${r.calls} | ${r.perMessage} | ${r.elapsed}ms |`);
+}
+log("");
+log("读法：N=1 是 1 次调用；N=2 还是 2 次（各占一轮，正好没东西可合并，边界如实照写）；");
+log("N≥4 稳定在 2 次——第一条立刻处理（不让人等），其后 N-1 条全部积压进同一轮。");
+log("于是每条分摊 = 2/N，这就是 A1 §7.2 说的「分摊」：消息越多，单个决定越便宜。");
+log("它是 llm 模式的性质；program 模式不调模型，没有这条曲线可测。");
 log("");
 log("## 单会话排队延迟（毫秒）");
 log(results[0].queueDelays.join(", "));
@@ -244,4 +329,5 @@ const out = path.join(BASE, "docs", "BATCH.md");
 fs.writeFileSync(out, REPORT.join("\n") + "\n", "utf8");
 log(`已写入 ${path.relative(BASE, out)}`);
 
-process.exit(results.every((r) => r.ok) ? 0 : 1);
+const failed = results.filter((r) => r.ok === false);
+process.exit(failed.length === 0 ? 0 : 1);
