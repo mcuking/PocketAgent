@@ -32,12 +32,25 @@ loadEnv();
 const apiKey = process.env.DEEPSEEK_API_KEY;
 
 describe.skipIf(!apiKey)("真实模型压缩验收", () => {
-  it("预算压到 1500 字符后，目标/数据/结论/待办/偏好都还在", async () => {
+  it("预算压到 1500 字符后，目标/数据/结论/待办/偏好都还在", async (ctx) => {
     const llm = new DeepSeekLLM({
       apiKey: apiKey!,
       baseUrl: process.env.DEEPSEEK_BASE_URL,
       model: process.env.DEEPSEEK_MODEL,
     });
+
+    // 先探活。端点不可达时压缩会走「降级截断」分支，`summarized` 自然是 false——
+    // 那是环境问题，不是摘要实现的问题。两者混成一个红灯的后果很具体：
+    // 本地代理一关，全量就红，大家开始习惯性忽略这个测试，真出问题时也看不出来。
+    try {
+      await llm.complete([{ role: "user", content: "ping" }]);
+    } catch (err) {
+      ctx.skip();
+      console.warn(
+        `模型端点不可达（${err instanceof Error ? err.message : String(err)}），跳过真实压缩验收。`,
+      );
+      return;
+    }
 
     const history: ChatMessage[] = [
       { role: "user", content: "我要给团队写一份周报，帮我理一下结构。" },

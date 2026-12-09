@@ -99,6 +99,56 @@ export function matchRules(
   });
 }
 
+/**
+ * 规则自检：把「写了等于没写」和「写了等于放行一切」都当错误。
+ *
+ * 为什么必须在这里拦，而不是等运行时不命中：`matchRules` 对写错的条件是**静默跳过**的。
+ * 正则编译失败就 `return false`，于是这条规则永远不命中——你以为配了判据，实际上它已死，
+ * 而 gate 会以「规则一条没命中」为由把候选降级，用户看到的是"配了规则反而不生效"。
+ *
+ * 更危险的是反方向：`match: {}` 或者 `keywords: [""]`。前者每个条件都被 `?.length` 跳过，
+ * 后者空串 `includes` 恒真——两者都让规则**命中一切**，等于给所有候选开了一张通行证。
+ */
+export function validateRules(rules: IntakeRule[] = []): string[] {
+  const problems: string[] = [];
+  const seen = new Set<string>();
+  for (const rule of rules) {
+    const id = rule.id?.trim();
+    if (!id) {
+      problems.push(`有一条规则没有 id，无法在凭据里引用`);
+      continue;
+    }
+    if (seen.has(id)) problems.push(`规则 id 重复：${id}（凭据会指向不确定的那条）`);
+    seen.add(id);
+    if (!rule.name?.trim()) problems.push(`规则 ${id} 没有名称，界面上无法辨认`);
+    const m = rule.match;
+    if (!m) continue; // 只有 instruction 的规则由模型自评，不在这里判
+    const keywordOk = (m.keywords ?? []).filter((k) => typeof k === "string" && k.trim() !== "");
+    if ((m.keywords ?? []).length > 0 && keywordOk.length === 0) {
+      problems.push(`规则 ${id} 的 keywords 全是空串，会命中所有消息`);
+    }
+    if (m.regex !== undefined) {
+      try {
+        new RegExp(m.regex, "i");
+      } catch (e) {
+        problems.push(
+          `规则 ${id} 的正则写错了（${e instanceof Error ? e.message : String(e)}），这条规则永远不会命中`,
+        );
+      }
+    }
+    const hasCondition =
+      keywordOk.length > 0 ||
+      m.regex !== undefined ||
+      (m.channels?.length ?? 0) > 0 ||
+      (m.senders?.length ?? 0) > 0 ||
+      (m.sources?.length ?? 0) > 0;
+    if (!hasCondition) {
+      problems.push(`规则 ${id} 写了 match 但没有任何条件，会命中所有消息`);
+    }
+  }
+  return problems;
+}
+
 /** 至少有一条规则写了机械判据——只有这时才谈得上「硬拦」 */
 export function hasMechanicalRules(rules: IntakeRule[] = []): boolean {
   return rules.some((r) => r.enabled !== false && r.match !== undefined);

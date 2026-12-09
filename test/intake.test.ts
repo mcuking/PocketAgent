@@ -10,7 +10,14 @@
  */
 
 import { describe, it, expect } from "vitest";
-import { DEFAULT_INTAKE, IntakeLedger, gate, policyVersion, revalidate } from "../src/intake.js";
+import {
+  DEFAULT_INTAKE,
+  IntakeLedger,
+  gate,
+  policyVersion,
+  revalidate,
+  validateRules,
+} from "../src/intake.js";
 import { Router } from "../src/router.js";
 import { ReActWorker } from "../src/worker.js";
 import { InMemoryLongTerm, InMemoryWorking } from "../src/memory.js";
@@ -403,5 +410,44 @@ describe("规则的机械判据：配了却一条不命中，就不许自己找�
       { ...DEFAULT_INTAKE, allowedSenders: ["老王"], rules: [disabled] },
     );
     expect(verdict.strength).toBe("inferred");
+  });
+});
+
+describe("规则自检", () => {
+  it("写错的正则、空 match、空关键词都被点名，而不是静默失效", () => {
+    const problems = validateRules([
+      { id: "bad-regex", name: "正则写错", instruction: "", match: { regex: "([a-z" } },
+      { id: "empty-match", name: "空条件", instruction: "", match: {} },
+      { id: "empty-kw", name: "空关键词", instruction: "", match: { keywords: ["  "] } },
+      { id: "dup", name: "重复一", instruction: "" },
+      { id: "dup", name: "重复二", instruction: "" },
+    ]);
+    const text = problems.join("\n");
+    expect(text).toContain("bad-regex");
+    expect(text).toContain("永远不会命中");
+    expect(text).toContain("empty-match");
+    expect(text).toContain("empty-kw");
+    expect(text).toContain("命中所有消息");
+    expect(text).toContain("重复");
+  });
+
+  it("正常的规则一条问题都不报", () => {
+    expect(
+      validateRules([
+        { id: "a", name: "看板", instruction: "问到看板就接", match: { keywords: ["看板"] } },
+        { id: "b", name: "只认熟人", instruction: "熟人优先", match: { senders: ["唐工"] } },
+        { id: "c", name: "纯说明", instruction: "这条由模型自评" },
+      ]),
+    ).toEqual([]);
+  });
+
+  it("setIntake 遇到写错的规则直接拒绝，不落一个静默失效的策略", () => {
+    const router = makeRouter(new TalkerLLM());
+    expect(() =>
+      router.setIntake({
+        mode: "auto",
+        rules: [{ id: "broken", name: "坏规则", instruction: "", match: { regex: "([a-z" } }],
+      }),
+    ).toThrow(/坏规则|broken/);
   });
 });
