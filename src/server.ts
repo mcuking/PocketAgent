@@ -18,6 +18,7 @@ import type { AddressInfo } from "node:net";
 import type { Router } from "./router.js";
 import { isModelRole } from "./models.js";
 import type { MemoryLayer } from "./memory-store.js";
+import type { LifeDomain, TodoPriority, TodoStatus } from "./todos.js";
 import type { Task } from "./types.js";
 import { createEvent } from "./events.js";
 
@@ -418,6 +419,231 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
         }
         const removed = store.forget(idOrKey.trim());
         json(res, 200, { ok: true, removed });
+        return;
+      }
+
+      // ======================================================================
+      // P10：日程提醒（/schedules）、待办（/todos）、目标（/goals）、随手记（/logs）
+      // ======================================================================
+
+      if (path === "/schedules" && req.method === "GET") {
+        const sched = router.getScheduler();
+        json(res, 200, {
+          schedules: (sched?.list() ?? []).map((r) => ({
+            id: r.id,
+            at: r.at,
+            spec: r.spec,
+            text: r.text,
+            threadId: r.threadId,
+            rule: r.rule ?? null,
+          })),
+        });
+        return;
+      }
+
+      if (path === "/schedules" && req.method === "POST") {
+        const sched = router.getScheduler();
+        if (!sched) {
+          json(res, 400, { error: "当前实例未接入 Scheduler" });
+          return;
+        }
+        const raw = await readBody(req);
+        let body: { when?: string; text?: string; threadId?: string };
+        try {
+          body = JSON.parse(raw || "{}") as { when?: string; text?: string; threadId?: string };
+        } catch {
+          json(res, 400, { error: "请求体必须是合法 JSON" });
+          return;
+        }
+        if (!body.when?.trim() || !body.text?.trim()) {
+          json(res, 400, { error: "需要提供 when 与 text" });
+          return;
+        }
+        const out = sched.schedule(body.when.trim(), body.text.trim(), body.threadId?.trim() || "default");
+        if (!out.ok) {
+          json(res, 400, { error: out.error });
+          return;
+        }
+        json(res, 200, {
+          ok: true,
+          schedule: {
+            id: out.reminder.id,
+            at: out.reminder.at,
+            spec: out.reminder.spec,
+            text: out.reminder.text,
+            threadId: out.reminder.threadId,
+            rule: out.reminder.rule ?? null,
+          },
+        });
+        return;
+      }
+
+      const schedDel = path.match(/^\/schedules\/(.+)$/);
+      if (schedDel && req.method === "DELETE") {
+        const sched = router.getScheduler();
+        if (!sched) {
+          json(res, 400, { error: "当前实例未接入 Scheduler" });
+          return;
+        }
+        const ok = sched.cancel(decodeURIComponent(schedDel[1]));
+        json(res, ok ? 200 : 404, { ok });
+        return;
+      }
+
+      if (path === "/todos" && req.method === "GET") {
+        const store = router.getTodoStore();
+        if (!store) {
+          json(res, 200, { todos: [] });
+          return;
+        }
+        const status = (url.searchParams.get("status")?.trim() as TodoStatus | "open" | undefined) || "open";
+        const domain = (url.searchParams.get("domain")?.trim() as LifeDomain | undefined) || undefined;
+        json(res, 200, { todos: store.listTodos({ status, domain }) });
+        return;
+      }
+
+      if (path === "/todos" && req.method === "POST") {
+        const store = router.getTodoStore();
+        if (!store) {
+          json(res, 400, { error: "当前实例未接入 PersonalTodoStore" });
+          return;
+        }
+        const body = JSON.parse((await readBody(req)) || "{}") as Record<string, unknown>;
+        const title = typeof body.title === "string" ? body.title.trim() : "";
+        if (!title) {
+          json(res, 400, { error: "需要提供 title" });
+          return;
+        }
+        const item = store.addTodo({
+          title,
+          notes: typeof body.notes === "string" ? body.notes : undefined,
+          priority: (body.priority as TodoPriority | undefined) ?? "medium",
+          domain: (body.domain as LifeDomain | undefined) ?? "work",
+          dueAt: typeof body.dueAt === "string" ? body.dueAt : undefined,
+          goalId: typeof body.goalId === "string" ? body.goalId : undefined,
+        });
+        json(res, 200, { ok: true, todo: item });
+        return;
+      }
+
+      const todoItemMatch = path.match(/^\/todos\/([^/]+)$/);
+      if (todoItemMatch && req.method === "PATCH") {
+        const store = router.getTodoStore();
+        if (!store) {
+          json(res, 400, { error: "当前实例未接入 PersonalTodoStore" });
+          return;
+        }
+        const body = JSON.parse((await readBody(req)) || "{}") as Record<string, unknown>;
+        const updated = store.updateTodo(decodeURIComponent(todoItemMatch[1]), {
+          title: typeof body.title === "string" ? body.title : undefined,
+          notes: typeof body.notes === "string" ? body.notes : undefined,
+          status: body.status as TodoStatus | undefined,
+          priority: body.priority as TodoPriority | undefined,
+          domain: body.domain as LifeDomain | undefined,
+          dueAt: body.dueAt === null ? null : typeof body.dueAt === "string" ? body.dueAt : undefined,
+        });
+        if (!updated) {
+          json(res, 404, { error: "未找到该待办" });
+          return;
+        }
+        json(res, 200, { ok: true, todo: updated });
+        return;
+      }
+
+      if (todoItemMatch && req.method === "DELETE") {
+        const store = router.getTodoStore();
+        if (!store) {
+          json(res, 400, { error: "当前实例未接入 PersonalTodoStore" });
+          return;
+        }
+        const ok = store.deleteTodo(decodeURIComponent(todoItemMatch[1]));
+        json(res, ok ? 200 : 404, { ok });
+        return;
+      }
+
+      if (path === "/goals" && req.method === "GET") {
+        const store = router.getTodoStore();
+        json(res, 200, { goals: store?.listGoals() ?? [] });
+        return;
+      }
+
+      if (path === "/goals" && req.method === "POST") {
+        const store = router.getTodoStore();
+        if (!store) {
+          json(res, 400, { error: "当前实例未接入 PersonalTodoStore" });
+          return;
+        }
+        const body = JSON.parse((await readBody(req)) || "{}") as Record<string, unknown>;
+        const title = typeof body.title === "string" ? body.title.trim() : "";
+        if (!title) {
+          json(res, 400, { error: "需要提供 title" });
+          return;
+        }
+        const goal = store.addGoal({
+          title,
+          description: typeof body.description === "string" ? body.description : undefined,
+          domain: (body.domain as LifeDomain | undefined) ?? "work",
+          targetDate: typeof body.targetDate === "string" ? body.targetDate : undefined,
+          checkEveryDays: typeof body.checkEveryDays === "number" ? body.checkEveryDays : undefined,
+        });
+        json(res, 200, { ok: true, goal });
+        return;
+      }
+
+      const goalItemMatch = path.match(/^\/goals\/([^/]+)$/);
+      if (goalItemMatch && req.method === "PATCH") {
+        const store = router.getTodoStore();
+        if (!store) {
+          json(res, 400, { error: "当前实例未接入 PersonalTodoStore" });
+          return;
+        }
+        const body = JSON.parse((await readBody(req)) || "{}") as Record<string, unknown>;
+        const updated = store.updateGoal(decodeURIComponent(goalItemMatch[1]), {
+          title: typeof body.title === "string" ? body.title : undefined,
+          description: typeof body.description === "string" ? body.description : undefined,
+          status: body.status as "active" | "paused" | "completed" | undefined,
+          progress: typeof body.progress === "number" ? body.progress : undefined,
+          targetDate: body.targetDate === null ? null : typeof body.targetDate === "string" ? body.targetDate : undefined,
+        });
+        if (!updated) {
+          json(res, 404, { error: "未找到该目标" });
+          return;
+        }
+        json(res, 200, { ok: true, goal: updated });
+        return;
+      }
+
+      if (path === "/logs" && req.method === "GET") {
+        const store = router.getTodoStore();
+        if (!store) {
+          json(res, 200, { logs: [] });
+          return;
+        }
+        const category = url.searchParams.get("category")?.trim() || undefined;
+        const days = Number(url.searchParams.get("days") ?? 7);
+        json(res, 200, { logs: store.listQuickLogs({ category, days }) });
+        return;
+      }
+
+      if (path === "/logs" && req.method === "POST") {
+        const store = router.getTodoStore();
+        if (!store) {
+          json(res, 400, { error: "当前实例未接入 PersonalTodoStore" });
+          return;
+        }
+        const body = JSON.parse((await readBody(req)) || "{}") as Record<string, unknown>;
+        const summary = typeof body.summary === "string" ? body.summary.trim() : "";
+        if (!summary) {
+          json(res, 400, { error: "需要提供 summary" });
+          return;
+        }
+        const entry = store.addQuickLog({
+          category: typeof body.category === "string" ? body.category : "note",
+          summary,
+          amount: typeof body.amount === "number" ? body.amount : undefined,
+          unit: typeof body.unit === "string" ? body.unit : undefined,
+        });
+        json(res, 200, { ok: true, log: entry });
         return;
       }
 

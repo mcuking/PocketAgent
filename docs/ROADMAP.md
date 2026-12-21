@@ -223,7 +223,7 @@ P0–P7 把「可靠的并发异步运行时内核」立住了，但此时的 Ag
 
 ---
 
-### P10 生活与工作工具链 + MCP 生态接入（对应「机动性」与「主动性」，当前优先项）
+### P10 生活与工作工具链 + MCP 生态接入（对应「机动性」与「主动性」）
 
 解决的问题：现有工具只有面向单一代码目录的文件读写与 `run_shell`，`Scheduler` 重启即丢且对模型不可见，缺少处理日常日程、待办、资讯检索与个人知识库的手脚。
 
@@ -243,11 +243,11 @@ P0–P7 把「可靠的并发异步运行时内核」立住了，但此时的 Ag
 
 验收：用自然语言让 Agent 设定一条每周重复提醒并重启进程，提醒依然有效；挂载本地文档目录并结合联网搜索，能融合个人既有笔记与最新外部信息产出一份完整的工作/生活方案。
 
-**状态：待做**。
+**状态：已完成**。`src/scheduler.ts` 支持 `schedules.json` 原子落盘、离线错过提醒补报、工作日/每周/每月/5 段 Cron 及 20 天安全分段延时；`src/todos.ts` 基于 `node:sqlite` 实现 GTD 待办、长期目标（Goal）与生活随手记（记账/健康/闪念）及统计；`src/web-tools.ts` 实现带内网 SSRF 拦截的 `web_fetch`（HTML→可读 Markdown）与多源 `web_search`；`src/vaults.ts` 与 `src/skills.ts` 支持多知识库目录只读/读写白名单挂载与个人工作流技能包；`src/mcp.ts` 零依赖实现标准 `stdio` 与 `Streamable HTTP` MCP 客户端并接入 `ToolRegistry` 与 `PermissionManager`。CLI 新增 `/todos` `/goals` `/log` `/vaults` `/mcp`，HTTP Server 新增 `/schedules` `/todos` `/goals` `/logs` 接口。`test/life-work-p10.test.ts` 与真实模型自然语言排程/记账/待办端到端验收均通过。
 
 ---
 
-### P11 主动式管家闭环与目标驱动（对应「主动性」与「统筹性」）
+### P11 主动式管家闭环与目标驱动（对应「主动性」与「统筹性」，当前优先项）
 
 解决的问题：补齐 `docs/ALIGNMENT.md` 中标注未做的「主动执行第三层：目标驱动」，让个人助理在有边界、不扰民的前提下主动替用户盯住重要目标与日常节律。
 

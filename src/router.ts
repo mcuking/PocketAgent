@@ -38,6 +38,9 @@ import type { RunOptions, WorkerHandle } from "./worker.js";
 import type { LongTermMemory, WorkingMemory } from "./memory.js";
 import type { PersonalMemoryStore } from "./memory-store.js";
 import type { MemoryExtractor } from "./memory-extractor.js";
+import type { PersonalTodoStore } from "./todos.js";
+import type { Scheduler } from "./scheduler.js";
+import type { SkillRegistry } from "./skills.js";
 import type { SessionStore } from "./sessions.js";
 import type { TaskStore } from "./tasks.js";
 import { planTasks, type PlannerMode, type TaskPlan } from "./planner.js";
@@ -67,6 +70,12 @@ export interface RouterOptions {
   memoryStore?: PersonalMemoryStore;
   /** 后台无感记忆提炼与纠偏学习器（P9，可选） */
   memoryExtractor?: MemoryExtractor;
+  /** 个人待办、目标与随手记库（P10，供 HTTP 接口与上下文注入使用） */
+  todoStore?: PersonalTodoStore;
+  /** 持久化日程提醒器（P10，供 HTTP 接口管理日程使用） */
+  scheduler?: Scheduler;
+  /** 个人场景技能包目录（P10，按需向 Worker 展示技能索引） */
+  skills?: SkillRegistry;
   workers: WorkerHandle[];
   /** 活跃会话上限（默认 5，对应"人只能同时跟进 3~5 个会话"） */
   maxActiveThreads?: number;
@@ -146,6 +155,9 @@ export class Router {
   private working: WorkingMemory;
   private memoryStore?: PersonalMemoryStore;
   private memoryExtractor?: MemoryExtractor;
+  private todoStore?: PersonalTodoStore;
+  private scheduler?: Scheduler;
+  private skills?: SkillRegistry;
   private workers: WorkerHandle[];
   private maxActiveThreads: number;
   private agentDefaults: RunOptions;
@@ -230,6 +242,9 @@ export class Router {
     this.working = opts.working;
     this.memoryStore = opts.memoryStore;
     this.memoryExtractor = opts.memoryExtractor;
+    this.todoStore = opts.todoStore;
+    this.scheduler = opts.scheduler;
+    this.skills = opts.skills;
     this.workers = opts.workers;
     this.maxActiveThreads = opts.maxActiveThreads ?? 5;
     this.agentDefaults = opts.agentDefaults ?? {};
@@ -309,15 +324,27 @@ export class Router {
     return this.memoryExtractor;
   }
 
+  getTodoStore(): PersonalTodoStore | undefined {
+    return this.todoStore;
+  }
+
+  getScheduler(): Scheduler | undefined {
+    return this.scheduler;
+  }
+
   private async resolveNotes(query: string, threadId?: string): Promise<string[] | undefined> {
     if (this.notesProvider) {
       return await this.notesProvider({ query, threadId });
     }
+    const lines: string[] = [];
     if (this.memoryStore) {
       const scope = threadId ? this.scopeFor(threadId) : undefined;
-      return this.memoryStore.buildContextNotes(query, scope);
+      lines.push(...this.memoryStore.buildContextNotes(query, scope));
     }
-    return undefined;
+    if (this.skills) {
+      lines.push(...this.skills.buildCatalogLines());
+    }
+    return lines.length > 0 ? lines : undefined;
   }
 
   /** 为指定会话绑定（或清除）固定模型/档位 */

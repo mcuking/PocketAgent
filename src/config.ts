@@ -9,6 +9,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { ModelsConfig } from "./models.js";
+import type { VaultMountConfig } from "./vaults.js";
+import type { WebSearchConfig } from "./web-tools.js";
+import type { McpServerConfig } from "./mcp.js";
 
 export type PermissionAction = "allow" | "ask" | "deny";
 
@@ -46,6 +49,12 @@ export interface PocketConfig {
    * 不写时自动从 DEEPSEEK_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY 推导。
    */
   models?: ModelsConfig;
+  /** 挂载的个人本地知识库目录列表（P10，默认只读） */
+  vaults?: VaultMountConfig[];
+  /** 联网搜索后端配置（P10，可选 tavily / brave / searxng / duckduckgo） */
+  webSearch?: WebSearchConfig;
+  /** 标准 MCP 外部服务列表（P10，支持 stdio command 与 http url） */
+  mcpServers?: Record<string, McpServerConfig>;
 }
 
 export const DEFAULT_CONFIG: PocketConfig = {
@@ -58,6 +67,19 @@ export const DEFAULT_CONFIG: PocketConfig = {
     memory_search: "allow",
     memory_upsert: "allow",
     memory_forget: "allow",
+    schedule_create: "allow",
+    schedule_list: "allow",
+    schedule_cancel: "allow",
+    todo_manage: "allow",
+    goal_manage: "allow",
+    quick_log: "allow",
+    web_search: "allow",
+    web_fetch: "allow",
+    vault_list: "allow",
+    vault_search: "allow",
+    vault_read: "allow",
+    vault_write: "ask",
+    load_skill: "allow",
     write_file: "ask",
     edit_file: "ask",
     run_shell: "ask",

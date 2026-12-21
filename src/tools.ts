@@ -15,6 +15,12 @@ import path from "node:path";
 import { exec } from "node:child_process";
 import { promisify } from "node:util";
 import type { MemoryLayer, PersonalMemoryStore } from "./memory-store.js";
+import type { Scheduler } from "./scheduler.js";
+import type { PersonalTodoStore } from "./todos.js";
+import type { VaultManager } from "./vaults.js";
+import type { SkillRegistry } from "./skills.js";
+import type { WebSearchConfig } from "./web-tools.js";
+import { PERSONAL_TOOLS } from "./personal-tools.js";
 
 const execAsync = promisify(exec);
 
@@ -47,6 +53,16 @@ export interface ToolContext {
   ) => Promise<{ key: string; value: unknown }[]>;
   /** 三层个人记忆库（P9）：提供混合检索、画像演进（supersede）与隐私擦除 */
   memoryStore?: PersonalMemoryStore;
+  /** 持久化日程提醒器（P10） */
+  scheduler?: Scheduler;
+  /** 个人待办、长期目标与随手记存储（P10） */
+  todoStore?: PersonalTodoStore;
+  /** 个人多知识库白名单挂载管理器（P10） */
+  vaults?: VaultManager;
+  /** 个人场景技能包注册表（P10） */
+  skills?: SkillRegistry;
+  /** 联网搜索可选配置（P10） */
+  webSearch?: WebSearchConfig;
 }
 
 export interface ToolSpec {
@@ -408,12 +424,22 @@ export const ALL_TOOLS: ToolSpec[] = [
   memorySearchTool,
   memoryUpsertTool,
   memoryForgetTool,
+  ...PERSONAL_TOOLS,
 ];
 
 export class ToolRegistry {
   private tools = new Map<string, ToolSpec>();
 
   constructor(specs: ToolSpec[] = ALL_TOOLS) {
+    for (const s of specs) this.tools.set(s.name, s);
+  }
+
+  /** 动态挂载外部工具（如 MCP Server 发现的工具） */
+  register(spec: ToolSpec): void {
+    this.tools.set(spec.name, spec);
+  }
+
+  registerAll(specs: ToolSpec[]): void {
     for (const s of specs) this.tools.set(s.name, s);
   }
 

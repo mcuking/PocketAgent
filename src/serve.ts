@@ -16,6 +16,12 @@ import {
   ModelHub,
   PersonalMemoryStore,
   MemoryExtractor,
+  PersonalTodoStore,
+  Scheduler,
+  VaultManager,
+  SkillRegistry,
+  McpHub,
+  createEvent,
   FileSessionStore,
   FileTaskStore,
   StateTaskStore,
@@ -52,6 +58,13 @@ export async function runServe(argv: string[]): Promise<void> {
   const label = modelHub.describeSummary();
   const memoryStore = new PersonalMemoryStore(path.join(stateDir, "memory.db"));
   memoryStore.importLegacyJsonDir(path.join(stateDir, "memory"));
+  const todoStore = new PersonalTodoStore(path.join(stateDir, "todos.db"));
+  const vaults = new VaultManager(config.vaults);
+  const skills = new SkillRegistry(path.join(stateDir, "skills"));
+  const mcpHub = new McpHub(config.mcpServers);
+  const mcpTools = await mcpHub.connectAll((srv, err) =>
+    line(`[mcp] 服务 "${srv}" 连接失败（已跳过）：${err.message}`),
+  );
   const memoryExtractor = modelHub.isMock
     ? undefined
     : new MemoryExtractor({
@@ -73,12 +86,19 @@ export async function runServe(argv: string[]): Promise<void> {
   if (taskStore instanceof StateTaskStore) await taskStore.hydrate();
 
   // 没有终端可弹审批：一律走「拒绝并说明」，需要放行的工具在 config.json 里显式 allow
-  const permissions = new PermissionManager(config.permissions, async () => "deny" as const);
+  const mergedPerms = { ...mcpHub.defaultPermissions(), ...config.permissions };
+  const permissions = new PermissionManager(mergedPerms, async () => "deny" as const);
+  const scheduler = new Scheduler({ storePath: path.join(stateDir, "schedules.json") });
   const toolContext = {
     workspace: config.workspace,
     commandTimeoutMs: config.commandTimeoutMs,
     jobTimeoutMs: config.jobTimeoutMs,
     memoryStore,
+    scheduler,
+    todoStore,
+    vaults,
+    skills,
+    webSearch: config.webSearch,
     // 记忆按作用域分层：项目 > 角色 > 全局。写只写最具体那层，
     // 读从近到远第一个有值的就是答案——换项目自然看不到别的项目的约定
     remember: (ns: string, key: string, value: unknown, scope?: { role?: string; project?: string }) =>
@@ -87,6 +107,7 @@ export async function runServe(argv: string[]): Promise<void> {
       (await new ScopedMemory(memoryStore, scope ?? {}).all(ns)).map((i) => ({ key: i.key, value: i.value })),
   };
   const toolRegistry = new ToolRegistry();
+  toolRegistry.registerAll(mcpTools);
 
   const router = new Router({
     llm,
@@ -94,6 +115,9 @@ export async function runServe(argv: string[]): Promise<void> {
     longTerm: memoryStore,
     memoryStore,
     memoryExtractor,
+    todoStore,
+    scheduler,
+    skills,
     working: new InMemoryWorking(),
     workers: [1, 2, 3].map((i) => new ReActWorker(`w${i}`)),
     sessions: new FileSessionStore(path.join(stateDir, "sessions")),
@@ -109,6 +133,20 @@ export async function runServe(argv: string[]): Promise<void> {
       maxSteps: config.maxToolSteps,
     },
   });
+  scheduler.setDefaultFire((rm) => {
+    line(`⏰ [${rm.threadId}] 定时触发：${rm.text}`);
+    router.post(
+      createEvent("timer", rm.text, {
+        threadId: rm.threadId,
+        meta: { channel: "http", sender: "定时器", routine: Boolean(rm.rule) },
+        triggerId: `timer_${rm.id}_${rm.at}`,
+      }),
+    );
+  });
+  const missed = scheduler.recover();
+  if (missed.length > 0) {
+    line(`⏰ 恢复了 ${missed.length} 条离线期间错过的提醒`);
+  }
 
   const server = await startServer({
     router,
@@ -140,6 +178,7 @@ export async function runServe(argv: string[]): Promise<void> {
   line("  GET  /persona          查看 L1 核心画像与记忆分层统计");
   line("  GET  /memories         查看/混合检索个人记忆（?q=关键词&layer=...）");
   line("  POST /memories         新增或演进个人记忆，DELETE /memories/:id 擦除");
+  line("  GET  /todos | /goals | /logs | /schedules  个人事务与日程管理");
   line("");
   line("Ctrl+C 退出");
 
@@ -157,8 +196,11 @@ export async function runServe(argv: string[]): Promise<void> {
   });
 
   await server.close();
+  scheduler.stopTimers();
+  await mcpHub.closeAll();
   await memoryExtractor?.flush();
   memoryStore.close();
+  todoStore.close();
   line("");
   line("已停止。");
 }
