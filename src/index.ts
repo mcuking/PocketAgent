@@ -22,6 +22,7 @@ export * from "./vaults.js";
 export * from "./skills.js";
 export * from "./web-tools.js";
 export * from "./mcp.js";
+export * from "./proactive.js";
 export * from "./agent.js";
 export * from "./worker.js";
 export * from "./router.js";

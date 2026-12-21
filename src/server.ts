@@ -647,6 +647,69 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
         return;
       }
 
+      // ======================================================================
+      // P11：主动式管家（早间简报 / 晚间复盘 / 免打扰时段与目标心跳）
+      // ======================================================================
+
+      if (path === "/briefing" && req.method === "GET") {
+        const butler = router.getButler();
+        if (!butler) {
+          json(res, 400, { error: "当前实例未接入 ProactiveButler" });
+          return;
+        }
+        const kind = url.searchParams.get("kind") === "evening" ? "evening" : "morning";
+        const polish = url.searchParams.get("polish") === "1";
+        const briefing = await butler.generateBriefing(kind, { polish });
+        json(res, 200, { ok: true, briefing });
+        return;
+      }
+
+      if (path === "/proactive" && req.method === "GET") {
+        const butler = router.getButler();
+        if (!butler) {
+          json(res, 200, { enabled: false, deferred: [] });
+          return;
+        }
+        json(res, 200, {
+          ...butler.getStatus(),
+          deferred: butler.gate.listDeferred(),
+        });
+        return;
+      }
+
+      if (path === "/proactive" && req.method === "POST") {
+        const butler = router.getButler();
+        if (!butler) {
+          json(res, 400, { error: "当前实例未接入 ProactiveButler" });
+          return;
+        }
+        const body = JSON.parse((await readBody(req)) || "{}") as Record<string, unknown>;
+        if (body.action === "heartbeat") {
+          const notices = butler.checkGoalHeartbeats();
+          json(res, 200, { ok: true, notices });
+          return;
+        }
+        butler.configure({
+          enabled: typeof body.enabled === "boolean" ? body.enabled : undefined,
+          quietHours:
+            body.quietHours === false
+              ? false
+              : body.quietHours && typeof body.quietHours === "object"
+                ? (body.quietHours as { start: string; end: string })
+                : undefined,
+          morningBriefingTime:
+            body.morningBriefingTime === false || typeof body.morningBriefingTime === "string"
+              ? (body.morningBriefingTime as string | false)
+              : undefined,
+          eveningReviewTime:
+            body.eveningReviewTime === false || typeof body.eveningReviewTime === "string"
+              ? (body.eveningReviewTime as string | false)
+              : undefined,
+        });
+        json(res, 200, { ok: true, status: butler.getStatus() });
+        return;
+      }
+
       // 重启后重跑中断任务：无人值守时没有终端可敲 /retry，走 HTTP
       if (path === "/retry" && req.method === "POST") {
         const raw = await readBody(req);
