@@ -174,9 +174,11 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
   const { router } = opts;
   const token = opts.token?.trim();
   const sseClients = new Set<http.ServerResponse>();
+  /** 2KB 注释垫片：冲破 Cloudflare / Nginx / 运营商反代的 4KB 小包缓冲，确保 SSE 帧 0 延迟送达手机 */
+  const ssePad = `:${" ".repeat(2048)}\n`;
 
   const broadcast = (payload: unknown) => {
-    const frame = `data: ${JSON.stringify(payload)}\n\n`;
+    const frame = `data: ${JSON.stringify(payload)}\n${ssePad}\n`;
     for (const client of sseClients) client.write(frame);
   };
 
@@ -185,6 +187,9 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
   });
   const unsubReply = router.onReplyMessage((ev) => {
     broadcast({ type: "reply", threadId: ev.threadId, text: ev.text, at: ev.at });
+  });
+  const unsubActivity = router.onActivity((ev) => {
+    broadcast(ev);
   });
   const unsubApprovals = opts.approvals?.onEvent((ev) => {
     broadcast({
@@ -296,13 +301,16 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
 
       // 任务状态流
       if (path === "/events" && req.method === "GET") {
+        req.socket?.setNoDelay?.(true);
         res.writeHead(200, {
           "content-type": "text/event-stream; charset=utf-8",
-          "cache-control": "no-cache",
+          "cache-control": "no-cache, no-transform",
           connection: "keep-alive",
+          "x-accel-buffering": "no",
           "access-control-allow-origin": "*",
         });
-        res.write(`retry: 3000\n\n`);
+        res.flushHeaders?.();
+        res.write(`${ssePad}retry: 3000\n\n`);
         sseClients.add(res);
         // 心跳，别让中间代理把连接掐了
         const beat = setInterval(() => res.write(": ping\n\n"), 15_000);
@@ -356,7 +364,30 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
         const th = decodeURIComponent(sessionDetail[1]);
         json(res, 200, {
           threadId: th,
+          busy: router.isThreadBusy(th),
+          thinkingDetail: router.getThreadThinking(th) ?? null,
           messages: router.getConversation(th),
+        });
+        return;
+      }
+
+      // 聚合轻量同步接口：供公网穿透/移动网络下一次请求拿齐消息、思考进度、任务与待批卡片
+      if (path === "/sync" && req.method === "GET") {
+        const th = url.searchParams.get("thread")?.trim() || "default";
+        json(res, 200, {
+          threadId: th,
+          busy: router.isThreadBusy(th),
+          thinkingDetail: router.getThreadThinking(th) ?? null,
+          messages: router.getConversation(th),
+          tasks: router.listTasks().filter((t) => !t.hidden).map((t) => ({
+            id: t.id,
+            threadId: t.threadId,
+            goal: t.goal,
+            status: t.status,
+            modelUsed: t.modelUsed,
+            updatedAt: t.updatedAt,
+          })),
+          pendingApprovals: opts.approvals?.listPending() ?? [],
         });
         return;
       }
@@ -1016,6 +1047,7 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
       new Promise<void>((resolve) => {
         unsubscribe();
         unsubReply();
+        unsubActivity();
         unsubApprovals?.();
         for (const client of sseClients) client.end();
         sseClients.clear();

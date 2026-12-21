@@ -252,7 +252,6 @@ export async function runServe(argv: string[]): Promise<void> {
   });
 
   await server.close();
-  tunnel.stop();
   approvals.closeAll();
   butler.stop();
   scheduler.stopTimers();

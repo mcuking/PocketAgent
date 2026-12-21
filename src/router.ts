@@ -129,6 +129,12 @@ export interface CompactInfo {
 /** 任务状态变化通知（供 CLI/UI 呈现） */
 export type TaskListener = (task: Task) => void;
 export type ReplyListener = (event: { threadId: string; text: string; at: number }) => void;
+export type ActivityListener = (event: {
+  type: "thinking";
+  threadId: string;
+  busy: boolean;
+  detail?: string;
+}) => void;
 
 /** 一次拆分产生的并行任务组 */
 interface TaskGroup {
@@ -236,6 +242,9 @@ export class Router {
   private threadChain = new Map<string, Promise<void>>();
   private listeners = new Set<TaskListener>();
   private replyListeners = new Set<ReplyListener>();
+  private activityListeners = new Set<ActivityListener>();
+  private thinkingThreads = new Set<string>();
+  private thinkingDetails = new Map<string, string>();
   /** 每个前端会话的完整对话记录（兼顾 llm 常驻回复与 Worker 任务结果，供桌面/移动端切换查看） */
   private transcripts = new Map<string, ChatMessage[]>();
   private groups = new Map<string, TaskGroup>();
@@ -402,6 +411,38 @@ export class Router {
     return () => this.replyListeners.delete(listener);
   }
 
+  /** 订阅会话思考/工具活动态（供前端展示「发送中 / 正在思考 / 正在调工具」） */
+  onActivity(listener: ActivityListener): () => void {
+    this.activityListeners.add(listener);
+    return () => this.activityListeners.delete(listener);
+  }
+
+  private emitThinking(threadId: string, busy: boolean, detail?: string): void {
+    if (!threadId || threadId === "router") return;
+    if (busy) {
+      this.thinkingThreads.add(threadId);
+      if (detail) this.thinkingDetails.set(threadId, detail);
+    } else {
+      this.thinkingThreads.delete(threadId);
+      this.thinkingDetails.delete(threadId);
+    }
+    for (const fn of this.activityListeners) {
+      fn({ type: "thinking", threadId, busy, detail });
+    }
+  }
+
+  /** 指定会话当前是否有尚在处理中的推理或后台任务 */
+  isThreadBusy(threadId: string): boolean {
+    if (this.thinkingThreads.has(threadId)) return true;
+    if (this.hasActiveTask(threadId)) return true;
+    return false;
+  }
+
+  getThreadThinking(threadId: string): string | undefined {
+    if (!this.isThreadBusy(threadId)) return undefined;
+    return this.thinkingDetails.get(threadId) ?? "正在思考…";
+  }
+
   private emitReply(threadId: string, text: string): void {
     const at = Date.now();
     this.appendTranscript(threadId, { role: "assistant", content: text });
@@ -540,11 +581,13 @@ export class Router {
     // 只登记不参与判断，所以不影响准入。
     const messageId = this.inbox.record(event);
     if (event.source === "user" && event.text.trim()) {
+      const targetTh = event.threadId ?? "default";
       this.appendTranscript(event.threadId ?? "default", {
         role: "user",
         content: event.text,
         ...(event.images?.length ? { images: event.images } : {}),
       });
+      this.emitThinking(targetTh, true, "正在思考…");
     }
     // 事件带了项目就登记：同一个会话后续每一轮都沿用，不用每条消息都带
     if (event.threadId && typeof event.meta?.project === "string") {
@@ -917,9 +960,19 @@ export class Router {
         cancel: (id) => this.abortTask(id),
         onTurn: (info) => {
           this.lastTurnInfo = info;
+          for (const th of [...this.thinkingThreads]) {
+            if (!this.hasActiveTask(th) && !this.routerSession?.busy) {
+              this.emitThinking(th, false);
+            }
+          }
           this.onRouterTurn?.(info);
         },
-        onError: (err) => this.onRouterError?.(err),
+        onError: (err) => {
+          for (const th of [...this.thinkingThreads]) {
+            if (!this.hasActiveTask(th)) this.emitThinking(th, false);
+          }
+          this.onRouterError?.(err);
+        },
       });
       for (const item of this.pendingBypassed.splice(0, this.pendingBypassed.length)) {
         this.routerSession.noteBypassed(
@@ -1286,6 +1339,7 @@ export class Router {
       opts.modelTier ? { modelTier: opts.modelTier } : undefined,
     );
     this.taskOpts.set(task.id, opts);
+    if (!task.hidden) this.emitThinking(threadId, true, "正在执行任务…");
     this.pump();
     return task;
   }
@@ -1501,6 +1555,9 @@ export class Router {
     // 留痕：把原回调包一层，既不改变外部行为，又让监督者拿到事实
     const outerToolEvent = runOpts.onToolEvent;
     runOpts.onToolEvent = (event: ToolEvent) => {
+      if (event.phase === "allowed" || event.phase === "request") {
+        this.emitThinking(task.threadId, true, event.summary || `调用 ${event.tool}`);
+      }
       if (event.phase === "done" || event.phase === "error") {
         trace.push({
           kind: "tool",
@@ -1575,6 +1632,9 @@ export class Router {
       }
       // 子任务的结果先由聚合任务统一呈现，不单独惊动 Router
       else if (!task.hidden) this.notifyRouter(task);
+      if (this.mode !== "llm" && !this.hasActiveTask(task.threadId)) {
+        this.emitThinking(task.threadId, false);
+      }
       this.pump();
     }
   }
