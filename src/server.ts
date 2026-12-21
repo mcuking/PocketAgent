@@ -19,8 +19,12 @@ import type { Router } from "./router.js";
 import { isModelRole } from "./models.js";
 import type { MemoryLayer } from "./memory-store.js";
 import type { LifeDomain, TodoPriority, TodoStatus } from "./todos.js";
+import type { ApprovalAnswer, ApprovalBroker } from "./approvals.js";
+import type { ImageAttachment } from "./llm.js";
+import type { ProactiveNotification } from "./proactive.js";
 import type { Task } from "./types.js";
 import { createEvent } from "./events.js";
+import { APP_ICON_SVG, WEB_MANIFEST_JSON, renderCompanionHtml } from "./web-ui.js";
 
 export interface ServerOptions {
   router: Router;
@@ -29,6 +33,8 @@ export interface ServerOptions {
   host?: string;
   /** 访问口令；不传则不校验（只建议在本机回环地址上这么用） */
   token?: string;
+  /** 异步远程授权中心（供桌面端与手机端弹出审批卡片并回填决定） */
+  approvals?: ApprovalBroker;
   /** 投递任务时附带的执行参数（工具、权限、步数等） */
   runOptions?: Parameters<Router["planAndSubmit"]>[2];
   /** 是否把任务开始就返回的默认会话名写进响应 */
@@ -38,6 +44,8 @@ export interface ServerOptions {
 export interface ServerHandle {
   url: string;
   port: number;
+  /** 向所有在线客户端 SSE 流广播一条主动管家通知 */
+  broadcastProactive(notice: ProactiveNotification): void;
   close(): Promise<void>;
 }
 
@@ -46,19 +54,20 @@ function json(res: http.ServerResponse, status: number, body: unknown): void {
   res.writeHead(status, {
     "content-type": "application/json; charset=utf-8",
     "content-length": Buffer.byteLength(payload),
+    "access-control-allow-origin": "*",
   });
   res.end(payload);
 }
 
-/** 读取请求体，限制 1MB，防止误把大文件打进来 */
+/** 读取请求体，放宽至 10MB 以支持高清截图与手机拍照 Base64 上传 */
 function readBody(req: http.IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let size = 0;
     req.on("data", (c: Buffer) => {
       size += c.length;
-      if (size > 1_000_000) {
-        reject(new Error("请求体超过 1MB"));
+      if (size > 10_000_000) {
+        reject(new Error("请求体超过 10MB"));
         req.destroy();
         return;
       }
@@ -80,6 +89,7 @@ interface Payload {
   text: string;
   thread?: string;
   modelTier?: string;
+  images?: ImageAttachment[];
   meta?: Record<string, unknown>;
   /** 来源系统的原始消息 id：重投时它不变，幂等去重靠它 */
   triggerId?: string;
@@ -97,6 +107,16 @@ function extractPayload(raw: string, contentType: string): Payload {
     const thread =
       str(body.thread) ?? str(body.threadId) ?? str(body.channel);
     const modelTier = str(body.modelTier) ?? str(body.model);
+    const images: ImageAttachment[] = Array.isArray(body.images)
+      ? body.images
+          .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === "object"))
+          .map((x) => ({
+            url: typeof x.url === "string" ? x.url : undefined,
+            base64: typeof x.base64 === "string" ? x.base64 : undefined,
+            mediaType: typeof x.mediaType === "string" ? x.mediaType : undefined,
+          }))
+          .filter((x) => x.url || x.base64)
+      : [];
 
     const senderObj =
       body.sender && typeof body.sender === "object" ? (body.sender as Record<string, unknown>) : undefined;
@@ -119,6 +139,7 @@ function extractPayload(raw: string, contentType: string): Payload {
       text,
       thread,
       modelTier,
+      ...(images.length > 0 ? { images } : {}),
       meta: withMeta,
       triggerId,
     });
@@ -126,6 +147,9 @@ function extractPayload(raw: string, contentType: string): Payload {
     for (const key of ["text", "message", "content", "body", "title"]) {
       const v = str(body[key]);
       if (v) return pack(v);
+    }
+    if (images.length > 0) {
+      return pack("请查看并分析这张图片");
     }
     // 兼容 {issue:{title,body}} 这类嵌套
     for (const v of Object.values(body)) {
@@ -147,9 +171,22 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
   const token = opts.token?.trim();
   const sseClients = new Set<http.ServerResponse>();
 
-  const unsubscribe = router.onTaskChange((task: Task) => {
-    const frame = `data: ${JSON.stringify({ type: "task", task })}\n\n`;
+  const broadcast = (payload: unknown) => {
+    const frame = `data: ${JSON.stringify(payload)}\n\n`;
     for (const client of sseClients) client.write(frame);
+  };
+
+  const unsubscribe = router.onTaskChange((task: Task) => {
+    broadcast({ type: "task", task });
+  });
+  const unsubReply = router.onReplyMessage((ev) => {
+    broadcast({ type: "reply", threadId: ev.threadId, text: ev.text, at: ev.at });
+  });
+  const unsubApprovals = opts.approvals?.onEvent((ev) => {
+    broadcast({
+      type: ev.type === "requested" ? "approval_requested" : "approval_resolved",
+      ticket: ev.ticket,
+    });
   });
 
   const authorized = (req: http.IncomingMessage, url: URL): boolean => {
@@ -161,8 +198,39 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
 
   const server = http.createServer((req, res) => {
     void (async () => {
+      if (req.method === "OPTIONS") {
+        res.writeHead(204, {
+          "access-control-allow-origin": "*",
+          "access-control-allow-methods": "GET, POST, PATCH, DELETE, OPTIONS",
+          "access-control-allow-headers": "Content-Type, Authorization",
+        });
+        res.end();
+        return;
+      }
+
       const url = new URL(req.url ?? "/", "http://localhost");
       const path = url.pathname;
+
+      // 静态外壳页面与图标允许先加载（接口请求仍受 Bearer token 鉴权保护）
+      if ((path === "/" || path === "/index.html") && req.method === "GET") {
+        const html = renderCompanionHtml();
+        res.writeHead(200, {
+          "content-type": "text/html; charset=utf-8",
+          "content-length": Buffer.byteLength(html),
+        });
+        res.end(html);
+        return;
+      }
+      if (path === "/icon.svg" && req.method === "GET") {
+        res.writeHead(200, { "content-type": "image/svg+xml; charset=utf-8" });
+        res.end(APP_ICON_SVG);
+        return;
+      }
+      if (path === "/app.webmanifest" && req.method === "GET") {
+        res.writeHead(200, { "content-type": "application/manifest+json; charset=utf-8" });
+        res.end(WEB_MANIFEST_JSON);
+        return;
+      }
 
       if (path === "/health") {
         json(res, 200, { ok: true, threads: router.listThreads(), mode: router.getPlannerMode() });
@@ -180,6 +248,7 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
           "content-type": "text/event-stream; charset=utf-8",
           "cache-control": "no-cache",
           connection: "keep-alive",
+          "access-control-allow-origin": "*",
         });
         res.write(`retry: 3000\n\n`);
         sseClients.add(res);
@@ -215,6 +284,78 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
           threads: router.listThreads(),
           threadModels: router.listThreadModels(),
         });
+        return;
+      }
+
+      // ======================================================================
+      // P12：客户端会话同步（/sessions）、任务操控与远程审批（/approvals）
+      // ======================================================================
+
+      if (path === "/sessions" && req.method === "GET") {
+        json(res, 200, {
+          sessions: router.listSessionSummaries(),
+          threadModels: router.listThreadModels(),
+        });
+        return;
+      }
+
+      const sessionDetail = path.match(/^\/sessions\/([^/]+)$/);
+      if (sessionDetail && req.method === "GET") {
+        const th = decodeURIComponent(sessionDetail[1]);
+        json(res, 200, {
+          threadId: th,
+          messages: router.getConversation(th),
+        });
+        return;
+      }
+
+      const taskAction = path.match(/^\/tasks\/([^/]+)\/(cancel|steer)$/);
+      if (taskAction && req.method === "POST") {
+        const taskId = decodeURIComponent(taskAction[1]);
+        const act = taskAction[2];
+        if (act === "cancel") {
+          const ok = router.abortTask(taskId, "用户在客户端中止了任务");
+          json(res, ok ? 200 : 404, { ok });
+          return;
+        }
+        const body = JSON.parse((await readBody(req)) || "{}") as { note?: string };
+        const note = typeof body.note === "string" ? body.note.trim() : "";
+        if (!note) {
+          json(res, 400, { error: "需要提供 note" });
+          return;
+        }
+        const ok = router.guideTask(taskId, note) || router.steerTask(taskId, note);
+        json(res, ok ? 200 : 404, { ok });
+        return;
+      }
+
+      if (path === "/approvals" && req.method === "GET") {
+        json(res, 200, {
+          pending: opts.approvals?.listPending() ?? [],
+          recent: opts.approvals?.listRecent(15) ?? [],
+        });
+        return;
+      }
+
+      const apprMatch = path.match(/^\/approvals\/([^/]+)$/);
+      if (apprMatch && req.method === "POST") {
+        if (!opts.approvals) {
+          json(res, 400, { error: "当前实例未启用远程审批中心" });
+          return;
+        }
+        const id = decodeURIComponent(apprMatch[1]);
+        const body = JSON.parse((await readBody(req)) || "{}") as { decision?: string };
+        const d = body.decision;
+        if (d !== "allow" && d !== "always" && d !== "deny") {
+          json(res, 400, { error: "decision 必须是 allow / always / deny" });
+          return;
+        }
+        const resolved = opts.approvals.decide(id, d as ApprovalAnswer);
+        if (!resolved) {
+          json(res, 404, { error: "未找到待处理的审批单（可能已过期或已处理）" });
+          return;
+        }
+        json(res, 200, { ok: true, ticket: resolved });
         return;
       }
 
@@ -759,10 +900,14 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
         // 只回「已受理」；客户端尾随 /events 看结果。
         if (router.getMode() === "llm") {
           if (payload.modelTier) router.setThreadModel(thread, payload.modelTier);
+          if (!payload.images?.length) {
+            // 有图片时由 post() 统一记带图消息，这里不重复
+          }
           router.post(
             createEvent("user", text, {
               threadId: thread,
               triggerId: payload.triggerId,
+              images: payload.images,
               meta: payload.meta,
             }),
           );
@@ -781,6 +926,7 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
           createEvent("user", text, {
             threadId: thread,
             triggerId: payload.triggerId,
+            images: payload.images,
             meta: payload.meta,
           }),
         );
@@ -811,9 +957,14 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
   return {
     url: `http://${opts.host ?? "127.0.0.1"}:${address.port}`,
     port: address.port,
+    broadcastProactive: (notice: ProactiveNotification) => {
+      broadcast({ type: "proactive", notice });
+    },
     close: () =>
       new Promise<void>((resolve) => {
         unsubscribe();
+        unsubReply();
+        unsubApprovals?.();
         for (const client of sseClients) client.end();
         sseClients.clear();
         server.close(() => resolve());

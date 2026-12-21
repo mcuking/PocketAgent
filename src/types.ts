@@ -24,6 +24,8 @@ export interface AgentEvent {
   threadId?: string;
   /** 事件产生时间 */
   createdAt: number;
+  /** 可选的多模态图片附件（桌面截图或手机拍照直传） */
+  images?: import("./llm.js").ImageAttachment[];
   /** 附加的任意元数据 */
   meta?: Record<string, unknown>;
 }

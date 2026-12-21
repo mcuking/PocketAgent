@@ -283,12 +283,34 @@ curl -X POST localhost:4318/webhook/ci -d "构建失败了，帮我看看"
 | `GET /persona` | 查看 L1 核心画像与三层记忆统计 |
 | `GET /memories` | 查看或混合检索个人记忆（`?q=关键词&layer=...` 或 `?history=key`） |
 | `POST /memories` / `DELETE /memories/:id` | 新增/演进或彻底擦除个人记忆 |
+| `GET /todos` / `/goals` / `/logs` / `/schedules` | 个人待办、长期目标、随手记与持久化提醒 CRUD |
+| `GET /briefing` / `GET,POST /proactive` | 生成早间简报/晚间复盘、配置免打扰时段 |
+| `GET /approvals` / `POST /approvals/:id` | 远程查看与批准/拒绝挂起的敏感工具调用 |
+| `GET /sessions` / `GET /sessions/:thread` | 跨端同步多会话列表与完整消息历史 |
 | `GET /health` | 探活，不受口令限制 |
 
 两处刻意的取舍：
 
-- **无人值守默认更保守**：没有终端可以弹审批，`ask` 级工具一律落到拒绝一侧；要放行就在 `config.json` 里显式写 `allow`。
+- **远程交互审批与超时兜底**：`serve` 模式下触发 `ask` 级工具会挂起并通过 SSE 向在线的桌面端/手机端推送授权卡片（5 分钟未响应自动拒绝）；若为纯无人值守脚本可传 `--deny-ask` 立即拒绝。
 - **只做 SSE 不做 WebSocket**：这里只有服务端单向推送状态的需求，SSE 是 Node 内置能力；真需要双向再加，不为了「看起来完整」手写握手与分帧。
+
+## macOS 原生桌面端与 Android 移动端
+
+### 1. macOS 桌面端（`apps/macos`）
+
+基于原生 Swift（AppKit + WKWebView + Carbon 热键 + 系统通知）打包，无 Electron 臃肿体积，一键构建并安装到 `/Applications/PocketAgent.app`：
+
+```bash
+pnpm app:mac:install
+```
+
+- **全局呼出**：任意界面按 `⌥ + Space`（Option + Space）呼出或收起主窗口；
+- **菜单栏常驻**：点左上角关闭（或 `⌘W`）隐藏到顶部菜单栏，后台并发任务、早晚简报与定时提醒继续运行；
+- **多模态截图与原生联动**：输入框支持直接 `⌘V` 粘贴剪贴板截图，内置 `macos_calendar` 与 `macos_reminders` 可读写系统日历与提醒事项。
+
+### 2. Android 移动端（`apps/android`）
+
+使用 Android Studio 打开 `apps/android` 构建安装到手机，电脑端运行 `POCKETAGENT_TOKEN=口令 pnpm serve -- --host 0.0.0.0` 后，在局域网或 Tailscale 下填入地址即可共享同一套常驻助理内核、随时拍照上传识图并远程点击审批卡片。
 
 ## 接入多大模型与分层路由
 
