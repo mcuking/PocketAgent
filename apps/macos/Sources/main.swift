@@ -458,10 +458,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
         var env = ProcessInfo.processInfo.environment
         let extraPath = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
         env["PATH"] = "\(URL(fileURLWithPath: node).deletingLastPathComponent().path):\(extraPath)"
+        // 默认以 ~/.pocketagent 为启动目录（避开 ~/Downloads 等受 macOS TCC 弹窗阻塞的目录）
         if let ws = manifest?.workspacePath, FileManager.default.fileExists(atPath: ws) {
             proc.currentDirectoryURL = URL(fileURLWithPath: ws)
         } else {
-            proc.currentDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
+            proc.currentDirectoryURL = pocketHome
         }
         proc.environment = env
 
