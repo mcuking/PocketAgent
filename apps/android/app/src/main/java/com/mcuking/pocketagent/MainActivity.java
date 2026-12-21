@@ -3,24 +3,27 @@ package com.mcuking.pocketagent;
 import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
+import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.text.InputType;
 import android.view.Gravity;
+import android.view.View;
 import android.view.Window;
+import android.view.inputmethod.InputMethodManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
@@ -29,9 +32,11 @@ import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import java.net.HttpURLConnection;
 import java.net.URL;
@@ -44,8 +49,16 @@ public class MainActivity extends Activity {
     private static final int REQ_POST_NOTIF = 1002;
 
     private WebView webView;
+    private View setupOverlay;
+    private EditText urlInput;
+    private EditText tokInput;
+    private TextView statusHint;
+    private Button connectBtn;
+    private Button closeOverlayBtn;
+
     private ValueCallback<Uri[]> fileUploadCallback;
     private final AtomicInteger notifyIdSeq = new AtomicInteger(1000);
+    private boolean hasConnectedOnce = false;
 
     private SharedPreferences prefs() {
         return getSharedPreferences("pocketagent_prefs", Context.MODE_PRIVATE);
@@ -69,6 +82,7 @@ public class MainActivity extends Activity {
         root.setFitsSystemWindows(true);
         root.setBackgroundColor(Color.parseColor("#0B1120"));
 
+        // 1. 底层主工作区 WebView
         webView = new WebView(this);
         WebSettings ws = webView.getSettings();
         ws.setJavaScriptEnabled(true);
@@ -88,8 +102,8 @@ public class MainActivity extends Activity {
                 if (request != null && request.isForMainFrame()) {
                     String desc = error != null && error.getDescription() != null
                         ? error.getDescription().toString()
-                        : "无法连接到服务";
-                    renderConnectionError(desc);
+                        : "网络中断";
+                    showSetupPanel("页面加载中断（" + desc + "），请检查网络或更新穿透地址", true);
                 }
             }
         });
@@ -122,20 +136,18 @@ public class MainActivity extends Activity {
             )
         );
 
-        // 右下角轻量悬浮连接胶囊（随时切换 Mac 局域网 / Tailscale 地址）
+        // 2. 右下角轻量悬浮连接切换按钮
         TextView connBadge = new TextView(this);
         connBadge.setText("⚙ 连接");
         connBadge.setTextSize(12f);
         connBadge.setTextColor(Color.parseColor("#E2E8F0"));
-        int padH = dp(10);
-        int padV = dp(6);
-        connBadge.setPadding(padH, padV, padH, padV);
+        connBadge.setPadding(dp(11), dp(6), dp(11), dp(6));
         GradientDrawable pillBg = new GradientDrawable();
         pillBg.setColor(Color.parseColor("#CC1E293B"));
         pillBg.setCornerRadius(dp(99));
         pillBg.setStroke(dp(1), Color.parseColor("#334155"));
         connBadge.setBackground(pillBg);
-        connBadge.setOnClickListener(v -> promptServerConfig(false));
+        connBadge.setOnClickListener(v -> showSetupPanel("可随时修改服务地址或访问口令", false));
 
         FrameLayout.LayoutParams badgeLp = new FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -146,14 +158,328 @@ public class MainActivity extends Activity {
         badgeLp.rightMargin = dp(14);
         root.addView(connBadge, badgeLp);
 
+        // 3. 原生全屏配置面板（彻底告别弹窗消失后旧网页残留的假死体验）
+        setupOverlay = buildNativeSetupOverlay();
+        root.addView(
+            setupOverlay,
+            new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        );
+
         setContentView(root);
 
         String savedUrl = prefs().getString("server_url", "");
-        if (savedUrl == null || savedUrl.trim().isEmpty()) {
-            renderConnectionError("首次使用请配置你电脑上的 PocketAgent 地址");
-            promptServerConfig(true);
+        String savedTok = prefs().getString("server_token", "");
+        if (savedUrl != null && !savedUrl.trim().isEmpty()) {
+            urlInput.setText(savedUrl);
+            tokInput.setText(savedTok != null ? savedTok : "");
+            attemptConnect(savedUrl, savedTok != null ? savedTok : "");
         } else {
-            loadPocketServer();
+            showSetupPanel("请填入 Mac 端『⚡ 模型与连接』显示的公网 https 地址（或局域网地址）与口令", false);
+        }
+    }
+
+    private View buildNativeSetupOverlay() {
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.setBackgroundColor(Color.parseColor("#0B1120"));
+
+        LinearLayout outer = new LinearLayout(this);
+        outer.setOrientation(LinearLayout.VERTICAL);
+        outer.setGravity(Gravity.CENTER);
+        outer.setPadding(dp(24), dp(32), dp(24), dp(32));
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(22), dp(24), dp(22), dp(22));
+        GradientDrawable cardBg = new GradientDrawable();
+        cardBg.setColor(Color.parseColor("#111827"));
+        cardBg.setCornerRadius(dp(18));
+        cardBg.setStroke(dp(1), Color.parseColor("#263349"));
+        card.setBackground(cardBg);
+
+        TextView title = new TextView(this);
+        title.setText("连接你的 PocketAgent");
+        title.setTextColor(Color.parseColor("#F8FAFC"));
+        title.setTextSize(19f);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        card.addView(title);
+
+        statusHint = new TextView(this);
+        statusHint.setTextColor(Color.parseColor("#94A3B8"));
+        statusHint.setTextSize(13f);
+        statusHint.setPadding(0, dp(8), 0, dp(16));
+        card.addView(statusHint);
+
+        // 一键从剪贴板智能粘贴（支持把整段含地址与口令的文本或 ?token= 链接一次性粘进来）
+        Button pasteBtn = new Button(this);
+        pasteBtn.setText("📋 从剪贴板智能粘贴地址与口令");
+        pasteBtn.setAllCaps(false);
+        pasteBtn.setTextSize(13f);
+        pasteBtn.setTextColor(Color.parseColor("#2DD4BF"));
+        GradientDrawable pasteBg = new GradientDrawable();
+        pasteBg.setColor(Color.parseColor("#1A2DD4BF"));
+        pasteBg.setCornerRadius(dp(10));
+        pasteBg.setStroke(dp(1), Color.parseColor("#2DD4BF"));
+        pasteBtn.setBackground(pasteBg);
+        pasteBtn.setOnClickListener(v -> smartPasteFromClipboard());
+        LinearLayout.LayoutParams pasteLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            dp(42)
+        );
+        pasteLp.bottomMargin = dp(16);
+        card.addView(pasteBtn, pasteLp);
+
+        TextView urlLabel = new TextView(this);
+        urlLabel.setText("服务地址（推荐填 https://...trycloudflare.com 穿透地址）");
+        urlLabel.setTextColor(Color.parseColor("#CBD5E1"));
+        urlLabel.setTextSize(12.5f);
+        card.addView(urlLabel);
+
+        urlInput = styleInput("https://xxxx.trycloudflare.com");
+        urlInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        LinearLayout.LayoutParams inLp1 = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        inLp1.topMargin = dp(6);
+        inLp1.bottomMargin = dp(14);
+        card.addView(urlInput, inLp1);
+
+        TextView tokLabel = new TextView(this);
+        tokLabel.setText("访问口令（Bearer Token）");
+        tokLabel.setTextColor(Color.parseColor("#CBD5E1"));
+        tokLabel.setTextSize(12.5f);
+        card.addView(tokLabel);
+
+        tokInput = styleInput("pa_...");
+        tokInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
+        LinearLayout.LayoutParams inLp2 = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        inLp2.topMargin = dp(6);
+        inLp2.bottomMargin = dp(20);
+        card.addView(tokInput, inLp2);
+
+        connectBtn = new Button(this);
+        connectBtn.setText("保存并连接");
+        connectBtn.setAllCaps(false);
+        connectBtn.setTextSize(15f);
+        connectBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        connectBtn.setTextColor(Color.parseColor("#082F2C"));
+        GradientDrawable btnBg = new GradientDrawable();
+        btnBg.setColor(Color.parseColor("#2DD4BF"));
+        btnBg.setCornerRadius(dp(12));
+        connectBtn.setBackground(btnBg);
+        connectBtn.setOnClickListener(v -> {
+            hideKeyboard();
+            parseCombinedInputIfNeeded();
+            String u = urlInput.getText().toString();
+            String t = tokInput.getText().toString();
+            attemptConnect(u, t);
+        });
+        card.addView(
+            connectBtn,
+            new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(46))
+        );
+
+        closeOverlayBtn = new Button(this);
+        closeOverlayBtn.setText("返回当前页面");
+        closeOverlayBtn.setAllCaps(false);
+        closeOverlayBtn.setTextSize(13f);
+        closeOverlayBtn.setTextColor(Color.parseColor("#94A3B8"));
+        closeOverlayBtn.setBackgroundColor(Color.TRANSPARENT);
+        closeOverlayBtn.setVisibility(View.GONE);
+        closeOverlayBtn.setOnClickListener(v -> setupOverlay.setVisibility(View.GONE));
+        LinearLayout.LayoutParams closeLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            dp(40)
+        );
+        closeLp.topMargin = dp(8);
+        card.addView(closeOverlayBtn, closeLp);
+
+        outer.addView(
+            card,
+            new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        );
+        scroll.addView(outer);
+        return scroll;
+    }
+
+    private EditText styleInput(String hint) {
+        EditText et = new EditText(this);
+        et.setHint(hint);
+        et.setHintTextColor(Color.parseColor("#64748B"));
+        et.setTextColor(Color.parseColor("#F8FAFC"));
+        et.setTextSize(14f);
+        et.setSingleLine(true);
+        et.setPadding(dp(12), dp(11), dp(12), dp(11));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.parseColor("#1E293B"));
+        bg.setCornerRadius(dp(10));
+        bg.setStroke(dp(1), Color.parseColor("#334155"));
+        et.setBackground(bg);
+        return et;
+    }
+
+    private void smartPasteFromClipboard() {
+        ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+        if (cm == null || !cm.hasPrimaryClip() || cm.getPrimaryClip() == null || cm.getPrimaryClip().getItemCount() == 0) {
+            showSetupPanel("剪贴板为空，请先复制连接链接或地址", true);
+            return;
+        }
+        CharSequence cs = cm.getPrimaryClip().getItemAt(0).coerceToText(this);
+        String text = cs != null ? cs.toString().trim() : "";
+        if (text.isEmpty()) {
+            showSetupPanel("剪贴板中没有文本内容", true);
+            return;
+        }
+        applySmartText(text);
+        showSetupPanel("已从剪贴板填入，点击下方「保存并连接」即可", false);
+    }
+
+    private void parseCombinedInputIfNeeded() {
+        String raw = urlInput.getText().toString().trim();
+        if (raw.contains("?token=") || raw.contains("\n") || raw.contains("口令")) {
+            applySmartText(raw);
+        }
+    }
+
+    private void applySmartText(String text) {
+        // 提取 URL（支持 https://xxx/?token=pa_xxx 或多行文本）
+        java.util.regex.Matcher urlMatcher = java.util.regex.Pattern
+            .compile("(https?://[^\\s\"'<>]+)")
+            .matcher(text);
+        if (urlMatcher.find()) {
+            String fullUrl = urlMatcher.group(1);
+            try {
+                Uri uri = Uri.parse(fullUrl);
+                String qTok = uri.getQueryParameter("token");
+                if (qTok != null && !qTok.isEmpty()) {
+                    tokInput.setText(qTok);
+                }
+                String cleanBase = uri.getScheme() + "://" + uri.getAuthority();
+                urlInput.setText(cleanBase);
+            } catch (Exception ignored) {
+                urlInput.setText(fullUrl);
+            }
+        } else {
+            urlInput.setText(normalizeServerUrl(text));
+        }
+
+        java.util.regex.Matcher tokMatcher = java.util.regex.Pattern
+            .compile("(pa_[a-zA-Z0-9_-]{6,})")
+            .matcher(text);
+        if (tokMatcher.find()) {
+            tokInput.setText(tokMatcher.group(1));
+        }
+    }
+
+    private String normalizeServerUrl(String raw) {
+        if (raw == null) return "";
+        String s = raw.trim().replaceAll("^地址[:：]\\s*", "").trim();
+        if (s.isEmpty()) return "";
+        if (!s.startsWith("http://") && !s.startsWith("https://")) {
+            if (s.contains(".trycloudflare.com") || s.contains(".ngrok") || (!s.matches("^[0-9.]+(:\\d+)?$") && !s.contains(":"))) {
+                s = "https://" + s;
+            } else {
+                s = "http://" + s;
+            }
+        }
+        try {
+            Uri u = Uri.parse(s);
+            if (u.getScheme() != null && u.getAuthority() != null) {
+                return u.getScheme() + "://" + u.getAuthority();
+            }
+        } catch (Exception ignored) {}
+        return s.replaceAll("/+$", "");
+    }
+
+    private void showSetupPanel(String message, boolean isError) {
+        setupOverlay.setVisibility(View.VISIBLE);
+        statusHint.setText(message);
+        statusHint.setTextColor(Color.parseColor(isError ? "#F59E0B" : "#94A3B8"));
+        connectBtn.setEnabled(true);
+        connectBtn.setText("保存并连接");
+        closeOverlayBtn.setVisibility(hasConnectedOnce ? View.VISIBLE : View.GONE);
+    }
+
+    private void attemptConnect(String rawUrl, String rawTok) {
+        final String base = normalizeServerUrl(rawUrl);
+        final String tok = rawTok == null ? "" : rawTok.trim().replaceAll("^口令[:：]\\s*", "").trim();
+
+        if (base.isEmpty()) {
+            showSetupPanel("请先填写服务地址（如 https://xxxx.trycloudflare.com）", true);
+            return;
+        }
+
+        urlInput.setText(base);
+        tokInput.setText(tok);
+        prefs().edit()
+            .putString("server_url", base)
+            .putString("server_token", tok)
+            .apply();
+
+        setupOverlay.setVisibility(View.VISIBLE);
+        connectBtn.setEnabled(false);
+        connectBtn.setText("正在连接校验…");
+        statusHint.setTextColor(Color.parseColor("#2DD4BF"));
+        statusHint.setText("正在连接 " + base + " …");
+
+        new Thread(() -> {
+            HttpURLConnection conn = null;
+            try {
+                URL checkUrl = new URL(base + "/connection");
+                conn = (HttpURLConnection) checkUrl.openConnection();
+                conn.setInstanceFollowRedirects(true);
+                conn.setRequestMethod("GET");
+                conn.setConnectTimeout(7000);
+                conn.setReadTimeout(7000);
+                if (!tok.isEmpty()) {
+                    conn.setRequestProperty("Authorization", "Bearer " + tok);
+                }
+                final int code = conn.getResponseCode();
+                if (code == 401) {
+                    runOnUiThread(() -> showSetupPanel("❌ 已连上服务器，但访问口令（Token）不匹配，请核对口令", true));
+                    return;
+                }
+                if (code >= 200 && code < 400) {
+                    final String target = !tok.isEmpty() ? base + "/?token=" + Uri.encode(tok) : base + "/";
+                    runOnUiThread(() -> {
+                        hasConnectedOnce = true;
+                        connectBtn.setEnabled(true);
+                        connectBtn.setText("保存并连接");
+                        setupOverlay.setVisibility(View.GONE);
+                        webView.loadUrl(target);
+                    });
+                    return;
+                }
+                runOnUiThread(() -> showSetupPanel("❌ 服务器返回异常状态 HTTP " + code, true));
+            } catch (Exception e) {
+                final String reason = e.getClass().getSimpleName()
+                    + (e.getMessage() != null ? " (" + e.getMessage() + ")" : "");
+                runOnUiThread(() -> showSetupPanel(
+                    "❌ 无法连上 " + base + "\n原因：" + reason
+                    + "\n\n公司 Wi-Fi 通常禁止手机直连电脑内网 IP（10.x.x.x），请改填 Mac 端『⚡ 模型与连接』顶部的 https://...trycloudflare.com 公网穿透地址。",
+                    true
+                ));
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        }).start();
+    }
+
+    private void hideKeyboard() {
+        View v = getCurrentFocus();
+        if (v != null) {
+            InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+            if (imm != null) imm.hideSoftInputFromWindow(v.getWindowToken(), 0);
         }
     }
 
@@ -192,157 +518,15 @@ public class MainActivity extends Activity {
     @Override
     @SuppressWarnings("deprecation")
     public void onBackPressed() {
+        if (setupOverlay != null && setupOverlay.getVisibility() == View.VISIBLE && hasConnectedOnce) {
+            setupOverlay.setVisibility(View.GONE);
+            return;
+        }
         if (webView != null && webView.canGoBack()) {
             webView.goBack();
         } else {
             moveTaskToBack(true);
         }
-    }
-
-    /** 自动修正常见手输格式：漏写 http(s)://、多余空格或末尾斜杠 */
-    private String normalizeServerUrl(String raw) {
-        if (raw == null) return "";
-        String s = raw.trim().replaceAll("^地址[:：]\\s*", "").trim();
-        if (s.isEmpty()) return "";
-        if (!s.startsWith("http://") && !s.startsWith("https://")) {
-            if (s.contains(".trycloudflare.com") || s.contains(".ngrok") || (!s.matches("^[0-9.]+(:\\d+)?$") && !s.contains(":"))) {
-                s = "https://" + s;
-            } else {
-                s = "http://" + s;
-            }
-        }
-        return s.replaceAll("/+$", "");
-    }
-
-    private void loadPocketServer() {
-        final String base = normalizeServerUrl(prefs().getString("server_url", ""));
-        final String rawTok = prefs().getString("server_token", "");
-        final String tok = rawTok == null ? "" : rawTok.trim().replaceAll("^口令[:：]\\s*", "").trim();
-        if (base.isEmpty()) {
-            renderConnectionError("地址为空，请先填写服务器地址");
-            return;
-        }
-
-        // 立即切换为加载中界面，避免 WebView 在 TCP 握手期间一直停留在旧提示页让人误以为没点上
-        renderConnecting(base);
-
-        new Thread(() -> {
-            HttpURLConnection conn = null;
-            try {
-                URL checkUrl = new URL(base + "/connection");
-                conn = (HttpURLConnection) checkUrl.openConnection();
-                conn.setRequestMethod("GET");
-                conn.setConnectTimeout(5000);
-                conn.setReadTimeout(5000);
-                if (!tok.isEmpty()) {
-                    conn.setRequestProperty("Authorization", "Bearer " + tok);
-                }
-                int code = conn.getResponseCode();
-                if (code == 401) {
-                    runOnUiThread(() -> renderConnectionError("网络已连通，但访问口令（Token）不正确，请重新核对口令"));
-                    return;
-                }
-                if (code >= 200 && code < 400) {
-                    final String full = !tok.isEmpty() ? base + "/?token=" + Uri.encode(tok) : base + "/";
-                    runOnUiThread(() -> webView.loadUrl(full));
-                    return;
-                }
-                final int badCode = code;
-                runOnUiThread(() -> renderConnectionError("服务器返回异常状态码 HTTP " + badCode));
-            } catch (Exception e) {
-                final String errName = e.getClass().getSimpleName() + (e.getMessage() != null ? ": " + e.getMessage() : "");
-                runOnUiThread(() -> renderConnectionError(
-                    "无法连通该地址（" + errName + "）。若你在公司 Wi-Fi（存在设备互访隔离）或使用 5G 流量，请在 Mac 端『⚡ 模型与连接』点击开启『公网 HTTPS 穿透』并填入生成的 https 地址。"
-                ));
-            } finally {
-                if (conn != null) conn.disconnect();
-            }
-        }).start();
-    }
-
-    private void renderConnecting(String base) {
-        String html = "<!doctype html><html><head><meta charset='utf-8'>"
-            + "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-            + "<style>body{margin:0;height:100vh;display:flex;flex-direction:column;align-items:center;"
-            + "justify-content:center;background:#0b1120;color:#f1f5f9;font-family:sans-serif;gap:14px;padding:24px;text-align:center}"
-            + ".spin{width:30px;height:30px;border:3px solid rgba(45,212,191,.25);border-top-color:#2dd4bf;"
-            + "border-radius:50%;animation:s .8s linear infinite}@keyframes s{to{transform:rotate(360deg)}}"
-            + ".sub{color:#94a3b8;font-size:13px;word-break:break-all}</style></head>"
-            + "<body><div class='spin'></div><div>正在连接 PocketAgent…</div>"
-            + "<div class='sub'>" + escape(base) + "</div></body></html>";
-        webView.loadDataWithBaseURL(null, html, "text/html", "utf-8", null);
-    }
-
-    private void renderConnectionError(String reason) {
-        String current = prefs().getString("server_url", "尚未配置");
-        if (current == null || current.trim().isEmpty()) current = "尚未配置";
-        String html = "<!doctype html><html><head><meta charset='utf-8'>"
-            + "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-            + "<style>body{margin:0;height:100vh;display:flex;flex-direction:column;align-items:center;"
-            + "justify-content:center;background:#0b1120;color:#f1f5f9;font-family:sans-serif;"
-            + "padding:26px;text-align:center;box-sizing:border-box}"
-            + "h3{margin:0 0 8px;font-size:18px}"
-            + ".sub{color:#94a3b8;font-size:13.5px;line-height:1.65;max-width:340px}"
-            + "code{background:#1e293b;padding:2px 6px;border-radius:5px;color:#2dd4bf}"
-            + "button{margin-top:18px;padding:11px 22px;border-radius:11px;border:none;"
-            + "background:#2dd4bf;color:#082f2c;font-weight:700;font-size:14px}</style></head>"
-            + "<body><h3>连接 PocketAgent</h3>"
-            + "<div class='sub'>当前地址：" + escape(current) + "<br/>状态：" + escape(reason)
-            + "<br/><br/>提示：在 Mac 端打开 PocketAgent → 左侧<code>⚡ 模型与连接</code>可查看公网穿透地址与口令。</div>"
-            + "<button onclick='PocketAndroid.openConfig()'>配置地址与口令</button></body></html>";
-        webView.loadDataWithBaseURL(null, html, "text/html", "utf-8", null);
-    }
-
-    private String escape(String s) {
-        if (s == null) return "";
-        return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
-    }
-
-    private void promptServerConfig(boolean force) {
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(22), dp(14), dp(22), dp(6));
-
-        TextView l1 = new TextView(this);
-        l1.setText("服务地址（Mac 局域网 IP 或 Tailscale 地址）");
-        l1.setTextSize(12.5f);
-        box.addView(l1);
-
-        EditText urlInput = new EditText(this);
-        urlInput.setHint("http://192.168.1.x:4318");
-        urlInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        urlInput.setText(prefs().getString("server_url", "http://192.168.1.10:4318"));
-        box.addView(urlInput);
-
-        TextView l2 = new TextView(this);
-        l2.setText("访问口令（Bearer Token，没有可留空）");
-        l2.setTextSize(12.5f);
-        l2.setPadding(0, dp(10), 0, 0);
-        box.addView(l2);
-
-        EditText tokInput = new EditText(this);
-        tokInput.setHint("pa_...");
-        tokInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
-        tokInput.setText(prefs().getString("server_token", ""));
-        box.addView(tokInput);
-
-        AlertDialog.Builder builder = new AlertDialog.Builder(this)
-            .setTitle("连接 PocketAgent")
-            .setView(box)
-            .setCancelable(!force)
-            .setPositiveButton("保存并连接", (d, w) -> {
-                String url = normalizeServerUrl(urlInput.getText().toString());
-                String tok = tokInput.getText().toString().trim();
-                prefs().edit()
-                    .putString("server_url", url)
-                    .putString("server_token", tok)
-                    .apply();
-                loadPocketServer();
-            });
-        if (!force) {
-            builder.setNegativeButton("取消", null);
-        }
-        builder.show();
     }
 
     private void ensureNotificationChannel() {
@@ -393,7 +577,7 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public void openConfig() {
-            runOnUiThread(() -> promptServerConfig(false));
+            runOnUiThread(() -> showSetupPanel("修改服务连接地址或口令", false));
         }
     }
 }
