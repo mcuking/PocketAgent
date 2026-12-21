@@ -1021,7 +1021,8 @@ async function refreshConnInfoUI() {
       ? '<div style="margin:8px 0;padding:10px 12px;border-radius:10px;background:var(--accent-soft)">' +
           '<div><strong>🌐 公网穿透地址（推荐！穿墙 / 公司 Wi-Fi / 5G 流量均可直连）：</strong></div>' +
           '<div style="margin-top:4px"><code>' + escapeHtml(tun.publicUrl) + '</code> ' +
-          '<button class="icon-btn" onclick="navigator.clipboard.writeText(\\'' + escapeHtml(tun.publicUrl) + '\\')">复制公网地址</button> ' +
+          '<button class="icon-btn" onclick="navigator.clipboard.writeText(\\'' + escapeHtml(tun.publicUrl + (info.token ? '/?token=' + info.token : '')) + '\\')">📋 一键复制完整链接(含口令)</button> ' +
+          '<button class="icon-btn" onclick="navigator.clipboard.writeText(\\'' + escapeHtml(tun.publicUrl) + '\\')">仅复制地址</button> ' +
           '<button class="icon-btn" onclick="toggleTunnelUI(false)">关闭穿透</button></div>' +
         '</div>'
       : (tun.available
