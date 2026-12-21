@@ -1016,8 +1016,20 @@ async function refreshConnInfoUI() {
     tag.textContent = info.lanListening ? '局域网监听已开启 (0.0.0.0:' + info.port + ')' : '仅本机回环 (' + info.bindHost + ':' + info.port + ')';
     const urls = (info.lanUrls && info.lanUrls.length) ? info.lanUrls : ['http://127.0.0.1:' + info.port];
     const tok = info.token || '（当前未设口令，留空即可）';
+    const tun = info.tunnel || {};
+    const tunHtml = tun.publicUrl
+      ? '<div style="margin:8px 0;padding:10px 12px;border-radius:10px;background:var(--accent-soft)">' +
+          '<div><strong>🌐 公网穿透地址（推荐！穿墙 / 公司 Wi-Fi / 5G 流量均可直连）：</strong></div>' +
+          '<div style="margin-top:4px"><code>' + escapeHtml(tun.publicUrl) + '</code> ' +
+          '<button class="icon-btn" onclick="navigator.clipboard.writeText(\\'' + escapeHtml(tun.publicUrl) + '\\')">复制公网地址</button> ' +
+          '<button class="icon-btn" onclick="toggleTunnelUI(false)">关闭穿透</button></div>' +
+        '</div>'
+      : (tun.available
+          ? '<div style="margin:8px 0"><button class="btn primary" onclick="toggleTunnelUI(true)">🌐 一键开启公网 HTTPS 穿透（绕过公司 Wi-Fi 隔离与 5G 限制）</button></div>'
+          : '');
     box.innerHTML =
-      '<div><strong>服务地址（同一 Wi-Fi 或 Tailscale 下填入手机 App）：</strong></div>' +
+      tunHtml +
+      '<div style="margin-top:6px"><strong>局域网地址（家庭同一路由器 Wi-Fi 下可用）：</strong></div>' +
       urls.map((u) => '<div style="margin:4px 0"><code>' + escapeHtml(u) + '</code> <button class="icon-btn" onclick="navigator.clipboard.writeText(\\'' + escapeHtml(u) + '\\')">复制地址</button></div>').join('') +
       '<div style="margin-top:10px"><strong>访问口令（Bearer Token）：</strong> <code>' + escapeHtml(tok) + '</code> ' +
       (info.token ? '<button class="icon-btn" onclick="navigator.clipboard.writeText(\\'' + escapeHtml(info.token) + '\\')">复制口令</button>' : '') +
@@ -1025,6 +1037,18 @@ async function refreshConnInfoUI() {
       (!info.lanListening ? '<div style="color:var(--warn);font-size:12px;margin-top:8px">提示：当前服务仅监听本机 127.0.0.1，点击 Mac 顶部菜单栏 ✨ 图标 →「📱 手机局域网连接」即可切换为局域网可访问。</div>' : '');
   } catch (e) {
     box.textContent = '无法读取连接信息（请确认底部访问口令填写正确）：' + e.message;
+  }
+}
+
+async function toggleTunnelUI(enable) {
+  const box = document.getElementById('connInfoBox');
+  if (enable) box.innerHTML = '正在建立加密公网穿透隧道，约需 3~5 秒…';
+  try {
+    await api('/connection/tunnel', { method: 'POST', body: JSON.stringify({ enabled: enable }) });
+    await refreshConnInfoUI();
+  } catch (e) {
+    alert('操作失败：' + e.message);
+    await refreshConnInfoUI();
   }
 }
 

@@ -23,6 +23,7 @@ import type { LifeDomain, TodoPriority, TodoStatus } from "./todos.js";
 import type { ApprovalAnswer, ApprovalBroker } from "./approvals.js";
 import type { ImageAttachment } from "./llm.js";
 import type { ProactiveNotification } from "./proactive.js";
+import type { QuickTunnelManager } from "./tunnel.js";
 import type { Task } from "./types.js";
 import { createEvent } from "./events.js";
 import { APP_ICON_SVG, WEB_MANIFEST_JSON, renderCompanionHtml } from "./web-ui.js";
@@ -36,6 +37,8 @@ export interface ServerOptions {
   token?: string;
   /** 异步远程授权中心（供桌面端与手机端弹出审批卡片并回填决定） */
   approvals?: ApprovalBroker;
+  /** 可选公网安全穿透管理器（解决公司 Wi-Fi 隔离与 5G 外网连接） */
+  tunnel?: QuickTunnelManager;
   /** 投递任务时附带的执行参数（工具、权限、步数等） */
   runOptions?: Parameters<Router["planAndSubmit"]>[2];
   /** 是否把任务开始就返回的默认会话名写进响应 */
@@ -262,7 +265,32 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
           lanListening: bindHost === "0.0.0.0" || bindHost === "::",
           lanUrls,
           token: token ?? "",
+          tunnel: opts.tunnel
+            ? opts.tunnel.getStatus()
+            : { available: false, running: false, publicUrl: null, error: null },
         });
+        return;
+      }
+
+      if (path === "/connection/tunnel" && req.method === "POST") {
+        if (!opts.tunnel) {
+          json(res, 400, { error: "当前实例未接入 QuickTunnelManager" });
+          return;
+        }
+        const addr = server.address() as AddressInfo | null;
+        const actualPort = addr?.port ?? opts.port ?? 4318;
+        const body = JSON.parse((await readBody(req)) || "{}") as { enabled?: boolean };
+        if (body.enabled === false) {
+          opts.tunnel.stop();
+          json(res, 200, { ok: true, tunnel: opts.tunnel.getStatus() });
+          return;
+        }
+        try {
+          const publicUrl = await opts.tunnel.start(actualPort);
+          json(res, 200, { ok: true, publicUrl, tunnel: opts.tunnel.getStatus() });
+        } catch (err) {
+          json(res, 500, { error: err instanceof Error ? err.message : String(err) });
+        }
         return;
       }
 

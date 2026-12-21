@@ -23,6 +23,7 @@ import {
   McpHub,
   ProactiveButler,
   ApprovalBroker,
+  QuickTunnelManager,
   createEvent,
   FileSessionStore,
   FileTaskStore,
@@ -100,6 +101,7 @@ export async function runServe(argv: string[]): Promise<void> {
   // 默认启用远程异步审批票据（供 macOS 桌面端 / Android 端点击放行，5 分钟未响应自动拒绝）；
   // 纯无人脚本若传 --deny-ask 则直接拒绝一切 ask 工具。
   const approvals = new ApprovalBroker();
+  const tunnel = new QuickTunnelManager();
   const mergedPerms = { ...mcpHub.defaultPermissions(), ...config.permissions };
   const permissions = new PermissionManager(
     mergedPerms,
@@ -192,6 +194,7 @@ export async function runServe(argv: string[]): Promise<void> {
     host,
     token,
     approvals,
+    tunnel,
     defaultThread: "default",
     runOptions: {
       registry: toolRegistry,
@@ -204,6 +207,14 @@ export async function runServe(argv: string[]): Promise<void> {
 
   line(`PocketAgent 服务已启动：${server.url}`);
   line(`Web / 桌面伴侣页：${server.url}${token ? `/?token=${token}` : "/"}`);
+  if (process.env.POCKETAGENT_TUNNEL === "1" || argv.includes("--tunnel")) {
+    try {
+      const pubUrl = await tunnel.start(server.port);
+      line(`🌐 公网穿透已就绪（5G/跨网可用）：${pubUrl}`);
+    } catch (err) {
+      line(`⚠ 公网穿透启动失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
   line(`模型：${label}`);
   line(`分发：${config.router === "llm" ? "常驻模型调度（router 会话）" : "程序分发（不调模型）"}`);
   line(`工作区：${config.workspace}`);
@@ -241,6 +252,7 @@ export async function runServe(argv: string[]): Promise<void> {
   });
 
   await server.close();
+  tunnel.stop();
   approvals.closeAll();
   butler.stop();
   scheduler.stopTimers();
