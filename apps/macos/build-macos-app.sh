@@ -6,7 +6,7 @@ set -euo pipefail
 #   bash apps/macos/build-macos-app.sh             # 编译产出压缩包 dist/PocketAgent-macos.zip（不留散装 .app 防启动台重影）
 #   bash apps/macos/build-macos-app.sh --install   # 编译并直接安装到 /Applications/PocketAgent.app
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+ROOT_DIR="$(node -e 'console.log(require("path").resolve(process.argv[1], "../../.."))' "${BASH_SOURCE[0]}")"
 APP_NAME="PocketAgent"
 LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 
@@ -26,7 +26,7 @@ if [[ -d "${ROOT_DIR}/dist/${APP_NAME}.app" ]]; then
 fi
 
 echo "▸ [1/5] 编译 PocketAgent TypeScript 核心与共享前端…"
-(cd "${ROOT_DIR}" && pnpm build)
+"${ROOT_DIR}/node_modules/.bin/tsc" -p "${ROOT_DIR}/tsconfig.json"
 
 NODE_REAL="$(node -e 'const fs = require("fs"); console.log(fs.realpathSync(process.execPath));')"
 echo "▸ 解析到持久化 Node.js 路径：${NODE_REAL}"
@@ -54,14 +54,12 @@ rm -rf "${BACKEND_DIR}/dist/${APP_NAME}.app"
 cp "${ROOT_DIR}/package.json" "${BACKEND_DIR}/package.json"
 # zod 是唯一的轻量运行时依赖，直接实拷贝进去使 .app 脱离仓库也能独立运行
 mkdir -p "${BACKEND_DIR}/node_modules"
-ZOD_REAL="$(node -e 'const fs = require("fs"); const p = require("path"); console.log(p.dirname(fs.realpathSync(require.resolve("zod/package.json"))));')"
+ZOD_REAL="$(node -e 'const fs = require("fs"); const p = require("path"); console.log(p.dirname(fs.realpathSync(require.resolve("zod/package.json", { paths: [process.argv[1]] }))));' "${ROOT_DIR}")"
 cp -R "${ZOD_REAL}" "${BACKEND_DIR}/node_modules/zod"
 
 cat > "${RES_DIR}/runtime.json" <<EOF
 {
   "nodePath": "${NODE_REAL}",
-  "cliPath": "${ROOT_DIR}/dist/cli.js",
-  "workspacePath": "${ROOT_DIR}",
   "port": 4318
 }
 EOF
