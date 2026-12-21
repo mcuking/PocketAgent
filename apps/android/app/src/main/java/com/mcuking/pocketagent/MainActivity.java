@@ -33,6 +33,8 @@ import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class MainActivity extends Activity {
@@ -197,18 +199,83 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** 自动修正常见手输格式：漏写 http(s)://、多余空格或末尾斜杠 */
+    private String normalizeServerUrl(String raw) {
+        if (raw == null) return "";
+        String s = raw.trim().replaceAll("^地址[:：]\\s*", "").trim();
+        if (s.isEmpty()) return "";
+        if (!s.startsWith("http://") && !s.startsWith("https://")) {
+            if (s.contains(".trycloudflare.com") || s.contains(".ngrok") || (!s.matches("^[0-9.]+(:\\d+)?$") && !s.contains(":"))) {
+                s = "https://" + s;
+            } else {
+                s = "http://" + s;
+            }
+        }
+        return s.replaceAll("/+$", "");
+    }
+
     private void loadPocketServer() {
-        String rawUrl = prefs().getString("server_url", "");
-        String token = prefs().getString("server_token", "");
-        if (rawUrl == null || rawUrl.trim().isEmpty()) return;
-        String base = rawUrl.trim().replaceAll("/+$", "");
-        String tok = token == null ? "" : token.trim();
-        String full = !tok.isEmpty() ? base + "/?token=" + Uri.encode(tok) : base + "/";
-        webView.loadUrl(full);
+        final String base = normalizeServerUrl(prefs().getString("server_url", ""));
+        final String rawTok = prefs().getString("server_token", "");
+        final String tok = rawTok == null ? "" : rawTok.trim().replaceAll("^口令[:：]\\s*", "").trim();
+        if (base.isEmpty()) {
+            renderConnectionError("地址为空，请先填写服务器地址");
+            return;
+        }
+
+        // 立即切换为加载中界面，避免 WebView 在 TCP 握手期间一直停留在旧提示页让人误以为没点上
+        renderConnecting(base);
+
+        new Thread(() -> {
+            HttpURLConnection conn = null;
+            try {
+                URL checkUrl = new URL(base + "/connection");
+                conn = (HttpURLConnection) checkUrl.openConnection();
+                conn.setRequestMethod("GET");
+                conn.setConnectTimeout(5000);
+                conn.setReadTimeout(5000);
+                if (!tok.isEmpty()) {
+                    conn.setRequestProperty("Authorization", "Bearer " + tok);
+                }
+                int code = conn.getResponseCode();
+                if (code == 401) {
+                    runOnUiThread(() -> renderConnectionError("网络已连通，但访问口令（Token）不正确，请重新核对口令"));
+                    return;
+                }
+                if (code >= 200 && code < 400) {
+                    final String full = !tok.isEmpty() ? base + "/?token=" + Uri.encode(tok) : base + "/";
+                    runOnUiThread(() -> webView.loadUrl(full));
+                    return;
+                }
+                final int badCode = code;
+                runOnUiThread(() -> renderConnectionError("服务器返回异常状态码 HTTP " + badCode));
+            } catch (Exception e) {
+                final String errName = e.getClass().getSimpleName() + (e.getMessage() != null ? ": " + e.getMessage() : "");
+                runOnUiThread(() -> renderConnectionError(
+                    "无法连通该地址（" + errName + "）。若你在公司 Wi-Fi（存在设备互访隔离）或使用 5G 流量，请在 Mac 端『⚡ 模型与连接』点击开启『公网 HTTPS 穿透』并填入生成的 https 地址。"
+                ));
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        }).start();
+    }
+
+    private void renderConnecting(String base) {
+        String html = "<!doctype html><html><head><meta charset='utf-8'>"
+            + "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+            + "<style>body{margin:0;height:100vh;display:flex;flex-direction:column;align-items:center;"
+            + "justify-content:center;background:#0b1120;color:#f1f5f9;font-family:sans-serif;gap:14px;padding:24px;text-align:center}"
+            + ".spin{width:30px;height:30px;border:3px solid rgba(45,212,191,.25);border-top-color:#2dd4bf;"
+            + "border-radius:50%;animation:s .8s linear infinite}@keyframes s{to{transform:rotate(360deg)}}"
+            + ".sub{color:#94a3b8;font-size:13px;word-break:break-all}</style></head>"
+            + "<body><div class='spin'></div><div>正在连接 PocketAgent…</div>"
+            + "<div class='sub'>" + escape(base) + "</div></body></html>";
+        webView.loadDataWithBaseURL(null, html, "text/html", "utf-8", null);
     }
 
     private void renderConnectionError(String reason) {
         String current = prefs().getString("server_url", "尚未配置");
+        if (current == null || current.trim().isEmpty()) current = "尚未配置";
         String html = "<!doctype html><html><head><meta charset='utf-8'>"
             + "<meta name='viewport' content='width=device-width,initial-scale=1'>"
             + "<style>body{margin:0;height:100vh;display:flex;flex-direction:column;align-items:center;"
@@ -221,7 +288,7 @@ public class MainActivity extends Activity {
             + "background:#2dd4bf;color:#082f2c;font-weight:700;font-size:14px}</style></head>"
             + "<body><h3>连接 PocketAgent</h3>"
             + "<div class='sub'>当前地址：" + escape(current) + "<br/>状态：" + escape(reason)
-            + "<br/><br/>在 Mac 顶部菜单栏点击 PocketAgent 图标 → <code>📱 手机局域网连接</code> 即可一键获取地址与口令。</div>"
+            + "<br/><br/>提示：在 Mac 端打开 PocketAgent → 左侧<code>⚡ 模型与连接</code>可查看公网穿透地址与口令。</div>"
             + "<button onclick='PocketAndroid.openConfig()'>配置地址与口令</button></body></html>";
         webView.loadDataWithBaseURL(null, html, "text/html", "utf-8", null);
     }
@@ -264,7 +331,7 @@ public class MainActivity extends Activity {
             .setView(box)
             .setCancelable(!force)
             .setPositiveButton("保存并连接", (d, w) -> {
-                String url = urlInput.getText().toString().trim().replaceAll("/+$", "");
+                String url = normalizeServerUrl(urlInput.getText().toString());
                 String tok = tokInput.getText().toString().trim();
                 prefs().edit()
                     .putString("server_url", url)
