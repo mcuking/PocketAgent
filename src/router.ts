@@ -41,6 +41,7 @@ import type { MemoryExtractor } from "./memory-extractor.js";
 import type { PersonalTodoStore } from "./todos.js";
 import type { Scheduler } from "./scheduler.js";
 import type { SkillRegistry } from "./skills.js";
+import type { ProactiveButler } from "./proactive.js";
 import type { SessionStore } from "./sessions.js";
 import type { TaskStore } from "./tasks.js";
 import { planTasks, type PlannerMode, type TaskPlan } from "./planner.js";
@@ -76,6 +77,8 @@ export interface RouterOptions {
   scheduler?: Scheduler;
   /** 个人场景技能包目录（P10，按需向 Worker 展示技能索引） */
   skills?: SkillRegistry;
+  /** 主动式管家实例（P11，供早晚简报、目标心跳与免打扰查询/配置使用） */
+  butler?: ProactiveButler;
   workers: WorkerHandle[];
   /** 活跃会话上限（默认 5，对应"人只能同时跟进 3~5 个会话"） */
   maxActiveThreads?: number;
@@ -158,6 +161,7 @@ export class Router {
   private todoStore?: PersonalTodoStore;
   private scheduler?: Scheduler;
   private skills?: SkillRegistry;
+  private butler?: ProactiveButler;
   private workers: WorkerHandle[];
   private maxActiveThreads: number;
   private agentDefaults: RunOptions;
@@ -245,6 +249,7 @@ export class Router {
     this.todoStore = opts.todoStore;
     this.scheduler = opts.scheduler;
     this.skills = opts.skills;
+    this.butler = opts.butler;
     this.workers = opts.workers;
     this.maxActiveThreads = opts.maxActiveThreads ?? 5;
     this.agentDefaults = opts.agentDefaults ?? {};
@@ -330,6 +335,10 @@ export class Router {
 
   getScheduler(): Scheduler | undefined {
     return this.scheduler;
+  }
+
+  getButler(): ProactiveButler | undefined {
+    return this.butler;
   }
 
   private async resolveNotes(query: string, threadId?: string): Promise<string[] | undefined> {

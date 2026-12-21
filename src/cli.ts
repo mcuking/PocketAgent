@@ -29,6 +29,7 @@ import {
   VaultManager,
   SkillRegistry,
   McpHub,
+  ProactiveButler,
   parseWhenSpec,
   FileSessionStore,
   FileTaskStore,
@@ -132,6 +133,16 @@ async function main() {
   const scheduler = new Scheduler({
     storePath: path.join(ensureStateDir(), "schedules.json"),
   });
+  let butlerNotice: ((title: string, body: string) => void) | null = null;
+  const butler = new ProactiveButler({
+    todoStore,
+    memoryStore,
+    scheduler,
+    llm: modelHub.isMock ? undefined : modelHub.forRole("fast"),
+    config: config.proactive,
+    onNotify: (n) => butlerNotice?.(n.title, n.body),
+  });
+  butler.start();
   let memoryNotice: ((summary: string) => void) | null = null;
   const memoryExtractor = modelHub.isMock
     ? undefined
@@ -178,6 +189,7 @@ async function main() {
     todoStore,
     scheduler,
     skills,
+    butler,
     working: new InMemoryWorking(),
     workers: [1, 2, 3].map((i) => new ReActWorker(`w${i}`)),
     maxActiveThreads: 6,
@@ -300,8 +312,19 @@ async function main() {
   memoryNotice = (summary) => {
     printLine(C.dim(`  ✦ 已自动沉淀个人记忆：${summary}`));
   };
+  butlerNotice = (title, body) => {
+    printLine(`\n${C.cyan("🌅 " + title)}\n${body}\n`);
+    if (!streamingTaskId) prompt();
+  };
   scheduler.setDefaultFire((rm) => {
     const tag = rm.rule ? `周期提醒(${rm.spec})` : "提醒";
+    const gateVerdict = butler.gate.decide(
+      `sched:${rm.id}`,
+      tag,
+      rm.text,
+      rm.rule ? "normal" : "high",
+    );
+    if (!gateVerdict.allowed) return;
     printLine(C.yellow(`⏰ [${rm.threadId}] ${tag}：${rm.text}`));
     router.post(
       createEvent("timer", rm.text, {
@@ -582,6 +605,8 @@ async function main() {
               C.dim("  /todos  [done <序号> | add <内容>] 查看或管理待办事项"),
               C.dim("  /goals        查看长期个人目标与进度"),
               C.dim("  /log    [分类] 查看最近的随手记（记账/健康/闪念）"),
+              C.dim("  /briefing     立即生成今日早间简报（/review 生成晚间轻复盘）"),
+              C.dim("  /quiet [23:00-08:00|off] 查看或设置免打扰时段与静默收件箱"),
               C.dim("  /vaults       查看已挂载的个人本地知识库与技能包"),
               C.dim("  /mcp          查看已连接的外部 MCP 服务与工具"),
               C.dim("  /perm         查看当前权限策略"),
@@ -1236,6 +1261,42 @@ async function main() {
           return prompt();
         }
 
+        case "/briefing":
+        case "/review": {
+          const kind = cmd === "/review" ? "evening" : "morning";
+          const polish = arg.trim() === "ai" || !modelHub.isMock;
+          const report = await butler.generateBriefing(kind, { polish });
+          out(`\n${report.body}\n\n`);
+          return prompt();
+        }
+
+        case "/quiet": {
+          const val = arg.trim();
+          if (!val) {
+            const st = butler.getStatus();
+            const qh = st.quietHours ? `${st.quietHours.start} ~ ${st.quietHours.end}` : "已关闭";
+            out(
+              `\n  免打扰时段：${C.cyan(qh)} · 早报 ${st.morningBriefingTime || "关"} · 晚复盘 ${st.eveningReviewTime || "关"}\n` +
+                `  静默收件箱积压：${st.deferredCount} 条（下次早报自动汇总）\n` +
+                C.dim("  用法：/quiet 23:00-08:00  或  /quiet off\n\n"),
+            );
+            return prompt();
+          }
+          if (val === "off") {
+            butler.configure({ quietHours: false });
+            out(C.green("  → 已关闭免打扰时段") + "\n");
+            return prompt();
+          }
+          const m = val.match(/^(\d{1,2}:\d{2})\s*[-~]\s*(\d{1,2}:\d{2})$/);
+          if (!m) {
+            out(C.red("  格式示例：/quiet 23:00-08:00 或 /quiet off") + "\n");
+            return prompt();
+          }
+          butler.configure({ quietHours: { start: m[1], end: m[2] } });
+          out(C.green(`  → 免打扰时段已设为 ${m[1]} ~ ${m[2]}`) + "\n");
+          return prompt();
+        }
+
         case "/tasks": {
           const running = router.listTasks().filter((t) => !t.hidden);
           const interrupted = router.listInterrupted();
@@ -1408,6 +1469,7 @@ async function main() {
         case "/exit":
         case "/quit": {
           closed = true;
+          butler.stop();
           scheduler.stopTimers();
           watcher.clear();
           watchdog.stop();
@@ -1464,6 +1526,7 @@ async function main() {
     saveHistory(rl.history);
     void (async () => {
       await drain();
+      butler.stop();
       scheduler.stopTimers();
       await mcpHub.closeAll();
       await memoryExtractor?.flush();

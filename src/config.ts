@@ -12,6 +12,7 @@ import type { ModelsConfig } from "./models.js";
 import type { VaultMountConfig } from "./vaults.js";
 import type { WebSearchConfig } from "./web-tools.js";
 import type { McpServerConfig } from "./mcp.js";
+import type { ProactiveConfig } from "./proactive.js";
 
 export type PermissionAction = "allow" | "ask" | "deny";
 
@@ -55,6 +56,8 @@ export interface PocketConfig {
   webSearch?: WebSearchConfig;
   /** 标准 MCP 外部服务列表（P10，支持 stdio command 与 http url） */
   mcpServers?: Record<string, McpServerConfig>;
+  /** 主动式管家配置（P11：免打扰时段、早晚简报时间与限频） */
+  proactive?: ProactiveConfig;
 }
 
 export const DEFAULT_CONFIG: PocketConfig = {

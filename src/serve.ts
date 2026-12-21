@@ -21,6 +21,7 @@ import {
   VaultManager,
   SkillRegistry,
   McpHub,
+  ProactiveButler,
   createEvent,
   FileSessionStore,
   FileTaskStore,
@@ -89,6 +90,15 @@ export async function runServe(argv: string[]): Promise<void> {
   const mergedPerms = { ...mcpHub.defaultPermissions(), ...config.permissions };
   const permissions = new PermissionManager(mergedPerms, async () => "deny" as const);
   const scheduler = new Scheduler({ storePath: path.join(stateDir, "schedules.json") });
+  const butler = new ProactiveButler({
+    todoStore,
+    memoryStore,
+    scheduler,
+    llm: modelHub.isMock ? undefined : modelHub.forRole("fast"),
+    config: config.proactive,
+    onNotify: (n) => line(`🌅 [管家] ${n.title}\n${n.body}`),
+  });
+  butler.start();
   const toolContext = {
     workspace: config.workspace,
     commandTimeoutMs: config.commandTimeoutMs,
@@ -118,6 +128,7 @@ export async function runServe(argv: string[]): Promise<void> {
     todoStore,
     scheduler,
     skills,
+    butler,
     working: new InMemoryWorking(),
     workers: [1, 2, 3].map((i) => new ReActWorker(`w${i}`)),
     sessions: new FileSessionStore(path.join(stateDir, "sessions")),
@@ -134,6 +145,13 @@ export async function runServe(argv: string[]): Promise<void> {
     },
   });
   scheduler.setDefaultFire((rm) => {
+    const gateVerdict = butler.gate.decide(
+      `sched:${rm.id}`,
+      rm.rule ? `周期提醒(${rm.spec})` : "定时提醒",
+      rm.text,
+      rm.rule ? "normal" : "high",
+    );
+    if (!gateVerdict.allowed) return;
     line(`⏰ [${rm.threadId}] 定时触发：${rm.text}`);
     router.post(
       createEvent("timer", rm.text, {
@@ -196,6 +214,7 @@ export async function runServe(argv: string[]): Promise<void> {
   });
 
   await server.close();
+  butler.stop();
   scheduler.stopTimers();
   await mcpHub.closeAll();
   await memoryExtractor?.flush();
