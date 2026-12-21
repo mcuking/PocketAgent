@@ -20,8 +20,12 @@ import type { GuidanceQueue } from "./guidance.js";
 export interface RunOptions {
   /** 流式增量回调；不传则一次性返回 */
   onDelta?: (delta: string) => void;
+  /** 思考过程流式增量回调 */
+  onReasoningDelta?: (delta: string) => void;
   /** 工具调用进度（含审批前的占位事件） */
   onToolEvent?: (event: ToolEvent) => void;
+  /** 指定本次运行使用的模型档位或模型标识（配合 ModelHub 使用） */
+  modelTier?: string;
   /** 该会话的历史对话（用于保持连续上下文） */
   history?: ChatMessage[];
   /** 追加到系统提示的上下文（记忆摘要等） */
@@ -83,6 +87,7 @@ export class ReActWorker implements WorkerHandle {
         maxSteps: opts.maxSteps ?? 12,
       }, {
         onDelta: opts.onDelta,
+        onReasoningDelta: opts.onReasoningDelta,
         onToolEvent: opts.onToolEvent,
         history: opts.history,
         notes: opts.notes,

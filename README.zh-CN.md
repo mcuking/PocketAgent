@@ -110,7 +110,8 @@ default › 已创建 notes/todo.md，三条待办分别是……
 |---|---|---|
 | `read_file` | 读工作区文件 | allow |
 | `list_dir` | 列目录 | allow |
-| `update_memory` | 写入长期记忆 | allow |
+| `memory_search` / `memory_upsert` / `memory_forget` | 混合检索、演进更新或擦除三层个人记忆（L1 画像 / L2 经历 / L3 人物与偏好） | allow |
+| `update_memory` | 写入长期记忆（兼容旧接口） | allow |
 | `write_file` | 写文件 | ask |
 | `edit_file` | 精确替换 | ask |
 | `run_shell` | 执行命令 | ask |
@@ -140,6 +141,11 @@ default › 已创建 notes/todo.md，三条待办分别是……
 | `/resume <名字>` | 恢复某个历史会话，接着上次聊 |
 | `/planner [模式]` | 查看或切换任务拆分：`off` / `heuristic` / `llm`（仅 `program` 形态） |
 | `/router [模式]` | 查看或切换分发形态：`llm`（常驻模型调度）/ `program`（程序分发） |
+| `/models [refresh]` | 查看角色槽位与已注册模型（`refresh` 拉取远端模型列表） |
+| `/model [参数]` | 查看或切换当前会话绑定模型 / 全局角色槽位 |
+| `/usage` | 查看模型调用次数、Token 消耗与容灾统计 |
+| `/persona` | 查看助理眼中的「你」（L1 核心画像与三层记忆统计） |
+| `/memory [子命令]` | 管理个人记忆（`search` 检索 / `history` 看习惯演变 / `add` 手动添加 / `forget` 彻底擦除） |
 | `/perm` | 查看当前权限策略 |
 | `/remind 10m 开会` | 定时提醒（`10m` / `2h` / `13:30` / `明天 9:00` / `每天 9:00`） |
 | `/reminders` | 列出待触发的提醒（带序号） |
@@ -263,6 +269,12 @@ curl -X POST localhost:4318/webhook/ci -d "构建失败了，帮我看看"
 | `POST /retry` | `{"index":1}` 重跑上次没跑完的任务（无人值守下的 `/retry`） |
 | `GET /events` | SSE 任务状态流，带 15s 心跳 |
 | `GET /tasks` | 任务列表 + 上次中断待恢复的 |
+| `GET /models` | 模型槽位与提供商目录（`?refresh=1` 动态拉取远端模型列表） |
+| `POST /model` | 切换角色槽位（`{role, model}`）或会话固定模型（`{thread, model}`） |
+| `GET /usage` | 累计调用次数、Token 消耗与主备容灾统计 |
+| `GET /persona` | 查看 L1 核心画像与三层记忆统计 |
+| `GET /memories` | 查看或混合检索个人记忆（`?q=关键词&layer=...` 或 `?history=key`） |
+| `POST /memories` / `DELETE /memories/:id` | 新增/演进或彻底擦除个人记忆 |
 | `GET /health` | 探活，不受口令限制 |
 
 两处刻意的取舍：
@@ -270,9 +282,14 @@ curl -X POST localhost:4318/webhook/ci -d "构建失败了，帮我看看"
 - **无人值守默认更保守**：没有终端可以弹审批，`ask` 级工具一律落到拒绝一侧；要放行就在 `config.json` 里显式写 `allow`。
 - **只做 SSE 不做 WebSocket**：这里只有服务端单向推送状态的需求，SSE 是 Node 内置能力；真需要双向再加，不为了「看起来完整」手写握手与分帧。
 
-## 接入真实 DeepSeek
+## 接入多大模型与分层路由
 
-`src/llm.ts` 走 OpenAI 兼容协议（原生 `fetch`，不引 SDK），`baseUrl` 约定为**含版本前缀**的地址（如 `https://api.deepseek.com/v1`）。
+`src/llm.ts` 与 `src/models.ts` 原生适配三大协议（零第三方 SDK）：
+- `openai-completions`（`/chat/completions`：DeepSeek、OpenAI、OpenRouter、Qwen、Ollama 等）
+- `openai-responses`（`/responses`：OpenAI Responses API 及聚合网关）
+- `anthropic-messages`（`/messages`：Anthropic Claude 原生接口）
+
+### 方式一：最简环境变量（单模型快速起步）
 
 配置三个环境变量（见 `.env.example`）：
 
@@ -297,6 +314,42 @@ bash scripts/sync-proxy-env.sh   # 需在 ClawHive 环境中执行，读 CLAWHIV
 ```bash
 pnpm build && pnpm demo:real
 ```
+
+### 方式二：在 `~/.pocketagent/config.json` 配置多提供商与角色分层（推荐）
+
+更换厂商或网关只需修改配置文件，业务代码零改动；支持主备模型数组自动容灾（429/5xx/超时无感切换）：
+
+```json
+{
+  "models": {
+    "defaultProvider": "deepseek",
+    "providers": {
+      "deepseek": {
+        "protocol": "openai-completions",
+        "baseUrl": "https://api.deepseek.com/v1",
+        "apiKeyEnv": "DEEPSEEK_API_KEY"
+      },
+      "claude": {
+        "protocol": "anthropic-messages",
+        "baseUrl": "https://api.anthropic.com/v1",
+        "apiKeyEnv": "ANTHROPIC_API_KEY"
+      },
+      "ollama": {
+        "protocol": "openai-completions",
+        "baseUrl": "http://127.0.0.1:11434/v1"
+      }
+    },
+    "roles": {
+      "fast": ["deepseek/deepseek-chat", "ollama/qwen2.5:7b"],
+      "smart": ["claude/claude-sonnet-4-5", "deepseek/deepseek-chat"],
+      "reasoning": ["deepseek/deepseek-reasoner", "claude/claude-sonnet-4-5"],
+      "local": "ollama/qwen2.5:7b"
+    }
+  }
+}
+```
+
+终端内可随时使用 `/models [refresh]` 查看目录、`/model` 热切换会话或槽位模型、`/usage` 查看 Token 统计。
 
 代码里也可以直接构造：
 

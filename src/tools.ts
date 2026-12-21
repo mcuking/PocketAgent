@@ -14,6 +14,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { exec } from "node:child_process";
 import { promisify } from "node:util";
+import type { MemoryLayer, PersonalMemoryStore } from "./memory-store.js";
 
 const execAsync = promisify(exec);
 
@@ -44,6 +45,8 @@ export interface ToolContext {
     ns: string,
     scope?: { role?: string; project?: string },
   ) => Promise<{ key: string; value: unknown }[]>;
+  /** 三层个人记忆库（P9）：提供混合检索、画像演进（supersede）与隐私擦除 */
+  memoryStore?: PersonalMemoryStore;
 }
 
 export interface ToolSpec {
@@ -243,6 +246,158 @@ export const updateMemoryTool: ToolSpec = {
   },
 };
 
+export const memorySearchTool: ToolSpec = {
+  name: "memory_search",
+  description:
+    "在用户的三层个人记忆库中按关键词或自然语言混合检索（L1 核心画像 / L2 历史经历 / L3 人物关系与偏好）。需要回忆用户习惯、过往决定或某位联系人背景时先调它。",
+  parameters: {
+    type: "object",
+    properties: {
+      query: { type: "string", description: "检索词或问题，如“老张”、“咖啡”、“汇报风格”" },
+      layer: {
+        type: "string",
+        enum: ["persona", "episodic", "semantic"],
+        description: "可选限定层级：persona（核心画像）/ episodic（历史经历）/ semantic（人物与偏好）",
+      },
+      limit: { type: "number", description: "最多返回几条，默认 8" },
+      includeHistory: {
+        type: "boolean",
+        description: "是否附带已被新习惯接替的历史演变记录，默认 false",
+      },
+    },
+    required: ["query"],
+  },
+  summarize: (a) => `检索记忆：「${String(a.query ?? "").slice(0, 40)}」`,
+  async run(args, ctx) {
+    const query = str(args, "query");
+    if (ctx.memoryStore) {
+      const layer =
+        args.layer === "persona" || args.layer === "episodic" || args.layer === "semantic"
+          ? (args.layer as MemoryLayer)
+          : undefined;
+      const limit = Math.max(1, Math.min(30, Number(args.limit ?? 8)));
+      const hits = ctx.memoryStore.search({
+        query,
+        layer,
+        scope: ctx.scope,
+        includeSuperseded: Boolean(args.includeHistory),
+        limit,
+      });
+      if (hits.length === 0) return `未找到与「${query}」相关的个人记忆`;
+      return hits
+        .map((m) => {
+          const date = new Date(m.happenedAt).toISOString().slice(0, 10);
+          const status = m.supersededBy ? ` [已演进→${m.supersededBy}]` : "";
+          return `[${m.id}] (${m.layer}/${m.category} · ${m.key} · ${date})${status} ${m.content}`;
+        })
+        .join("\n");
+    }
+    if (ctx.recall) {
+      const items = [
+        ...(await ctx.recall("user", ctx.scope)),
+        ...(await ctx.recall("project", ctx.scope)),
+      ].filter(
+        (i) =>
+          i.key.toLowerCase().includes(query.toLowerCase()) ||
+          String(i.value).toLowerCase().includes(query.toLowerCase()),
+      );
+      if (items.length === 0) return `未找到与「${query}」相关的记忆`;
+      return items.map((i) => `${i.key}: ${String(i.value)}`).join("\n");
+    }
+    return "当前运行环境未接入记忆库";
+  },
+};
+
+export const memoryUpsertTool: ToolSpec = {
+  name: "memory_upsert",
+  description:
+    "写入或更新用户的三层个人记忆：persona（身份/作息/沟通风格/禁忌/阶段目标）、episodic（重要经历/决定/复盘）、semantic（人物档案/生活偏好/项目约定）。若某项习惯发生变化，复用原 key 会自动将旧偏好归档进演化链。",
+  parameters: {
+    type: "object",
+    properties: {
+      layer: {
+        type: "string",
+        enum: ["persona", "episodic", "semantic"],
+        description: "记忆所属层级",
+      },
+      category: {
+        type: "string",
+        description:
+          "细分维度：identity / routine / style / boundary / focus / person / preference / decision / event / project / fact",
+      },
+      key: {
+        type: "string",
+        description: "稳定主题键，如 style/report、person/老张、preference/drink",
+      },
+      content: { type: "string", description: "清晰客观的一句话陈述" },
+      supersedesKey: {
+        type: "string",
+        description: "可选：若本条替代了另一个旧键名下的过时偏好，填入旧 key",
+      },
+      scopeLevel: {
+        type: "string",
+        enum: ["global", "project"],
+        description: "默认 global（跨项目通用）；仅限当前项目的技术约定选 project",
+      },
+    },
+    required: ["layer", "key", "content"],
+  },
+  summarize: (a) => `记录个人记忆 [${a.layer}] ${a.key}`,
+  async run(args, ctx) {
+    const layerRaw = str(args, "layer");
+    const layer: MemoryLayer =
+      layerRaw === "persona" || layerRaw === "episodic" || layerRaw === "semantic"
+        ? layerRaw
+        : "semantic";
+    const key = str(args, "key");
+    const content = str(args, "content");
+    if (ctx.memoryStore) {
+      const useProjectScope = args.scopeLevel === "project" && ctx.scope?.project;
+      const res = ctx.memoryStore.upsert({
+        layer,
+        category: typeof args.category === "string" ? args.category : undefined,
+        scope: useProjectScope ? { project: ctx.scope!.project } : undefined,
+        key,
+        content,
+        supersedesKey: typeof args.supersedesKey === "string" ? args.supersedesKey : undefined,
+        source: "explicit",
+        confidence: 1.0,
+        sourceThread: ctx.threadId,
+      });
+      if (res.status === "superseded") {
+        return `已更新记忆 [${res.item.id}] ${layer}/${key}（旧记录 ${res.previousId} 已归入历史演化链）`;
+      }
+      if (res.status === "unchanged") {
+        return `记忆 ${layer}/${key} 已存在且内容一致`;
+      }
+      return `已记住 [${res.item.id}] ${layer}/${key}`;
+    }
+    if (ctx.remember) {
+      await ctx.remember(layer === "persona" ? "user" : "project", key, content, ctx.scope);
+      return `已记住 ${layer}/${key}`;
+    }
+    throw new Error("当前运行环境未接入长期记忆");
+  },
+};
+
+export const memoryForgetTool: ToolSpec = {
+  name: "memory_forget",
+  description: "按记忆 id 或主题 key 彻底删除个人记忆（用户明确要求忘掉某事或修正误记时调用）。",
+  parameters: {
+    type: "object",
+    properties: {
+      idOrKey: { type: "string", description: "记忆 id（mem_xxx）或主题 key" },
+    },
+    required: ["idOrKey"],
+  },
+  summarize: (a) => `遗忘记忆 ${a.idOrKey}`,
+  async run(args, ctx) {
+    if (!ctx.memoryStore) throw new Error("当前运行环境不支持按条删除记忆");
+    const removed = ctx.memoryStore.forget(str(args, "idOrKey"), ctx.scope);
+    return removed > 0 ? `已彻底遗忘 ${removed} 条相关记忆记录` : "未找到匹配的记忆条目";
+  },
+};
+
 export const ALL_TOOLS: ToolSpec[] = [
   readFileTool,
   listDirTool,
@@ -250,6 +405,9 @@ export const ALL_TOOLS: ToolSpec[] = [
   editFileTool,
   runShellTool,
   updateMemoryTool,
+  memorySearchTool,
+  memoryUpsertTool,
+  memoryForgetTool,
 ];
 
 export class ToolRegistry {

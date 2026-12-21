@@ -19,8 +19,12 @@ import readline from "node:readline";
 import {
   Router,
   ReActWorker,
-  DeepSeekLLM,
-  FileLongTerm,
+  ModelHub,
+  MODEL_ROLES,
+  isModelRole,
+  PersonalMemoryStore,
+  MemoryExtractor,
+  type MemoryLayer,
   FileSessionStore,
   FileTaskStore,
   StateTaskStore,
@@ -38,10 +42,8 @@ import {
   loadConfig,
   historyPath,
   ensureStateDir,
-  type ChatMessage,
   type CompactInfo,
   type Decision,
-  type LLM,
   type PermissionRequest,
   type Task,
   type ToolEvent,
@@ -57,33 +59,6 @@ const C = {
   red: wrap("31"),
   bold: wrap("1"),
 };
-
-/** 无 key 时的降级模型：保证 CLI 在任何环境下都能完整演示交互 */
-class MockLLM implements LLM {
-  constructor(private note = "") {}
-  async complete(messages: ChatMessage[]): Promise<string> {
-    const q = messages[messages.length - 1]?.content ?? "";
-    return `（模拟模型${this.note}）收到：「${q}」\n配置 DEEPSEEK_API_KEY 后即可得到真实回答，并解锁文件与命令操作。`;
-  }
-  async stream(messages: ChatMessage[], onDelta: (d: string) => void): Promise<string> {
-    const full = await this.complete(messages);
-    for (const ch of full) {
-      onDelta(ch);
-      await new Promise((r) => setTimeout(r, 8));
-    }
-    return full;
-  }
-}
-
-function pickLLM(): { llm: LLM; label: string } {
-  const apiKey = process.env.DEEPSEEK_API_KEY;
-  if (!apiKey) return { llm: new MockLLM(), label: "模拟模型（未配置 DEEPSEEK_API_KEY）" };
-  const model = process.env.DEEPSEEK_MODEL ?? "deepseek-chat";
-  return {
-    llm: new DeepSeekLLM({ apiKey, baseUrl: process.env.DEEPSEEK_BASE_URL, model }),
-    label: `${model} @ ${process.env.DEEPSEEK_BASE_URL ?? "https://api.deepseek.com/v1"}`,
-  };
-}
 
 function loadHistory(): string[] {
   try {
@@ -120,7 +95,13 @@ function saveHistory(lines: string[]): void {
 
 async function main() {
   const config = loadConfig();
-  const { llm, label } = pickLLM();
+  let fallbackNotice: ((fromSpec: string, toSpec: string) => void) | null = null;
+  const modelHub = new ModelHub({
+    config: config.models,
+    onFallback: (n) => fallbackNotice?.(n.fromSpec, n.toSpec),
+  });
+  const llm = modelHub.forRole("smart");
+  const label = modelHub.describeSummary();
 
   let approvalResolver: ((answer: Decision | "always") => void) | null = null;
   /** 审批期间挂起的通知，等审批结束后再显示，避免打断输入 */
@@ -135,7 +116,25 @@ async function main() {
   // readline 的 history 属性在 @types/node 里未声明，但运行时存在，用于上/下键回溯
   rl.history = loadHistory();
 
-  const longTerm = new FileLongTerm(path.join(ensureStateDir(), "memory"));
+  const memoryStore = new PersonalMemoryStore(path.join(ensureStateDir(), "memory.db"));
+  memoryStore.importLegacyJsonDir(path.join(ensureStateDir(), "memory"));
+  let memoryNotice: ((summary: string) => void) | null = null;
+  const memoryExtractor = modelHub.isMock
+    ? undefined
+    : new MemoryExtractor({
+        llm: modelHub.forRole("fast"),
+        store: memoryStore,
+        onExtracted: (items) => {
+          const meaningful = items.filter((i) => i.status !== "unchanged");
+          if (meaningful.length > 0) {
+            memoryNotice?.(
+              meaningful
+                .map((i) => `${i.item.key}${i.status === "superseded" ? "(已更新)" : ""}`)
+                .join("、"),
+            );
+          }
+        },
+      });
   const sessions = new FileSessionStore(path.join(ensureStateDir(), "sessions"));
   // 状态后端：设了 POCKETAGENT_STATE_URL 就放远端，否则照旧写本地。
   // 计算侧不因此改变任何行为，只是读写状态多走一层（见 src/state.ts）。
@@ -158,7 +157,10 @@ async function main() {
 
   const router = new Router({
     llm,
-    longTerm,
+    modelHub,
+    longTerm: memoryStore,
+    memoryStore,
+    memoryExtractor,
     working: new InMemoryWorking(),
     workers: [1, 2, 3].map((i) => new ReActWorker(`w${i}`)),
     maxActiveThreads: 6,
@@ -173,8 +175,6 @@ async function main() {
     },
     onRouterTurn: () => prompt(),
     onRouterError: (err) => printLine(C.red("router 出错：" + err.message)),
-    // 延迟到调用时求值：buildNotes / renderTool 定义在本段之后
-    notes: () => buildNotes(),
   });
 
   const permissions = new PermissionManager(config.permissions, (req) => askApproval(req));
@@ -182,12 +182,13 @@ async function main() {
     workspace: config.workspace,
     commandTimeoutMs: config.commandTimeoutMs,
     jobTimeoutMs: config.jobTimeoutMs,
+    memoryStore,
     // 记忆按作用域分层：项目 > 角色 > 全局。写只写最具体那层，
     // 读从近到远第一个有值的就是答案——换项目自然看不到别的项目的约定
     remember: (ns: string, key: string, value: unknown, scope?: { role?: string; project?: string }) =>
-      new ScopedMemory(longTerm, scope ?? {}).set(ns, key, value),
+      new ScopedMemory(memoryStore, scope ?? {}).set(ns, key, value),
     recall: async (ns: string, scope?: { role?: string; project?: string }) =>
-      (await new ScopedMemory(longTerm, scope ?? {}).all(ns)).map((i) => ({ key: i.key, value: i.value })),
+      (await new ScopedMemory(memoryStore, scope ?? {}).all(ns)).map((i) => ({ key: i.key, value: i.value })),
   };
 
   const toolRegistry = new ToolRegistry();
@@ -207,17 +208,8 @@ async function main() {
   /** 文件变化监听：等某件事发生时主动出声 */
   const watcher = new Watcher();
 
-  /** 把长期记忆整理成几行上下文，随任务一起交给模型 */
-  const buildNotes = async (): Promise<string[]> => {
-    const notes: string[] = [];
-    for (const ns of ["user", "project"]) {
-      const items = await longTerm.all(ns);
-      for (const item of items.slice(0, 12)) {
-        notes.push(`${ns}/${item.key}：${typeof item.value === "string" ? item.value : JSON.stringify(item.value)}`);
-      }
-    }
-    return notes;
-  };
+  /** 按问题从三层个人记忆库动态提取上下文（program 模式与手动重跑时用） */
+  const buildNotes = async (query = ""): Promise<string[]> => memoryStore.buildContextNotes(query);
 
   let activeThread = "default";
   let threadSeq = 0;
@@ -281,10 +273,16 @@ async function main() {
     const how = info.summarized ? "已压成摘要" : "已截断（模型不可用，仅保留最近对话）";
     printLine(C.dim(`  ${threadId} 的早期对话共 ${info.dropped} 条${how}，上下文继续可用`));
   };
+  fallbackNotice = (fromSpec, toSpec) => {
+    printLine(C.yellow(`  ↻ 模型容灾切换：${fromSpec} → ${toSpec}`));
+  };
+  memoryNotice = (summary) => {
+    printLine(C.dim(`  ✦ 已自动沉淀个人记忆：${summary}`));
+  };
 
   // 巡检：先由模型判「是在推进 / 偏了 / 卡死」，判不出来或久到离谱再按阈值兜底
   const judge = createModelJudge({
-    llm,
+    llm: modelHub.forRole("fast"),
     registry: toolRegistry,
     permissions,
     // 监督者用同步 shell 取证：它要立刻拿到结果，不该在后台挂着等
@@ -423,7 +421,7 @@ async function main() {
         out(C.dim("思考中…"));
       }
 
-      const notes = await buildNotes();
+      const notes = await buildNotes(text);
       const plan = await router.plan(text, notes);
 
       const baseOpts = {
@@ -534,6 +532,11 @@ async function main() {
               C.dim("  /resume <名>  恢复某个历史会话，接着上次聊"),
               C.dim("  /planner [模式] 查看或设置任务拆分（off/heuristic/llm）"),
               C.dim("  /router  [模式] 查看或设置分发形态（llm/program）"),
+              C.dim("  /models [refresh] 查看角色槽位与已注册模型（refresh 拉取远端目录）"),
+              C.dim("  /model  [参数]  查看或切换当前会话/角色槽位模型（/model reset 清除绑定）"),
+              C.dim("  /usage        查看模型调用次数、Token 消耗与容灾统计"),
+              C.dim("  /persona      查看助理眼中的「你」（L1 核心画像与记忆规模）"),
+              C.dim("  /memory [子命令] 管理个人记忆（search / history / add / forget）"),
               C.dim("  /perm         查看当前权限策略"),
               C.dim("  /remind 10m X 定时提醒（支持 10m / 2h / 13:30 / 明天 9:00 / 每天 9:00）"),
               C.dim("  /reminders    查看待触发的提醒，/unremind <序号> 取消"),
@@ -816,6 +819,264 @@ async function main() {
           return prompt();
         }
 
+        case "/models": {
+          const refresh = arg.trim() === "refresh" || arg.trim() === "--remote";
+          const providerFilter =
+            !refresh && arg.trim() ? arg.trim() : undefined;
+          const providers = modelHub.listProviders();
+          const roles = modelHub.getRoles();
+          out("\n  " + C.bold("角色槽位（Role Routing）") + "\n");
+          for (const r of MODEL_ROLES) {
+            const chain = roles[r];
+            const text = chain.length > 0 ? chain.join(C.dim(" → ")) : C.dim("（未配置）");
+            out(`    ${r.padEnd(10)} ${text}\n`);
+          }
+          out("\n  " + C.bold("提供商（Providers）") + "\n");
+          if (providers.length === 0) {
+            out(C.dim("    （尚未配置任何提供商，当前使用离线模拟模型）\n"));
+          } else {
+            for (const p of providers) {
+              const keyMark = p.hasKey ? C.green("已配密钥") : C.yellow("免密/未配密钥");
+              out(
+                `    ${p.name.padEnd(12)} ${C.dim(p.protocol.padEnd(19))} ${p.baseUrl}  ${keyMark}\n`,
+              );
+            }
+          }
+          const catalog = refresh
+            ? await modelHub.discoverModels({ refresh: true })
+            : modelHub.listConfiguredModels(providerFilter);
+          if (catalog.length > 0) {
+            out(`\n  ${C.bold(`可用模型（共 ${catalog.length} 个${refresh ? "，含远端发现" : ""}）`)}\n`);
+            for (const m of catalog.slice(0, 30)) {
+              const name = m.name && m.name !== m.id ? C.dim(` (${m.name})`) : "";
+              const ctx = m.contextWindow ? C.dim(` · ${Math.round(m.contextWindow / 1000)}k`) : "";
+              out(`    ${m.spec}${name}${ctx}\n`);
+            }
+            if (catalog.length > 30) {
+              out(C.dim(`    …其余 ${catalog.length - 30} 个已省略\n`));
+            }
+          } else if (providers.length > 0 && !refresh) {
+            out(C.dim("\n  提示：输入 /models refresh 向网关动态拉取完整模型目录\n"));
+          }
+          out("\n");
+          return prompt();
+        }
+
+        case "/model": {
+          const trimmed = arg.trim();
+          if (!trimmed) {
+            const bound = router.getThreadModel(activeThread);
+            const smartChain = modelHub.getRoles().smart;
+            out(
+              `\n  当前会话 [${activeThread}]：${
+                bound ? C.green(bound) + C.dim("（会话专属绑定）") : C.dim(`跟随默认 (${smartChain[0] ?? "mock"})`)
+              }\n` +
+                C.dim("  用法：\n") +
+                C.dim("    /model <provider/model 或 reasoning/fast>   绑定当前会话的模型\n") +
+                C.dim("    /model reset                                清除当前会话绑定\n") +
+                C.dim("    /model <role> <主模型[,备选1,备选2]>        修改全局角色槽位（fast/smart/reasoning/vision/local）\n\n"),
+            );
+            return prompt();
+          }
+          if (trimmed === "reset" || trimmed === "default") {
+            router.setThreadModel(activeThread, undefined);
+            out(C.green(`  → 已清除会话 [${activeThread}] 的专属模型绑定，恢复跟随默认槽位`) + "\n");
+            return prompt();
+          }
+          const parts = trimmed.split(/\s+/);
+          if (parts.length >= 2 && isModelRole(parts[0])) {
+            const role = parts[0];
+            const chain = parts
+              .slice(1)
+              .join("")
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean);
+            try {
+              const updated = modelHub.setRole(role, chain);
+              out(C.green(`  → 全局槽位 ${role} 已切换为：${updated.join(" → ")}`) + "\n");
+            } catch (err) {
+              out(C.red(`  ${err instanceof Error ? err.message : String(err)}`) + "\n");
+            }
+            return prompt();
+          }
+          router.setThreadModel(activeThread, trimmed);
+          out(C.green(`  → 会话 [${activeThread}] 已绑定模型/档位：${trimmed}`) + "\n");
+          return prompt();
+        }
+
+        case "/usage": {
+          const u = modelHub.getUsage();
+          if (u.totalCalls === 0) {
+            out(C.dim("  本次运行尚无模型调用记录") + "\n");
+            return prompt();
+          }
+          out(
+            `\n  累计调用 ${u.totalCalls} 次 · 错误 ${u.totalErrors} 次 · 容灾切换 ${u.totalFallbacks} 次` +
+              ` · 共 ${u.totalTokens} tok（输入 ${u.inputTokens} / 输出 ${u.outputTokens}）\n`,
+          );
+          for (const m of u.byModel) {
+            out(
+              `    ${m.spec.padEnd(28)} ${String(m.calls).padStart(3)} 次  ` +
+                `${C.dim(`${m.avgLatencyMs}ms`)}  ` +
+                `${C.dim(`${m.totalTokens} tok`)}${
+                  m.fallbacksFromHere ? C.yellow(`  (降级 ${m.fallbacksFromHere})`) : ""
+                }\n`,
+            );
+          }
+          out("\n");
+          return prompt();
+        }
+
+        case "/persona": {
+          const st = memoryStore.stats();
+          const personas = memoryStore.list({ layer: "persona", limit: 40 });
+          out(
+            `\n  ${C.bold("它眼中的你（L1 核心画像）")}` +
+              C.dim(
+                `  · 画像 ${st.persona} 条 / 经历 ${st.episodic} 条 / 人物与偏好 ${st.semantic} 条 / 已归档旧习惯 ${st.superseded} 条`,
+              ) +
+              "\n",
+          );
+          if (personas.length === 0) {
+            out(
+              C.dim(
+                "  （暂无核心画像，日常对话或纠偏时会自动沉淀；也可用 /memory add persona style/tone 先给结论）\n\n",
+              ),
+            );
+            return prompt();
+          }
+          const srcLabel: Record<string, string> = {
+            explicit: "本人交代",
+            implicit: "对话提炼",
+            steer: "纠偏学习",
+            legacy: "旧档迁移",
+          };
+          for (const p of personas) {
+            out(
+              `    ${C.cyan(`[${p.category}]`.padEnd(11))} ${p.content}  ` +
+                `${C.dim(`(${p.key} · ${srcLabel[p.source] ?? p.source} · ${p.id})`)}\n`,
+            );
+          }
+          out(C.dim("\n  → /memory 查看全部，/memory history <key> 看习惯演变，/memory forget <id或key> 擦除\n\n"));
+          return prompt();
+        }
+
+        case "/memory": {
+          const trimmed = arg.trim();
+          const [sub, ...subRest] = trimmed ? trimmed.split(/\s+/) : [""];
+          const restText = subRest.join(" ").trim();
+
+          if (sub === "search") {
+            if (!restText) {
+              out(C.dim("  用法：/memory search <关键词或问题>") + "\n");
+              return prompt();
+            }
+            const hits = memoryStore.search({ query: restText, limit: 12 });
+            if (hits.length === 0) {
+              out(C.dim(`  没有搜到与「${restText}」相关的记忆`) + "\n");
+              return prompt();
+            }
+            out("\n");
+            for (const m of hits) {
+              out(
+                `  ${C.cyan(m.layer.padEnd(8))} ${m.key.padEnd(20)} ${m.content}  ${C.dim(`(${m.id})`)}\n`,
+              );
+            }
+            out("\n");
+            return prompt();
+          }
+
+          if (sub === "history") {
+            if (!restText) {
+              out(C.dim("  用法：/memory history <key 或 id>") + "\n");
+              return prompt();
+            }
+            const chain = memoryStore.historyOf(restText);
+            if (chain.length === 0) {
+              out(C.dim(`  未找到「${restText}」的记忆记录`) + "\n");
+              return prompt();
+            }
+            out(`\n  ${C.bold(`演化脉络：${chain[chain.length - 1].key}`)}\n`);
+            chain.forEach((m, idx) => {
+              const day = new Date(m.createdAt).toISOString().slice(0, 10);
+              const mark = m.supersededBy ? C.dim("已演进") : C.green("当前生效");
+              out(`    ${idx + 1}. [${day}] ${mark}  ${m.content}  ${C.dim(`(${m.id})`)}\n`);
+            });
+            out("\n");
+            return prompt();
+          }
+
+          if (sub === "forget" || sub === "del" || sub === "delete") {
+            if (!restText) {
+              out(C.dim("  用法：/memory forget <记忆id 或 key>") + "\n");
+              return prompt();
+            }
+            const removed = memoryStore.forget(restText);
+            out(
+              removed > 0
+                ? C.green(`  → 已彻底擦除 ${removed} 条记忆`) + "\n"
+                : C.yellow(`  未找到匹配的记忆「${restText}」`) + "\n",
+            );
+            return prompt();
+          }
+
+          if (sub === "add") {
+            const [layerRaw, key, ...contentParts] = subRest;
+            const content = contentParts.join(" ").trim();
+            if (
+              !key ||
+              !content ||
+              (layerRaw !== "persona" && layerRaw !== "episodic" && layerRaw !== "semantic")
+            ) {
+              out(C.dim("  用法：/memory add <persona|episodic|semantic> <key> <内容>") + "\n");
+              return prompt();
+            }
+            const res = memoryStore.upsert({
+              layer: layerRaw,
+              key,
+              content,
+              source: "explicit",
+              confidence: 1.0,
+            });
+            out(
+              C.green(
+                `  → 已写入 [${res.item.id}] ${res.item.layer}/${res.item.key}` +
+                  (res.status === "superseded" ? "（旧记录已自动归档进演化链）" : ""),
+              ) + "\n",
+            );
+            return prompt();
+          }
+
+          const layerFilter: MemoryLayer | undefined =
+            sub === "persona" || sub === "episodic" || sub === "semantic" ? sub : undefined;
+          if (sub && !layerFilter) {
+            out(
+              C.dim(
+                "  用法：/memory [persona|episodic|semantic] | search <词> | history <key> | add <层> <key> <内容> | forget <id或key>",
+              ) + "\n",
+            );
+            return prompt();
+          }
+          const items = memoryStore.list({ layer: layerFilter, limit: 25 });
+          if (items.length === 0) {
+            out(C.dim("  当前没有已存的个人记忆") + "\n");
+            return prompt();
+          }
+          out("\n");
+          for (const m of items) {
+            out(
+              `  ${C.cyan(m.layer.padEnd(8))} ${m.key.padEnd(22)} ${m.content}  ${C.dim(`(${m.id})`)}\n`,
+            );
+          }
+          out(
+            C.dim(
+              `\n  数据库：${path.join(ensureStateDir(), "memory.db")} · /memory forget <id或key> 可随时删除\n\n`,
+            ),
+          );
+          return prompt();
+        }
+
         case "/tasks": {
           const running = router.listTasks().filter((t) => !t.hidden);
           const interrupted = router.listInterrupted();
@@ -843,8 +1104,9 @@ async function main() {
                       : C.green;
             const idx = runningIds.indexOf(t.id);
             const num = idx >= 0 ? `${idx + 1}` : "·";
+            const modelTag = t.modelUsed ? C.dim(` <${t.modelUsed}>`) : "";
             out(
-              `  ${num} ${color(view.label.padEnd(4))} [${t.threadId}] ${t.goal.slice(0, 44)}` +
+              `  ${num} ${color(view.label.padEnd(4))} [${t.threadId}]${modelTag} ${t.goal.slice(0, 40)}` +
                 C.dim(` — ${view.waitingFor}`) +
                 "\n",
             );
@@ -869,7 +1131,6 @@ async function main() {
             return prompt();
           }
           const task = router.retry(arg.trim(), {
-            notes: await buildNotes(),
             onToolEvent: renderTool,
             registry: toolRegistry,
             permissions,
@@ -993,8 +1254,10 @@ async function main() {
           watchdog.stop();
           void (async () => {
             await drain("等待");
+            await memoryExtractor?.flush();
             // 退出前把最后一次快照刷完：留一份只在内存里的任务表等于没存
             if (taskStore instanceof StateTaskStore) await taskStore.flush();
+            memoryStore.close();
             out(C.dim("  再见。") + "\n");
             saveHistory(rl.history);
             rl.close();
@@ -1040,6 +1303,8 @@ async function main() {
     saveHistory(rl.history);
     void (async () => {
       await drain();
+      await memoryExtractor?.flush();
+      memoryStore.close();
       out("\n");
       process.exit(0);
     })();

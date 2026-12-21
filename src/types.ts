@@ -96,6 +96,10 @@ export interface Task {
   speculative?: boolean;
   /** 投机任务对应的草稿 id */
   draftId?: string;
+  /** 派发时请求使用的模型档位或具体模型标识（如 reasoning / fast / provider/model） */
+  modelTier?: string;
+  /** 实际执掌该任务的模型名，供 UI/日志与事后审计查看 */
+  modelUsed?: string;
 }
 
 /**

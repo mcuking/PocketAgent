@@ -29,6 +29,8 @@ export interface ToolEvent {
 export interface AgentRunOptions {
   /** 流式文本增量 */
   onDelta?: (delta: string) => void;
+  /** 推理模型的思考流增量（可选展示） */
+  onReasoningDelta?: (delta: string) => void;
   /** 工具调用的进度事件，供 CLI 渲染与审批 */
   onToolEvent?: (event: ToolEvent) => void;
   /** 会话历史 */
@@ -207,9 +209,14 @@ export async function runAgent(
       if (notes.length > 0) {
         messages.push({ role: "user", content: `${GUIDANCE_HEADER}\n${notes.join("\n")}` });
       }
+      const chatOpts = {
+        tools,
+        signal,
+        onReasoningDelta: opts.onReasoningDelta,
+      };
       const response = llm.streamChat
-        ? await llm.streamChat(messages, { tools }, onDelta)
-        : await llm.chat!(messages, { tools });
+        ? await llm.streamChat(messages, chatOpts, onDelta)
+        : await llm.chat!(messages, chatOpts);
 
       if (response.toolCalls.length === 0) {
         // 全双工的关键分支：手上有后台作业，就先让出前台，等结果回来再收尾
@@ -291,9 +298,15 @@ export async function runAgent(
       role: "user",
       content: "工具调用步数已达上限。请基于目前掌握的信息直接给出结论，不要再调用工具。",
     });
+    const finalOpts = {
+      tools,
+      toolChoice: "none" as const,
+      signal,
+      onReasoningDelta: opts.onReasoningDelta,
+    };
     const final = llm.streamChat
-      ? await llm.streamChat(messages, { tools, toolChoice: "none" }, onDelta)
-      : await llm.chat!(messages, { tools, toolChoice: "none" });
+      ? await llm.streamChat(messages, finalOpts, onDelta)
+      : await llm.chat!(messages, finalOpts);
     return settle(final.content);
   } finally {
     offSettled?.();
