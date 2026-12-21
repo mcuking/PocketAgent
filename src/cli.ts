@@ -25,6 +25,11 @@ import {
   PersonalMemoryStore,
   MemoryExtractor,
   type MemoryLayer,
+  PersonalTodoStore,
+  VaultManager,
+  SkillRegistry,
+  McpHub,
+  parseWhenSpec,
   FileSessionStore,
   FileTaskStore,
   StateTaskStore,
@@ -118,6 +123,15 @@ async function main() {
 
   const memoryStore = new PersonalMemoryStore(path.join(ensureStateDir(), "memory.db"));
   memoryStore.importLegacyJsonDir(path.join(ensureStateDir(), "memory"));
+  const todoStore = new PersonalTodoStore(path.join(ensureStateDir(), "todos.db"));
+  const vaults = new VaultManager(config.vaults);
+  const skills = new SkillRegistry(path.join(ensureStateDir(), "skills"));
+  const mcpHub = new McpHub(config.mcpServers);
+  const mcpTools = await mcpHub.connectAll();
+  /** 持久化定时提醒：落盘到 schedules.json，重启不丢 */
+  const scheduler = new Scheduler({
+    storePath: path.join(ensureStateDir(), "schedules.json"),
+  });
   let memoryNotice: ((summary: string) => void) | null = null;
   const memoryExtractor = modelHub.isMock
     ? undefined
@@ -161,6 +175,9 @@ async function main() {
     longTerm: memoryStore,
     memoryStore,
     memoryExtractor,
+    todoStore,
+    scheduler,
+    skills,
     working: new InMemoryWorking(),
     workers: [1, 2, 3].map((i) => new ReActWorker(`w${i}`)),
     maxActiveThreads: 6,
@@ -177,12 +194,18 @@ async function main() {
     onRouterError: (err) => printLine(C.red("router 出错：" + err.message)),
   });
 
-  const permissions = new PermissionManager(config.permissions, (req) => askApproval(req));
+  const mergedPermissions = { ...mcpHub.defaultPermissions(), ...config.permissions };
+  const permissions = new PermissionManager(mergedPermissions, (req) => askApproval(req));
   const toolContext = {
     workspace: config.workspace,
     commandTimeoutMs: config.commandTimeoutMs,
     jobTimeoutMs: config.jobTimeoutMs,
     memoryStore,
+    scheduler,
+    todoStore,
+    vaults,
+    skills,
+    webSearch: config.webSearch,
     // 记忆按作用域分层：项目 > 角色 > 全局。写只写最具体那层，
     // 读从近到远第一个有值的就是答案——换项目自然看不到别的项目的约定
     remember: (ns: string, key: string, value: unknown, scope?: { role?: string; project?: string }) =>
@@ -192,6 +215,7 @@ async function main() {
   };
 
   const toolRegistry = new ToolRegistry();
+  toolRegistry.registerAll(mcpTools);
 
   // llm 形态下任务由 Router 派发，能力必须在这里就挂好，否则派出来的任务调不了工具
   router.setAgentDefaults({
@@ -201,9 +225,6 @@ async function main() {
     maxSteps: config.maxToolSteps,
     onToolEvent: (e) => renderTool(e),
   });
-
-  /** 定时提醒：到点在对应会话里主动发声 */
-  const scheduler = new Scheduler();
 
   /** 文件变化监听：等某件事发生时主动出声 */
   const watcher = new Watcher();
@@ -279,6 +300,19 @@ async function main() {
   memoryNotice = (summary) => {
     printLine(C.dim(`  ✦ 已自动沉淀个人记忆：${summary}`));
   };
+  scheduler.setDefaultFire((rm) => {
+    const tag = rm.rule ? `周期提醒(${rm.spec})` : "提醒";
+    printLine(C.yellow(`⏰ [${rm.threadId}] ${tag}：${rm.text}`));
+    router.post(
+      createEvent("timer", rm.text, {
+        threadId: rm.threadId,
+        meta: { channel: "terminal", sender: "定时器", routine: Boolean(rm.rule) },
+        triggerId: `timer_${rm.id}_${rm.at}`,
+      }),
+    );
+    if (!streamingTaskId) prompt();
+  });
+  const missedReminders = scheduler.recover();
 
   // 巡检：先由模型判「是在推进 / 偏了 / 卡死」，判不出来或久到离谱再按阈值兜底
   const judge = createModelJudge({
@@ -491,6 +525,14 @@ async function main() {
     });
     out(C.dim("  /retry <序号> 重跑，/tasks 查看全部") + "\n\n");
   }
+  if (missedReminders.length > 0) {
+    out(C.yellow(`⏰ 离线期间有 ${missedReminders.length} 条到点提醒：`) + "\n");
+    missedReminders.forEach((m, i) => {
+      const dt = new Date(m.scheduledAt).toLocaleString("zh-CN", { hour12: false });
+      out(C.dim(`   ${i + 1}. [${dt}] ${m.text}${m.recurring ? "（已顺延下一次）" : ""}`) + "\n");
+    });
+    out("\n");
+  }
 
   rl.on("line", async (line) => {
     // 审批答复优先
@@ -537,8 +579,13 @@ async function main() {
               C.dim("  /usage        查看模型调用次数、Token 消耗与容灾统计"),
               C.dim("  /persona      查看助理眼中的「你」（L1 核心画像与记忆规模）"),
               C.dim("  /memory [子命令] 管理个人记忆（search / history / add / forget）"),
+              C.dim("  /todos  [done <序号> | add <内容>] 查看或管理待办事项"),
+              C.dim("  /goals        查看长期个人目标与进度"),
+              C.dim("  /log    [分类] 查看最近的随手记（记账/健康/闪念）"),
+              C.dim("  /vaults       查看已挂载的个人本地知识库与技能包"),
+              C.dim("  /mcp          查看已连接的外部 MCP 服务与工具"),
               C.dim("  /perm         查看当前权限策略"),
-              C.dim("  /remind 10m X 定时提醒（支持 10m / 2h / 13:30 / 明天 9:00 / 每天 9:00）"),
+              C.dim("  /remind <时间> <内容> 持久化提醒（10m / 明天 9:00 / 工作日 9:00 / 每周五 16:30）"),
               C.dim("  /reminders    查看待触发的提醒，/unremind <序号> 取消"),
               C.dim("  /watch <路径>  文件或目录变化时主动提示"),
               C.dim("  /watches      查看正在监听的路径，/unwatch <序号> 取消"),
@@ -607,40 +654,40 @@ async function main() {
         }
 
         case "/remind": {
-          const m = arg.match(/^(每天|天天|每日|明天)?\s*(\S+)\s+([\s\S]+)$/);
-          if (!m) {
+          // 从前缀尝试最长的合法时间规格（支持 1~3 个词，如“每月 15号 10:00 内容”或“每周五 16:30 内容”）
+          const tokens = arg.trim().split(/\s+/).filter(Boolean);
+          let when = "";
+          let text = "";
+          for (const take of [3, 2, 1]) {
+            if (tokens.length > take) {
+              const candidate = tokens.slice(0, take).join(" ");
+              if (parseWhenSpec(candidate)) {
+                when = candidate;
+                text = tokens.slice(take).join(" ");
+                break;
+              }
+            }
+          }
+          if (!when || !text) {
             out(
               C.dim(
-                "  用法：/remind 10m 提醒内容（支持 10m / 2h / 13:30 / 明天 9:00 / 每天 9:00）",
+                "  用法：/remind <时间> <内容>（如 10m / 13:30 / 明天 9:00 / 工作日 9:00 / 每周五 16:30 / 每月 15号 10:00）",
               ) + "\n",
             );
             return prompt();
           }
-          const [, prefix, clock, text] = m;
-          const when = prefix ? `${prefix} ${clock}` : clock;
-          const r = scheduler.schedule(when, text, activeThread, (rm) => {
-            const tag = rm.daily ? "每日提醒" : "提醒";
-            printLine(C.yellow(`⏰ [${rm.threadId}] ${tag}：${rm.text}`));
-            // 到点不只是响一声：这是系统里最典型的 Trigger，要交给调度层判断
-            // 是提醒用户、还是顺手把事情办了。只打印一行等于把主动性关在门外。
-            router.post(
-              createEvent("timer", rm.text, {
-                threadId: rm.threadId,
-                meta: { channel: "terminal", sender: "定时器", routine: true },
-                triggerId: `timer_${rm.id}_${rm.at}`,
-              }),
-            );
-            if (!streamingTaskId) prompt();
-          });
+          const r = scheduler.schedule(when, text, activeThread);
           if (!r.ok) {
             out(C.red("  " + r.error) + "\n");
             return prompt();
           }
-          const at = new Date(r.reminder.at).toLocaleTimeString("zh-CN", {
+          const at = new Date(r.reminder.at).toLocaleString("zh-CN", {
+            month: "2-digit",
+            day: "2-digit",
             hour: "2-digit",
             minute: "2-digit",
           });
-          const repeat = r.reminder.daily ? C.cyan(" 每天") : "";
+          const repeat = r.reminder.rule ? C.cyan(` [${r.reminder.spec}]`) : "";
           out(
             C.green(`  ⏰ 已排定${repeat} ${at}`) +
               C.dim(`（${describeWait(r.waitMs)}）`) +
@@ -663,7 +710,7 @@ async function main() {
               hour: "2-digit",
               minute: "2-digit",
             });
-            const repeat = rm.daily ? C.cyan(" 每天") : "";
+            const repeat = rm.rule ? C.cyan(` [${rm.spec}]`) : "";
             out(`  ${i + 1}. ${at}${repeat}  ${rm.text}  ${C.dim(`(${rm.threadId})`)}` + "\n");
           });
           out(C.dim("  → /unremind <序号> 取消") + "\n\n");
@@ -1077,6 +1124,118 @@ async function main() {
           return prompt();
         }
 
+        case "/todo":
+        case "/todos": {
+          const trimmed = arg.trim();
+          if (trimmed.startsWith("done ")) {
+            const target = trimmed.slice(5).trim();
+            const done = todoStore.updateTodo(target, { status: "done" });
+            out(
+              done
+                ? C.green(`  ✓ 已完成待办：${done.title}`) + "\n"
+                : C.red(`  未找到待办 ${target}`) + "\n",
+            );
+            return prompt();
+          }
+          if (trimmed.startsWith("add ")) {
+            const title = trimmed.slice(4).trim();
+            if (!title) {
+              out(C.dim("  用法：/todos add <待办标题>") + "\n");
+              return prompt();
+            }
+            const item = todoStore.addTodo({ title });
+            out(C.green(`  + 已添加待办 [${item.id}]：${item.title}`) + "\n");
+            return prompt();
+          }
+          const items = todoStore.listTodos({ status: trimmed === "all" ? undefined : "open" });
+          if (items.length === 0) {
+            out(C.dim("  没有未完成的待办事项（可直接跟助理说“加个待办…”，或用 /todos add <标题>）") + "\n");
+            return prompt();
+          }
+          out("\n");
+          items.forEach((t, i) => {
+            const pri =
+              t.priority === "high" ? C.red("高") : t.priority === "low" ? C.dim("低") : C.yellow("中");
+            const due = t.dueAt ? C.dim(` · 截止 ${t.dueAt}`) : "";
+            const st = t.status === "done" ? C.green("✓") : `${i + 1}.`;
+            out(`  ${st} [${pri}/${t.domain}] ${t.title}${due}  ${C.dim(`(${t.id})`)}\n`);
+          });
+          out(C.dim("  → /todos done <序号> 标记完成 · /todos all 查看含已完成\n\n"));
+          return prompt();
+        }
+
+        case "/goals": {
+          const goals = todoStore.listGoals();
+          if (goals.length === 0) {
+            out(C.dim("  暂无长期目标（可直接跟助理说“帮我立个目标…”）") + "\n");
+            return prompt();
+          }
+          out("\n");
+          for (const g of goals) {
+            const bar = `${g.progress}%`.padStart(4);
+            const target = g.targetDate ? C.dim(` → ${g.targetDate}`) : "";
+            out(`  ${C.cyan(bar)} [${g.domain}/${g.status}] ${g.title}${target}  ${C.dim(`(${g.id})`)}\n`);
+          }
+          out("\n");
+          return prompt();
+        }
+
+        case "/log": {
+          const cat = arg.trim() || undefined;
+          const logs = todoStore.listQuickLogs({ category: cat, days: 14 });
+          if (logs.length === 0) {
+            out(C.dim("  近 14 天暂无随手记（可直接说“记一笔午饭 35 元”或“夜跑 5 公里”）") + "\n");
+            return prompt();
+          }
+          out("\n");
+          for (const l of logs) {
+            const dt = new Date(l.happenedAt).toISOString().slice(0, 10);
+            const val = l.amount !== undefined ? C.yellow(` ${l.amount}${l.unit ?? ""}`) : "";
+            out(`  ${C.dim(dt)} ${C.cyan(`#${l.category}`)}${val}  ${l.summary}\n`);
+          }
+          out("\n");
+          return prompt();
+        }
+
+        case "/vaults": {
+          const mounts = vaults.listMounts();
+          const allSkills = skills.list();
+          out(`\n  ${C.bold("已挂载个人知识库（Vaults）")}\n`);
+          if (mounts.length === 0) {
+            out(C.dim("    （未挂载，可在 ~/.pocketagent/config.json 的 vaults 数组中配置笔记目录）\n"));
+          } else {
+            for (const m of mounts) {
+              const st = m.exists ? C.green(m.mode) : C.red("路径不存在");
+              out(`    ${m.name.padEnd(12)} ${st}  ${m.path}\n`);
+            }
+          }
+          out(`\n  ${C.bold(`个人技能包（Skills，共 ${allSkills.length} 个）`)}\n`);
+          if (allSkills.length === 0) {
+            out(C.dim(`    （可在 ${path.join(ensureStateDir(), "skills")} 放置 .md 工作流模板）\n`));
+          } else {
+            for (const s of allSkills) {
+              out(`    ${C.cyan(s.name.padEnd(16))} ${s.description}\n`);
+            }
+          }
+          out("\n");
+          return prompt();
+        }
+
+        case "/mcp": {
+          const srvs = mcpHub.listServers();
+          if (srvs.length === 0) {
+            out(C.dim("  未配置外部 MCP 服务（可在 ~/.pocketagent/config.json 的 mcpServers 中添加）") + "\n");
+            return prompt();
+          }
+          out("\n");
+          for (const s of srvs) {
+            out(`  ${C.bold(s.server)} ${C.dim(`[默认权限=${s.trust}]`)} · 工具 ${s.tools.length} 个\n`);
+            for (const t of s.tools) out(`    - ${C.dim(t)}\n`);
+          }
+          out("\n");
+          return prompt();
+        }
+
         case "/tasks": {
           const running = router.listTasks().filter((t) => !t.hidden);
           const interrupted = router.listInterrupted();
@@ -1249,15 +1408,17 @@ async function main() {
         case "/exit":
         case "/quit": {
           closed = true;
-          scheduler.clear();
+          scheduler.stopTimers();
           watcher.clear();
           watchdog.stop();
           void (async () => {
             await drain("等待");
+            await mcpHub.closeAll();
             await memoryExtractor?.flush();
             // 退出前把最后一次快照刷完：留一份只在内存里的任务表等于没存
             if (taskStore instanceof StateTaskStore) await taskStore.flush();
             memoryStore.close();
+            todoStore.close();
             out(C.dim("  再见。") + "\n");
             saveHistory(rl.history);
             rl.close();
@@ -1303,8 +1464,11 @@ async function main() {
     saveHistory(rl.history);
     void (async () => {
       await drain();
+      scheduler.stopTimers();
+      await mcpHub.closeAll();
       await memoryExtractor?.flush();
       memoryStore.close();
+      todoStore.close();
       out("\n");
       process.exit(0);
     })();

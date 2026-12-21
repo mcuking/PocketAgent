@@ -111,6 +111,12 @@ default › 已创建 notes/todo.md，三条待办分别是……
 | `read_file` | 读工作区文件 | allow |
 | `list_dir` | 列目录 | allow |
 | `memory_search` / `memory_upsert` / `memory_forget` | 混合检索、演进更新或擦除三层个人记忆（L1 画像 / L2 经历 / L3 人物与偏好） | allow |
+| `schedule_create` / `schedule_list` / `schedule_cancel` | 创建/查看/取消持久化定时提醒（支持工作日、每周、每月、Cron，重启不丢） | allow |
+| `todo_manage` / `goal_manage` / `quick_log` | 管理个人待办、长期目标与生活随手记（记账/运动健康/闪念汇总） | allow |
+| `web_search` / `web_fetch` | 联网搜索与网页正文净化提取（内置本机/内网 SSRF 拦截） | allow |
+| `vault_list` / `vault_search` / `vault_read` / `vault_write` | 跨已挂载的本地个人知识库检索与读写（`vault_write` 默认 `ask` 且受只读保护） | allow / ask |
+| `load_skill` | 按需加载 `~/.pocketagent/skills/` 下的个人工作流模板 | allow |
+| `mcp__<server>__<tool>` | 外部标准 MCP 服务工具（支持 `stdio` 与 `HTTP`） | ask（可配） |
 | `update_memory` | 写入长期记忆（兼容旧接口） | allow |
 | `write_file` | 写文件 | ask |
 | `edit_file` | 精确替换 | ask |
@@ -146,6 +152,8 @@ default › 已创建 notes/todo.md，三条待办分别是……
 | `/usage` | 查看模型调用次数、Token 消耗与容灾统计 |
 | `/persona` | 查看助理眼中的「你」（L1 核心画像与三层记忆统计） |
 | `/memory [子命令]` | 管理个人记忆（`search` 检索 / `history` 看习惯演变 / `add` 手动添加 / `forget` 彻底擦除） |
+| `/todos` / `/goals` / `/log` | 查看或管理个人待办、长期目标与随手记账/健康记录 |
+| `/vaults` / `/mcp` | 查看已挂载的个人本地知识库、技能包与外部 MCP 服务 |
 | `/perm` | 查看当前权限策略 |
 | `/remind 10m 开会` | 定时提醒（`10m` / `2h` / `13:30` / `明天 9:00` / `每天 9:00`） |
 | `/reminders` | 列出待触发的提醒（带序号） |

@@ -125,6 +125,7 @@ const ROUTER_PROMPT = `你是 PocketAgent 的 Router，一个常驻的调度中�
 「看一眼就够」的小事（确认一个文件在不在、瞥一行内容）。凡是需要多步、需要写东西、
 需要试错的，一律派给 Worker——你被新消息打断的代价比 Worker 高。
 同时你拥有个人记忆工具（memory_search / memory_upsert / memory_forget）：需要查用户过往经历或某位联系人背景时先调 memory_search；用户交代个人习惯、阶段目标或要求忘掉某事时可直接调 memory_upsert / memory_forget。
+对于一句话就能办妥的日常助理事务——设提醒（schedule_create / schedule_list / schedule_cancel）、记待办与目标（todo_manage / goal_manage）、随手记账/健康/闪念（quick_log）——你可以直接调用工具当场完成，不必派 Worker；需要联网多步调研（web_search / web_fetch）、深入检索多篇知识库文档或调用耗时外部 MCP 工具时，再调用 dispatch_worker 派给后台 Worker。
 run_shell 是后台作业：调用后立刻返回 job id，命令在后台跑，结束时你会收到结果消息；
 要不要继续别的活由你判断，跑偏了用 stop_job 掐掉。
 
@@ -323,6 +324,14 @@ const LOCAL_TOOL_NAMES = [
   "memory_upsert",
   "memory_forget",
   "update_memory",
+  "schedule_create",
+  "schedule_list",
+  "schedule_cancel",
+  "todo_manage",
+  "goal_manage",
+  "quick_log",
+  "vault_list",
+  "vault_search",
 ];
 
 /** 单条回调结果内联进上下文时的上限：超出的部分留在窗口外，靠 read_task 取 */
@@ -906,11 +915,10 @@ export class RouterSession {
           const id = str("jobId");
           return this.deps.jobs?.stop(id) ? `已终止 ${id}` : `没有在跑的作业 ${id}`;
         }
-        case "read_file":
-        case "list_dir":
-        case "run_shell":
-          return await this.runLocalTool(name, args);
         default:
+          if (LOCAL_TOOL_NAMES.includes(name)) {
+            return await this.runLocalTool(name, args);
+          }
           return `错误：没有名为 ${name} 的工具`;
       }
     } catch (err) {
@@ -974,6 +982,9 @@ export class RouterSession {
     if (verdict?.decision === "deny") {
       return `已被拒绝：${verdict.reason ?? "用户不允许"}。不要重复调用，换个方式或说明做不了。`;
     }
-    return await spec.run(args, local.context);
+    return await spec.run(args, {
+      ...local.context,
+      threadId: this.batchThreadIds[0] ?? local.context.threadId,
+    });
   }
 }
