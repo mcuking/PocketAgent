@@ -33,8 +33,11 @@ import { BACKGROUND_GRACE_MS, deriveStage } from "./stage.js";
 import { Inbox } from "./inbox.js";
 import { DraftStore, type Draft } from "./speculative.js";
 import type { ChatMessage, LLM } from "./llm.js";
+import type { ModelHub } from "./models.js";
 import type { RunOptions, WorkerHandle } from "./worker.js";
 import type { LongTermMemory, WorkingMemory } from "./memory.js";
+import type { PersonalMemoryStore } from "./memory-store.js";
+import type { MemoryExtractor } from "./memory-extractor.js";
 import type { SessionStore } from "./sessions.js";
 import type { TaskStore } from "./tasks.js";
 import { planTasks, type PlannerMode, type TaskPlan } from "./planner.js";
@@ -51,8 +54,19 @@ export type RouterMode = "program" | "llm";
 
 export interface RouterOptions {
   llm: LLM;
+  /**
+   * 多提供商分层模型中枢（可选）。
+   * 传入后：Router 调度、历史压缩、规划默认走 `fast` 槽位；
+   * Worker 执行按任务的 `modelTier`、会话绑定模型或 `smart` 槽位选模。
+   * 不传时退回全部使用 `llm`，旧调用点与单测行为不变。
+   */
+  modelHub?: ModelHub;
   longTerm: LongTermMemory;
   working: WorkingMemory;
+  /** 三层个人记忆库（P9，可选）：传入后自动按当前问题动态组装画像与相关记忆 */
+  memoryStore?: PersonalMemoryStore;
+  /** 后台无感记忆提炼与纠偏学习器（P9，可选） */
+  memoryExtractor?: MemoryExtractor;
   workers: WorkerHandle[];
   /** 活跃会话上限（默认 5，对应"人只能同时跟进 3~5 个会话"） */
   maxActiveThreads?: number;
@@ -75,7 +89,7 @@ export interface RouterOptions {
   /** llm 模式下 Router 单轮最多几次模型调用（默认 6） */
   routerMaxSteps?: number;
   /** 每次派活前取一份上下文（长期记忆摘要），避免调度决策脱离事实 */
-  notes?: () => Promise<string[]> | string[];
+  notes?: (ctx?: { query?: string; threadId?: string }) => Promise<string[]> | string[];
   /** Router 会话本身出错时通知（模型不可用等）；不影响后续事件 */
   onRouterError?: (err: Error) => void;
   /** 每一轮调度结束（无论是否说话），UI 用来收尾提示符 */
@@ -125,8 +139,13 @@ export class Router {
   /** 后台作业：Router 与 Worker 共用，全双工的执行底座 */
   readonly jobs = new JobManager();
   private llm: LLM;
+  private modelHub?: ModelHub;
+  /** 会话级固定的模型标识或档位（/model --thread 绑定） */
+  private threadModels = new Map<string, string>();
   private longTerm: LongTermMemory;
   private working: WorkingMemory;
+  private memoryStore?: PersonalMemoryStore;
+  private memoryExtractor?: MemoryExtractor;
   private workers: WorkerHandle[];
   private maxActiveThreads: number;
   private agentDefaults: RunOptions;
@@ -138,7 +157,7 @@ export class Router {
   private mode: RouterMode;
   private onReply?: (text: string, info: RouterTurnInfo) => void;
   private routerMaxSteps: number;
-  private notesProvider?: () => Promise<string[]> | string[];
+  private notesProvider?: (ctx?: { query?: string; threadId?: string }) => Promise<string[]> | string[];
   private onRouterError?: (err: Error) => void;
   private onRouterTurn?: (info: RouterTurnInfo) => void;
   private routerSession?: RouterSession;
@@ -206,8 +225,11 @@ export class Router {
 
   constructor(opts: RouterOptions) {
     this.llm = opts.llm;
+    this.modelHub = opts.modelHub;
     this.longTerm = opts.longTerm;
     this.working = opts.working;
+    this.memoryStore = opts.memoryStore;
+    this.memoryExtractor = opts.memoryExtractor;
     this.workers = opts.workers;
     this.maxActiveThreads = opts.maxActiveThreads ?? 5;
     this.agentDefaults = opts.agentDefaults ?? {};
@@ -275,6 +297,59 @@ export class Router {
     return this.plannerMode;
   }
 
+  getModelHub(): ModelHub | undefined {
+    return this.modelHub;
+  }
+
+  getMemoryStore(): PersonalMemoryStore | undefined {
+    return this.memoryStore;
+  }
+
+  getMemoryExtractor(): MemoryExtractor | undefined {
+    return this.memoryExtractor;
+  }
+
+  private async resolveNotes(query: string, threadId?: string): Promise<string[] | undefined> {
+    if (this.notesProvider) {
+      return await this.notesProvider({ query, threadId });
+    }
+    if (this.memoryStore) {
+      const scope = threadId ? this.scopeFor(threadId) : undefined;
+      return this.memoryStore.buildContextNotes(query, scope);
+    }
+    return undefined;
+  }
+
+  /** 为指定会话绑定（或清除）固定模型/档位 */
+  setThreadModel(threadId: string, specOrRole?: string): void {
+    const trimmed = specOrRole?.trim();
+    if (!trimmed) this.threadModels.delete(threadId);
+    else this.threadModels.set(threadId, trimmed);
+  }
+
+  getThreadModel(threadId: string): string | undefined {
+    return this.threadModels.get(threadId);
+  }
+
+  listThreadModels(): Record<string, string> {
+    return Object.fromEntries(this.threadModels.entries());
+  }
+
+  /** 调度/压缩/拆单用的轻量模型：有 ModelHub 走 fast 槽位，否则退回默认 llm */
+  private fastLLM(): LLM {
+    return this.modelHub ? this.modelHub.forRole("fast") : this.llm;
+  }
+
+  /** 解析某个任务实际使用的执行模型 */
+  private resolveTaskLLM(task: Task, opts: RunOptions): LLM {
+    if (!this.modelHub) return this.llm;
+    const requested =
+      opts.modelTier?.trim() ||
+      task.modelTier?.trim() ||
+      this.threadModels.get(task.threadId);
+    return this.modelHub.resolve(requested);
+  }
+
   /** 订阅任务状态变化 */
   onTaskChange(listener: TaskListener): () => void {
     this.listeners.add(listener);
@@ -307,7 +382,11 @@ export class Router {
     const origin = byId ?? byIndex;
     if (!origin) return null;
     this.interrupted = this.interrupted.filter((t) => t.id !== origin.id);
-    const task = this.createTask(origin.goal, origin.threadId);
+    const task = this.createTask(
+      origin.goal,
+      origin.threadId,
+      origin.modelTier ? { modelTier: origin.modelTier } : undefined,
+    );
     this.taskOpts.set(task.id, opts);
     // 重跑后立刻把「剩下的中断任务」写回去，避免快照还指着已经重跑的那条
     this.persist();
@@ -671,7 +750,7 @@ export class Router {
       const toolContext = this.agentDefaults.toolContext;
       const registry = this.agentDefaults.registry;
       this.routerSession = new RouterSession({
-        llm: this.llm,
+        llm: this.fastLLM(),
         sessions: this.sessions,
         contextBudget: this.contextBudget,
         maxSteps: this.routerMaxSteps,
@@ -687,6 +766,15 @@ export class Router {
           rules: this.intake.rules ?? [],
           allowedSenders: this.intake.allowedSenders,
         }),
+        notes: async (query, threadId) => (await this.resolveNotes(query, threadId)) ?? [],
+        onUserExchange: ({ userText, assistantText, threadId }) => {
+          this.memoryExtractor?.scheduleExchange({
+            userText,
+            assistantText,
+            threadId,
+            scope: threadId ? this.scopeFor(threadId) : undefined,
+          });
+        },
         reply: (text, threadId) => {
           // 自己说的话也进账本：别人回它的时候，"回复了谁"才指得回来
           const id = `agent_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
@@ -707,7 +795,7 @@ export class Router {
           adoptDraft: (id: string) => this.adoptDraft(id),
           dropDraft: (id: string) => this.dropDraft(id),
         },
-        dispatch: (goal, threadId) => this.dispatchFromRouter(goal, threadId),
+        dispatch: (goal, threadId, modelTier) => this.dispatchFromRouter(goal, threadId, modelTier),
         listTasks: () => [...this.tasks.values()].filter((t) => !t.hidden),
         getTask: (id) => this.tasks.get(id),
         // 任务在跑 → 立即注入（下一步就看得到）；还在排队 → 排进队列，等轮到它
@@ -744,9 +832,12 @@ export class Router {
   }
 
   /** Router 派活：没指定会话就自动开一个，保证不同话题并行 */
-  private dispatchFromRouter(goal: string, threadId?: string): Task {
+  private dispatchFromRouter(goal: string, threadId?: string, modelTier?: string): Task {
     const thread = threadId || `th_${++this.autoThreadSeq}`;
-    return this.submit(goal, thread, this.agentDefaults);
+    return this.submit(goal, thread, {
+      ...this.agentDefaults,
+      ...(modelTier ? { modelTier } : {}),
+    });
   }
 
   /**
@@ -757,6 +848,12 @@ export class Router {
     const task = this.tasks.get(id);
     if (!task) return false;
     if (task.status !== "running" && task.status !== "queued") return false;
+    this.memoryExtractor?.scheduleSteer({
+      note,
+      taskGoal: task.goal,
+      threadId: task.threadId,
+      scope: this.scopeFor(task.threadId),
+    });
     this.submit(
       `补充要求（在上一件事的基础上调整）：${note}`,
       task.threadId,
@@ -776,6 +873,12 @@ export class Router {
     if (!queue || !task || task.status !== "running") return false;
     queue.push(note);
     this.traceFor(id).push({ kind: "note", name: "steer", summary: note });
+    this.memoryExtractor?.scheduleSteer({
+      note,
+      taskGoal: task.goal,
+      threadId: task.threadId,
+      scope: this.scopeFor(task.threadId),
+    });
     return true;
   }
 
@@ -994,7 +1097,7 @@ export class Router {
     const history = this.historyFor(threadId);
     if (this.contextBudget === false) return history;
 
-    const result = await compactHistory(history, this.llm, this.contextBudget);
+    const result = await compactHistory(history, this.fastLLM(), this.contextBudget);
     if (!result.compacted) return history;
 
     this.histories.set(threadId, result.messages);
@@ -1063,7 +1166,11 @@ export class Router {
    * 需要拆分多件事时用 planAndSubmit。
    */
   submit(text: string, threadId = "default", opts: RunOptions = {}): Task {
-    const task = this.createTask(text, threadId);
+    const task = this.createTask(
+      text,
+      threadId,
+      opts.modelTier ? { modelTier: opts.modelTier } : undefined,
+    );
     this.taskOpts.set(task.id, opts);
     this.pump();
     return task;
@@ -1108,7 +1215,7 @@ export class Router {
 
   /** 只做规划，不派发；UI 需要先知道会拆成几个任务再决定怎么渲染 */
   async plan(text: string, notes?: string[]): Promise<TaskPlan> {
-    return planTasks(text, { mode: this.plannerMode, llm: this.llm, notes });
+    return planTasks(text, { mode: this.plannerMode, llm: this.fastLLM(), notes });
   }
 
   /** 按已有规划派发（与 plan 配合使用） */
@@ -1291,16 +1398,18 @@ export class Router {
       }
       outerToolEvent?.(event);
     };
-    if (!runOpts.notes && this.notesProvider) {
+    if (!runOpts.notes) {
       try {
-        runOpts.notes = await this.notesProvider();
+        runOpts.notes = await this.resolveNotes(task.goal, task.threadId);
       } catch {
         // 取不到记忆不影响干活
       }
     }
 
     try {
-      task.result = await worker.run(task, this.llm, this.working, runOpts);
+      const workerLlm = this.resolveTaskLLM(task, runOpts);
+      if (workerLlm.modelName) task.modelUsed = workerLlm.modelName;
+      task.result = await worker.run(task, workerLlm, this.working, runOpts);
       task.status = "done";
 
       history.push({ role: "user", content: task.goal });
@@ -1310,6 +1419,15 @@ export class Router {
       this.histories.set(task.threadId, history);
       // 子任务会话只是并行执行的内部切片，不落盘，避免污染 /sessions 列表
       if (!task.hidden) this.sessions?.save(task.threadId, history);
+      // program 形态下消息不经过常驻 RouterSession，在这里补齐后台隐式提炼
+      if (this.mode !== "llm" && !task.hidden && !task.speculative) {
+        this.memoryExtractor?.scheduleExchange({
+          userText: task.goal,
+          assistantText: task.result,
+          threadId: task.threadId,
+          scope: this.scopeFor(task.threadId),
+        });
+      }
     } catch (err) {
       task.status = "failed";
       task.result = err instanceof Error ? err.message : String(err);

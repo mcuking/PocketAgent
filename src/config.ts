@@ -8,6 +8,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import type { ModelsConfig } from "./models.js";
 
 export type PermissionAction = "allow" | "ask" | "deny";
 
@@ -40,6 +41,11 @@ export interface PocketConfig {
    * 不设则写本地 `~/.pocketagent`。不做自动发现——算错一次状态就写到别人机器上了。
    */
   stateUrl?: string;
+  /**
+   * 多提供商与按职责分层模型路由配置（可选）。
+   * 不写时自动从 DEEPSEEK_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY 推导。
+   */
+  models?: ModelsConfig;
 }
 
 export const DEFAULT_CONFIG: PocketConfig = {
@@ -49,6 +55,9 @@ export const DEFAULT_CONFIG: PocketConfig = {
     read_file: "allow",
     list_dir: "allow",
     update_memory: "allow",
+    memory_search: "allow",
+    memory_upsert: "allow",
+    memory_forget: "allow",
     write_file: "ask",
     edit_file: "ask",
     run_shell: "ask",

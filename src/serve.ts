@@ -13,8 +13,9 @@ import readline from "node:readline";
 import {
   Router,
   ReActWorker,
-  DeepSeekLLM,
-  FileLongTerm,
+  ModelHub,
+  PersonalMemoryStore,
+  MemoryExtractor,
   FileSessionStore,
   FileTaskStore,
   StateTaskStore,
@@ -25,27 +26,8 @@ import {
   ToolRegistry,
   ensureStateDir,
   loadConfig,
-  type ChatMessage,
-  type LLM,
 } from "./index.js";
 import { startServer } from "./server.js";
-
-class FallbackLLM implements LLM {
-  async complete(messages: ChatMessage[]): Promise<string> {
-    const q = messages[messages.length - 1]?.content ?? "";
-    return `（模拟模型）收到：「${q}」。配置 DEEPSEEK_API_KEY 后才有真实回答。`;
-  }
-}
-
-function pickLLM(): { llm: LLM; label: string } {
-  const apiKey = process.env.DEEPSEEK_API_KEY;
-  if (!apiKey) return { llm: new FallbackLLM(), label: "模拟模型（未配置 DEEPSEEK_API_KEY）" };
-  const model = process.env.DEEPSEEK_MODEL ?? "deepseek-chat";
-  return {
-    llm: new DeepSeekLLM({ apiKey, baseUrl: process.env.DEEPSEEK_BASE_URL, model }),
-    label: `${model} @ ${process.env.DEEPSEEK_BASE_URL ?? "https://api.deepseek.com/v1"}`,
-  };
-}
 
 function parsePort(argv: string[]): number {
   const flag = argv.find((a) => a.startsWith("--port="));
@@ -57,13 +39,27 @@ function parsePort(argv: string[]): number {
 
 export async function runServe(argv: string[]): Promise<void> {
   const config = loadConfig();
-  const { llm, label } = pickLLM();
   const port = parsePort(argv);
   const token = process.env.POCKETAGENT_TOKEN?.trim() || undefined;
 
   const stateDir = ensureStateDir();
   const line = (s = "") => process.stdout.write(s + "\n");
-  const longTerm = new FileLongTerm(path.join(stateDir, "memory"));
+  const modelHub = new ModelHub({
+    config: config.models,
+    onFallback: (n) => line(`[model-hub] 容灾切换 ${n.fromSpec} -> ${n.toSpec}（${n.error.slice(0, 100)}）`),
+  });
+  const llm = modelHub.forRole("smart");
+  const label = modelHub.describeSummary();
+  const memoryStore = new PersonalMemoryStore(path.join(stateDir, "memory.db"));
+  memoryStore.importLegacyJsonDir(path.join(stateDir, "memory"));
+  const memoryExtractor = modelHub.isMock
+    ? undefined
+    : new MemoryExtractor({
+        llm: modelHub.forRole("fast"),
+        store: memoryStore,
+        onExtracted: (items) =>
+          line(`[memory] 后台提炼 ${items.length} 条记忆：${items.map((i) => i.item.key).join(", ")}`),
+      });
   // 状态后端：设了 POCKETAGENT_STATE_URL 就把状态放远端，计算仍在这台机器上
   const stateBackend = openBackend({
     stateUrl: config.stateUrl,
@@ -82,28 +78,22 @@ export async function runServe(argv: string[]): Promise<void> {
     workspace: config.workspace,
     commandTimeoutMs: config.commandTimeoutMs,
     jobTimeoutMs: config.jobTimeoutMs,
+    memoryStore,
     // 记忆按作用域分层：项目 > 角色 > 全局。写只写最具体那层，
     // 读从近到远第一个有值的就是答案——换项目自然看不到别的项目的约定
     remember: (ns: string, key: string, value: unknown, scope?: { role?: string; project?: string }) =>
-      new ScopedMemory(longTerm, scope ?? {}).set(ns, key, value),
+      new ScopedMemory(memoryStore, scope ?? {}).set(ns, key, value),
     recall: async (ns: string, scope?: { role?: string; project?: string }) =>
-      (await new ScopedMemory(longTerm, scope ?? {}).all(ns)).map((i) => ({ key: i.key, value: i.value })),
+      (await new ScopedMemory(memoryStore, scope ?? {}).all(ns)).map((i) => ({ key: i.key, value: i.value })),
   };
   const toolRegistry = new ToolRegistry();
 
-  const notesOf = async (): Promise<string[]> => {
-    const notes: string[] = [];
-    for (const ns of ["user", "project"]) {
-      for (const item of (await longTerm.all(ns)).slice(0, 12)) {
-        notes.push(`${ns}/${item.key}：${typeof item.value === "string" ? item.value : JSON.stringify(item.value)}`);
-      }
-    }
-    return notes;
-  };
-
   const router = new Router({
     llm,
-    longTerm,
+    modelHub,
+    longTerm: memoryStore,
+    memoryStore,
+    memoryExtractor,
     working: new InMemoryWorking(),
     workers: [1, 2, 3].map((i) => new ReActWorker(`w${i}`)),
     sessions: new FileSessionStore(path.join(stateDir, "sessions")),
@@ -112,7 +102,6 @@ export async function runServe(argv: string[]): Promise<void> {
     mode: config.router,
     onReply: (text) => line(`router › ${text}`),
     onRouterError: (err) => line(`router 出错：${err.message}`),
-    notes: () => notesOf(),
     agentDefaults: {
       registry: toolRegistry,
       permissions,
@@ -131,7 +120,6 @@ export async function runServe(argv: string[]): Promise<void> {
       permissions,
       toolContext,
       maxSteps: config.maxToolSteps,
-      notes: await notesOf(),
     },
   });
 
@@ -146,6 +134,12 @@ export async function runServe(argv: string[]): Promise<void> {
   line("  POST /retry           {\"index\":1} 重跑上次没跑完的任务");
   line("  GET  /events           SSE 任务状态流");
   line("  GET  /tasks            任务与中断列表");
+  line("  GET  /models           模型槽位与提供商列表（?refresh=1 拉取远端目录）");
+  line("  POST /model            切换角色槽位或指定会话模型");
+  line("  GET  /usage            Token 用量与容灾统计");
+  line("  GET  /persona          查看 L1 核心画像与记忆分层统计");
+  line("  GET  /memories         查看/混合检索个人记忆（?q=关键词&layer=...）");
+  line("  POST /memories         新增或演进个人记忆，DELETE /memories/:id 擦除");
   line("");
   line("Ctrl+C 退出");
 
@@ -163,6 +157,8 @@ export async function runServe(argv: string[]): Promise<void> {
   });
 
   await server.close();
+  await memoryExtractor?.flush();
+  memoryStore.close();
   line("");
   line("已停止。");
 }

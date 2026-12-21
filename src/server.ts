@@ -16,6 +16,8 @@
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import type { Router } from "./router.js";
+import { isModelRole } from "./models.js";
+import type { MemoryLayer } from "./memory-store.js";
 import type { Task } from "./types.js";
 import { createEvent } from "./events.js";
 
@@ -76,6 +78,7 @@ function readBody(req: http.IncomingMessage): Promise<string> {
 interface Payload {
   text: string;
   thread?: string;
+  modelTier?: string;
   meta?: Record<string, unknown>;
   /** 来源系统的原始消息 id：重投时它不变，幂等去重靠它 */
   triggerId?: string;
@@ -92,6 +95,7 @@ function extractPayload(raw: string, contentType: string): Payload {
 
     const thread =
       str(body.thread) ?? str(body.threadId) ?? str(body.channel);
+    const modelTier = str(body.modelTier) ?? str(body.model);
 
     const senderObj =
       body.sender && typeof body.sender === "object" ? (body.sender as Record<string, unknown>) : undefined;
@@ -110,7 +114,13 @@ function extractPayload(raw: string, contentType: string): Payload {
 
     const triggerId = str(body.messageId) ?? str(body.deliveryId) ?? str(body.id);
     const withMeta = Object.keys(meta).length ? meta : undefined;
-    const pack = (text: string): Payload => ({ text, thread, meta: withMeta, triggerId });
+    const pack = (text: string): Payload => ({
+      text,
+      thread,
+      modelTier,
+      meta: withMeta,
+      triggerId,
+    });
 
     for (const key of ["text", "message", "content", "body", "title"]) {
       const v = str(body[key]);
@@ -190,6 +200,8 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
             goal: t.goal,
             status: t.status,
             result: t.result,
+            modelTier: t.modelTier,
+            modelUsed: t.modelUsed,
             updatedAt: t.updatedAt,
           })),
           interrupted: router.listInterrupted(),
@@ -198,7 +210,214 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
       }
 
       if (path === "/threads" && req.method === "GET") {
-        json(res, 200, { threads: router.listThreads() });
+        json(res, 200, {
+          threads: router.listThreads(),
+          threadModels: router.listThreadModels(),
+        });
+        return;
+      }
+
+      if (path === "/models" && req.method === "GET") {
+        const hub = router.getModelHub();
+        if (!hub) {
+          json(res, 200, {
+            roles: {},
+            threadModels: router.listThreadModels(),
+            providers: [],
+            models: [],
+          });
+          return;
+        }
+        const refresh = url.searchParams.get("refresh") === "1";
+        const provider = url.searchParams.get("provider") || undefined;
+        const models = refresh
+          ? await hub.discoverModels({ provider, refresh: true })
+          : hub.listConfiguredModels(provider);
+        json(res, 200, {
+          roles: hub.getRoles(),
+          threadModels: router.listThreadModels(),
+          providers: hub.listProviders(),
+          models,
+        });
+        return;
+      }
+
+      if (path === "/model" && req.method === "POST") {
+        const raw = await readBody(req);
+        let body: { role?: string; thread?: string; model?: string | string[] };
+        try {
+          body = JSON.parse(raw || "{}") as {
+            role?: string;
+            thread?: string;
+            model?: string | string[];
+          };
+        } catch {
+          json(res, 400, { error: "请求体必须是合法 JSON" });
+          return;
+        }
+        if (body.thread && body.thread.trim()) {
+          const spec = Array.isArray(body.model) ? body.model[0] : body.model;
+          router.setThreadModel(body.thread.trim(), spec);
+          json(res, 200, {
+            ok: true,
+            scope: "thread",
+            thread: body.thread.trim(),
+            model: router.getThreadModel(body.thread.trim()) ?? null,
+          });
+          return;
+        }
+        const hub = router.getModelHub();
+        if (!hub) {
+          json(res, 400, { error: "当前实例未接入 ModelHub，无法切换全局角色槽位" });
+          return;
+        }
+        const roleName = body.role?.trim() || "smart";
+        if (!isModelRole(roleName)) {
+          json(res, 400, { error: `未知的模型角色 "${roleName}"` });
+          return;
+        }
+        if (!body.model || (Array.isArray(body.model) && body.model.length === 0)) {
+          json(res, 400, { error: "需要提供 model（字符串或主备模型数组）" });
+          return;
+        }
+        try {
+          const chain = hub.setRole(roleName, body.model);
+          json(res, 200, { ok: true, scope: "role", role: roleName, chain });
+        } catch (err) {
+          json(res, 400, { error: err instanceof Error ? err.message : String(err) });
+        }
+        return;
+      }
+
+      if (path === "/usage" && req.method === "GET") {
+        const hub = router.getModelHub();
+        json(
+          res,
+          200,
+          hub
+            ? hub.getUsage()
+            : {
+                totalCalls: 0,
+                totalErrors: 0,
+                totalFallbacks: 0,
+                inputTokens: 0,
+                outputTokens: 0,
+                totalTokens: 0,
+                byModel: [],
+              },
+        );
+        return;
+      }
+
+      if (path === "/persona" && req.method === "GET") {
+        const store = router.getMemoryStore();
+        if (!store) {
+          json(res, 200, {
+            stats: { persona: 0, episodic: 0, semantic: 0, superseded: 0 },
+            persona: [],
+          });
+          return;
+        }
+        json(res, 200, {
+          stats: store.stats(),
+          persona: store.list({ layer: "persona", limit: 50 }),
+        });
+        return;
+      }
+
+      if (path === "/memories" && req.method === "GET") {
+        const store = router.getMemoryStore();
+        if (!store) {
+          json(res, 200, { memories: [] });
+          return;
+        }
+        const historyKey = url.searchParams.get("history")?.trim();
+        if (historyKey) {
+          json(res, 200, { history: store.historyOf(historyKey) });
+          return;
+        }
+        const q = url.searchParams.get("q")?.trim() || "";
+        const layerRaw = url.searchParams.get("layer")?.trim();
+        const layer: MemoryLayer | undefined =
+          layerRaw === "persona" || layerRaw === "episodic" || layerRaw === "semantic"
+            ? layerRaw
+            : undefined;
+        const category = url.searchParams.get("category")?.trim() || undefined;
+        const includeSuperseded = url.searchParams.get("includeSuperseded") === "1";
+        const limit = Math.max(1, Math.min(200, Number(url.searchParams.get("limit") ?? 50)));
+        const memories = q
+          ? store.search({ query: q, layer, category, includeSuperseded, limit })
+          : store.list({ layer, category, includeSuperseded, limit });
+        json(res, 200, { memories });
+        return;
+      }
+
+      if (path === "/memories" && req.method === "POST") {
+        const store = router.getMemoryStore();
+        if (!store) {
+          json(res, 400, { error: "当前实例未接入 PersonalMemoryStore" });
+          return;
+        }
+        const raw = await readBody(req);
+        let body: Record<string, unknown>;
+        try {
+          body = JSON.parse(raw || "{}") as Record<string, unknown>;
+        } catch {
+          json(res, 400, { error: "请求体必须是合法 JSON" });
+          return;
+        }
+        const layerRaw = String(body.layer ?? "semantic").trim();
+        const layer: MemoryLayer =
+          layerRaw === "persona" || layerRaw === "episodic" || layerRaw === "semantic"
+            ? layerRaw
+            : "semantic";
+        const key = typeof body.key === "string" ? body.key.trim() : "";
+        const content = typeof body.content === "string" ? body.content.trim() : "";
+        if (!key || !content) {
+          json(res, 400, { error: "需要提供非空的 key 与 content" });
+          return;
+        }
+        const result = store.upsert({
+          layer,
+          category: typeof body.category === "string" ? body.category : undefined,
+          scope: typeof body.scope === "string" ? body.scope : undefined,
+          key,
+          content,
+          tags: Array.isArray(body.tags) ? body.tags.map(String) : undefined,
+          supersedesKey: typeof body.supersedesKey === "string" ? body.supersedesKey : undefined,
+          source: "explicit",
+          confidence: 1.0,
+        });
+        json(res, 200, { ok: true, ...result });
+        return;
+      }
+
+      const memDelMatch = path.match(/^\/memories\/(.+)$/);
+      if (
+        (memDelMatch && req.method === "DELETE") ||
+        (path === "/memories/forget" && req.method === "POST")
+      ) {
+        const store = router.getMemoryStore();
+        if (!store) {
+          json(res, 400, { error: "当前实例未接入 PersonalMemoryStore" });
+          return;
+        }
+        let idOrKey = memDelMatch ? decodeURIComponent(memDelMatch[1]) : "";
+        if (!idOrKey) {
+          const raw = await readBody(req);
+          try {
+            const body = JSON.parse(raw || "{}") as { idOrKey?: string; id?: string; key?: string };
+            idOrKey = body.idOrKey ?? body.id ?? body.key ?? "";
+          } catch {
+            idOrKey = raw.trim();
+          }
+        }
+        if (!idOrKey.trim()) {
+          json(res, 400, { error: "需要提供要删除的记忆 id 或 key" });
+          return;
+        }
+        const removed = store.forget(idOrKey.trim());
+        json(res, 200, { ok: true, removed });
         return;
       }
 
@@ -250,6 +469,7 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
         // llm 形态：事件交给常驻会话，派几个任务由它决定，所以这里拿不到 task 列表，
         // 只回「已受理」；客户端尾随 /events 看结果。
         if (router.getMode() === "llm") {
+          if (payload.modelTier) router.setThreadModel(thread, payload.modelTier);
           router.post(
             createEvent("user", text, {
               threadId: thread,
@@ -265,7 +485,10 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
         const { tasks, plan } = await router.planAndSubmit(
           text,
           thread,
-          opts.runOptions ?? {},
+          {
+            ...(opts.runOptions ?? {}),
+            ...(payload.modelTier ? { modelTier: payload.modelTier } : {}),
+          },
           createEvent("user", text, {
             threadId: thread,
             triggerId: payload.triggerId,

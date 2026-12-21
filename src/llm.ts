@@ -1,13 +1,13 @@
 /**
- * LLM 接入层 —— DeepSeek（OpenAI 兼容协议）
+ * LLM 接入层 —— 多协议原生适配（零第三方 SDK）
  *
- * 三个能力，按需选用：
- *  - complete(messages)            一次性文本，最简；
- *  - stream(messages, onDelta)     纯文本流式；
- *  - streamChat(messages, opts)    带工具调用的流式：文本增量实时回调，
- *                                  同时把 tool_calls 的分片拼装完整。
+ * 统一实现 `LLM` 接口，屏蔽底层厂商协议差异：
+ *  1. `openai-completions`（`/chat/completions`）：覆盖 DeepSeek、OpenAI、OpenRouter、
+ *     Qwen、Moonshot、GLM、Ollama `/v1` 及各类兼容网关；
+ *  2. `openai-responses`（`/responses`）：覆盖 OpenAI Responses API 及新型聚合网关；
+ *  3. `anthropic-messages`（`/messages`）：覆盖 Anthropic Claude 原生接口及兼容代理。
  *
- * 用原生 fetch，不引 SDK，减少依赖面。
+ * 原有的 `DeepSeekLLM` 完整保留并复用 `OpenAICompletionsLLM`，旧调用点与单测零改动兼容。
  */
 
 export interface ToolCall {
@@ -16,9 +16,20 @@ export interface ToolCall {
   function: { name: string; arguments: string };
 }
 
+export interface ImageAttachment {
+  /** 图片地址（https://... 或 data:image/...;base64,...） */
+  url?: string;
+  /** 纯 Base64 字符串（不带 data: 前缀时配合 mediaType 拼装） */
+  base64?: string;
+  /** MIME 类型，默认 image/png */
+  mediaType?: string;
+}
+
 export interface ChatMessage {
   role: "system" | "user" | "assistant" | "tool";
   content: string | null;
+  /** 多模态图片输入（截图、拍照识图等） */
+  images?: ImageAttachment[];
   /** assistant 发起工具调用时携带 */
   tool_calls?: ToolCall[];
   /** role=tool 时对应的调用 id */
@@ -30,20 +41,40 @@ export interface OpenAITool {
   function: { name: string; description: string; parameters: Record<string, unknown> };
 }
 
+export type ReasoningEffort = "none" | "low" | "medium" | "high";
+
+export interface TokenUsage {
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+}
+
 export interface ChatOptions {
   tools?: OpenAITool[];
   /** 是否让模型自己决定用不用工具；默认 auto */
   toolChoice?: "auto" | "none";
   temperature?: number;
+  maxTokens?: number;
+  reasoningEffort?: ReasoningEffort;
+  /** 推理模型的思考流增量（如 DeepSeek R1 / Claude Thinking / Responses reasoning） */
+  onReasoningDelta?: (delta: string) => void;
   signal?: AbortSignal;
 }
 
 export interface ChatResponse {
   content: string;
   toolCalls: ToolCall[];
+  /** 思考/推理过程全文（若模型返回） */
+  reasoning?: string;
+  /** 本次调用的 Token 消耗（若服务端返回） */
+  usage?: TokenUsage;
+  /** 实际响应的模型名 */
+  model?: string;
 }
 
 export interface LLM {
+  /** 可选的模型标识（如 `openai/gpt-5` 或 `deepseek-chat`），供日志与统计展示 */
+  readonly modelName?: string;
   complete(messages: ChatMessage[]): Promise<string>;
   /** 流式生成；onDelta 收到增量文本片段 */
   stream?(messages: ChatMessage[], onDelta: (delta: string) => void): Promise<string>;
@@ -57,65 +88,238 @@ export interface LLM {
   ): Promise<ChatResponse>;
 }
 
-export interface DeepSeekConfig {
-  apiKey: string;
-  baseUrl?: string;
-  model?: string;
+export type ProviderProtocol =
+  | "openai-completions"
+  | "openai-responses"
+  | "anthropic-messages";
+
+export interface ProviderLLMConfig {
+  protocol?: ProviderProtocol;
+  apiKey?: string;
+  baseUrl: string;
+  model: string;
+  /** 展示用名称（如 `codemaker/claude-sonnet-5-5`） */
+  label?: string;
+  headers?: Record<string, string>;
+  maxTokens?: number;
+  reasoningEffort?: ReasoningEffort;
+  /** 单次 HTTP 请求超时（毫秒）；流式连接建立后按分片读取 */
+  timeoutMs?: number;
 }
 
-export class DeepSeekLLM implements LLM {
-  private baseUrl: string;
-  private model: string;
-  private apiKey: string;
+/** HTTP 层错误：保留状态码，供上层 ModelHub 判断是否属于可重试/可降级故障 */
+export class LLMHttpError extends Error {
+  readonly status: number;
+  readonly providerLabel: string;
 
-  constructor(config: DeepSeekConfig) {
-    this.apiKey = config.apiKey;
-    // baseUrl 约定：已含版本前缀，如 https://api.deepseek.com/v1
-    this.baseUrl = (config.baseUrl ?? "https://api.deepseek.com/v1").replace(/\/+$/, "");
-    this.model = config.model ?? "deepseek-chat";
+  constructor(providerLabel: string, status: number, detail: string) {
+    super(`模型接口 [${providerLabel}] ${status}: ${detail.slice(0, 300)}`);
+    this.name = "LLMHttpError";
+    this.status = status;
+    this.providerLabel = providerLabel;
+  }
+}
+
+function toImageDataUrl(img: ImageAttachment): string | null {
+  if (img.url) return img.url;
+  if (img.base64) {
+    const mime = img.mediaType || "image/png";
+    return img.base64.startsWith("data:") ? img.base64 : `data:${mime};base64,${img.base64}`;
+  }
+  return null;
+}
+
+function parseJsonObject(raw: string): Record<string, unknown> {
+  if (!raw || !raw.trim()) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function combineSignal(signal?: AbortSignal, timeoutMs?: number): {
+  signal?: AbortSignal;
+  cleanup: () => void;
+} {
+  if (!timeoutMs || timeoutMs <= 0) return { signal, cleanup: () => {} };
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(new Error(`模型请求超时（${timeoutMs}ms）`)), timeoutMs);
+  timer.unref?.();
+  const onAbort = () => ctrl.abort(signal?.reason);
+  if (signal) {
+    if (signal.aborted) ctrl.abort(signal.reason);
+    else signal.addEventListener("abort", onAbort, { once: true });
+  }
+  return {
+    signal: ctrl.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener("abort", onAbort);
+    },
+  };
+}
+
+async function* readSseDataLines(body: ReadableStream<Uint8Array>): AsyncGenerator<string> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split("\n");
+    buffer = lines.pop() ?? "";
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith("data:")) continue;
+      const payload = trimmed.slice(5).trim();
+      if (!payload || payload === "[DONE]") continue;
+      yield payload;
+    }
+  }
+  const tail = buffer.trim();
+  if (tail.startsWith("data:")) {
+    const payload = tail.slice(5).trim();
+    if (payload && payload !== "[DONE]") yield payload;
+  }
+}
+
+// ============================================================================
+// 1. OpenAI Chat Completions 协议（/chat/completions）
+// ============================================================================
+
+export class OpenAICompletionsLLM implements LLM {
+  protected readonly baseUrl: string;
+  protected readonly model: string;
+  protected readonly apiKey: string;
+  protected readonly label: string;
+  protected readonly headers: Record<string, string>;
+  protected readonly defaultMaxTokens?: number;
+  protected readonly defaultEffort?: ReasoningEffort;
+  protected readonly timeoutMs?: number;
+
+  constructor(config: Omit<ProviderLLMConfig, "protocol">) {
+    this.apiKey = config.apiKey ?? "";
+    this.baseUrl = config.baseUrl.replace(/\/+$/, "");
+    this.model = config.model;
+    this.label = config.label ?? config.model;
+    this.headers = config.headers ?? {};
+    this.defaultMaxTokens = config.maxTokens;
+    this.defaultEffort = config.reasoningEffort;
+    this.timeoutMs = config.timeoutMs;
   }
 
   get modelName(): string {
-    return this.model;
+    return this.label;
   }
 
-  private async post(body: Record<string, unknown>, signal?: AbortSignal): Promise<Response> {
-    const res = await fetch(`${this.baseUrl}/chat/completions`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${this.apiKey}`,
-      },
-      body: JSON.stringify(body),
-      signal,
+  private formatMessages(messages: ChatMessage[]): unknown[] {
+    return messages.map((m) => {
+      if (m.role === "user" && m.images?.length) {
+        const parts: unknown[] = [];
+        if (m.content) parts.push({ type: "text", text: m.content });
+        for (const img of m.images) {
+          const url = toImageDataUrl(img);
+          if (url) parts.push({ type: "image_url", image_url: { url } });
+        }
+        return { role: "user", content: parts };
+      }
+      const out: Record<string, unknown> = { role: m.role, content: m.content };
+      if (m.tool_calls) out.tool_calls = m.tool_calls;
+      if (m.tool_call_id) out.tool_call_id = m.tool_call_id;
+      return out;
     });
-    if (!res.ok) {
-      const text = await res.text();
-      throw new Error(`模型接口 ${res.status}: ${text.slice(0, 300)}`);
+  }
+
+  private buildBody(messages: ChatMessage[], opts: ChatOptions, stream: boolean): Record<string, unknown> {
+    const body: Record<string, unknown> = {
+      model: this.model,
+      messages: this.formatMessages(messages),
+      stream,
+    };
+    if (opts.tools?.length && opts.toolChoice !== "none") {
+      body.tools = opts.tools;
+      body.tool_choice = opts.toolChoice ?? "auto";
+    } else if (opts.tools?.length && opts.toolChoice === "none") {
+      body.tools = opts.tools;
+      body.tool_choice = "none";
     }
-    return res;
+    if (opts.temperature !== undefined) body.temperature = opts.temperature;
+    const maxTokens = opts.maxTokens ?? this.defaultMaxTokens;
+    if (maxTokens !== undefined) body.max_tokens = maxTokens;
+    const effort = opts.reasoningEffort ?? this.defaultEffort;
+    if (effort && effort !== "none") body.reasoning_effort = effort;
+    return body;
+  }
+
+  protected async post(body: Record<string, unknown>, signal?: AbortSignal): Promise<Response> {
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      ...this.headers,
+    };
+    if (this.apiKey) headers.Authorization = `Bearer ${this.apiKey}`;
+
+    const timed = combineSignal(signal, this.timeoutMs);
+    try {
+      const res = await fetch(`${this.baseUrl}/chat/completions`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+        signal: timed.signal,
+      });
+      if (!res.ok) {
+        const text = await res.text();
+        throw new LLMHttpError(this.label, res.status, text);
+      }
+      return res;
+    } finally {
+      timed.cleanup();
+    }
   }
 
   async complete(messages: ChatMessage[]): Promise<string> {
-    const res = await this.post({ model: this.model, messages, stream: false });
-    const data = (await res.json()) as { choices?: { message?: { content?: string } }[] };
-    return data.choices?.[0]?.message?.content ?? "";
+    const res = await this.chat(messages);
+    return res.content;
   }
 
   async chat(messages: ChatMessage[], opts: ChatOptions = {}): Promise<ChatResponse> {
-    const body: Record<string, unknown> = { model: this.model, messages, stream: false };
-    if (opts.tools?.length) {
-      body.tools = opts.tools;
-      body.tool_choice = opts.toolChoice ?? "auto";
-    }
-    if (opts.temperature !== undefined) body.temperature = opts.temperature;
-
+    const body = this.buildBody(messages, opts, false);
     const res = await this.post(body, opts.signal);
     const data = (await res.json()) as {
-      choices?: { message?: { content?: string | null; tool_calls?: ToolCall[] } }[];
+      model?: string;
+      choices?: {
+        message?: {
+          content?: string | null;
+          reasoning_content?: string | null;
+          reasoning?: string | null;
+          tool_calls?: ToolCall[];
+        };
+      }[];
+      usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
     };
     const msg = data.choices?.[0]?.message;
-    return { content: msg?.content ?? "", toolCalls: msg?.tool_calls ?? [] };
+    const reasoning = msg?.reasoning_content ?? msg?.reasoning ?? undefined;
+    if (reasoning) opts.onReasoningDelta?.(reasoning);
+    const usage = data.usage
+      ? {
+          inputTokens: data.usage.prompt_tokens ?? 0,
+          outputTokens: data.usage.completion_tokens ?? 0,
+          totalTokens:
+            data.usage.total_tokens ??
+            (data.usage.prompt_tokens ?? 0) + (data.usage.completion_tokens ?? 0),
+        }
+      : undefined;
+    return {
+      content: msg?.content ?? "",
+      toolCalls: msg?.tool_calls ?? [],
+      reasoning: reasoning || undefined,
+      usage,
+      model: data.model ?? this.model,
+    };
   }
 
   async stream(messages: ChatMessage[], onDelta: (delta: string) => void): Promise<string> {
@@ -128,64 +332,68 @@ export class DeepSeekLLM implements LLM {
     opts: ChatOptions,
     onDelta: (delta: string) => void,
   ): Promise<ChatResponse> {
-    const body: Record<string, unknown> = { model: this.model, messages, stream: true };
-    if (opts.tools?.length) {
-      body.tools = opts.tools;
-      body.tool_choice = opts.toolChoice ?? "auto";
-    }
-    if (opts.temperature !== undefined) body.temperature = opts.temperature;
-
+    const body = this.buildBody(messages, opts, true);
     const res = await this.post(body, opts.signal);
     if (!res.body) throw new Error("响应没有 body，无法流式读取");
 
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
     let content = "";
+    let reasoning = "";
+    let usage: TokenUsage | undefined;
+    let respModel: string | undefined;
     /** 按 index 累积 tool_calls 分片 */
     const pending = new Map<number, { id?: string; name?: string; args: string }>();
 
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-
-      const lines = buffer.split("\n");
-      buffer = lines.pop() ?? "";
-
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed.startsWith("data:")) continue;
-        const payload = trimmed.slice(5).trim();
-        if (payload === "[DONE]") continue;
-        let json: {
-          choices?: {
-            delta?: {
-              content?: string;
-              tool_calls?: { index?: number; id?: string; function?: { name?: string; arguments?: string } }[];
-            };
-          }[];
+    for await (const payload of readSseDataLines(res.body)) {
+      let json: {
+        model?: string;
+        choices?: {
+          delta?: {
+            content?: string;
+            reasoning_content?: string;
+            reasoning?: string;
+            tool_calls?: {
+              index?: number;
+              id?: string;
+              function?: { name?: string; arguments?: string };
+            }[];
+          };
+        }[];
+        usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
+      };
+      try {
+        json = JSON.parse(payload);
+      } catch {
+        continue;
+      }
+      if (json.model) respModel = json.model;
+      if (json.usage) {
+        usage = {
+          inputTokens: json.usage.prompt_tokens ?? 0,
+          outputTokens: json.usage.completion_tokens ?? 0,
+          totalTokens:
+            json.usage.total_tokens ??
+            (json.usage.prompt_tokens ?? 0) + (json.usage.completion_tokens ?? 0),
         };
-        try {
-          json = JSON.parse(payload);
-        } catch {
-          continue; // 心跳或半包
-        }
-        const delta = json.choices?.[0]?.delta;
-        if (!delta) continue;
+      }
+      const delta = json.choices?.[0]?.delta;
+      if (!delta) continue;
 
-        if (delta.content) {
-          content += delta.content;
-          onDelta(delta.content);
-        }
-        for (const tc of delta.tool_calls ?? []) {
-          const i = tc.index ?? 0;
-          const slot = pending.get(i) ?? { args: "" };
-          if (tc.id) slot.id = tc.id;
-          if (tc.function?.name) slot.name = tc.function.name;
-          if (tc.function?.arguments) slot.args += tc.function.arguments;
-          pending.set(i, slot);
-        }
+      const rDelta = delta.reasoning_content ?? delta.reasoning;
+      if (rDelta) {
+        reasoning += rDelta;
+        opts.onReasoningDelta?.(rDelta);
+      }
+      if (delta.content) {
+        content += delta.content;
+        onDelta(delta.content);
+      }
+      for (const tc of delta.tool_calls ?? []) {
+        const i = tc.index ?? 0;
+        const slot = pending.get(i) ?? { args: "" };
+        if (tc.id) slot.id = tc.id;
+        if (tc.function?.name) slot.name = tc.function.name;
+        if (tc.function?.arguments) slot.args += tc.function.arguments;
+        pending.set(i, slot);
       }
     }
 
@@ -198,6 +406,652 @@ export class DeepSeekLLM implements LLM {
         function: { name: v.name!, arguments: v.args || "{}" },
       }));
 
-    return { content, toolCalls };
+    return {
+      content,
+      toolCalls,
+      reasoning: reasoning || undefined,
+      usage,
+      model: respModel ?? this.model,
+    };
+  }
+}
+
+export interface DeepSeekConfig {
+  apiKey: string;
+  baseUrl?: string;
+  model?: string;
+}
+
+/** 保持向后兼容的默认类名：本质是默认指向 DeepSeek 地址的 OpenAI 兼容客户端 */
+export class DeepSeekLLM extends OpenAICompletionsLLM {
+  constructor(config: DeepSeekConfig) {
+    super({
+      apiKey: config.apiKey,
+      baseUrl: config.baseUrl ?? "https://api.deepseek.com/v1",
+      model: config.model ?? "deepseek-chat",
+    });
+  }
+}
+
+// ============================================================================
+// 2. OpenAI Responses API 协议（/responses）
+// ============================================================================
+
+export class OpenAIResponsesLLM implements LLM {
+  private readonly baseUrl: string;
+  private readonly model: string;
+  private readonly apiKey: string;
+  private readonly label: string;
+  private readonly headers: Record<string, string>;
+  private readonly defaultMaxTokens?: number;
+  private readonly defaultEffort?: ReasoningEffort;
+  private readonly timeoutMs?: number;
+
+  constructor(config: Omit<ProviderLLMConfig, "protocol">) {
+    this.apiKey = config.apiKey ?? "";
+    this.baseUrl = config.baseUrl.replace(/\/+$/, "");
+    this.model = config.model;
+    this.label = config.label ?? config.model;
+    this.headers = config.headers ?? {};
+    this.defaultMaxTokens = config.maxTokens;
+    this.defaultEffort = config.reasoningEffort;
+    this.timeoutMs = config.timeoutMs;
+  }
+
+  get modelName(): string {
+    return this.label;
+  }
+
+  private buildBody(messages: ChatMessage[], opts: ChatOptions, stream: boolean): Record<string, unknown> {
+    const instructions: string[] = [];
+    const input: unknown[] = [];
+
+    for (const m of messages) {
+      if (m.role === "system") {
+        if (m.content?.trim()) instructions.push(m.content.trim());
+        continue;
+      }
+      if (m.role === "user") {
+        if (m.images?.length) {
+          const parts: unknown[] = [];
+          if (m.content) parts.push({ type: "input_text", text: m.content });
+          for (const img of m.images) {
+            const url = toImageDataUrl(img);
+            if (url) parts.push({ type: "input_image", image_url: url });
+          }
+          input.push({ role: "user", content: parts });
+        } else {
+          input.push({ role: "user", content: m.content ?? "" });
+        }
+        continue;
+      }
+      if (m.role === "assistant") {
+        if (m.content) {
+          input.push({
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: m.content }],
+          });
+        }
+        for (const tc of m.tool_calls ?? []) {
+          input.push({
+            type: "function_call",
+            call_id: tc.id,
+            name: tc.function.name,
+            arguments: tc.function.arguments || "{}",
+          });
+        }
+        continue;
+      }
+      if (m.role === "tool") {
+        input.push({
+          type: "function_call_output",
+          call_id: m.tool_call_id ?? "",
+          output: m.content ?? "",
+        });
+      }
+    }
+
+    const body: Record<string, unknown> = {
+      model: this.model,
+      input,
+      stream,
+    };
+    if (instructions.length > 0) body.instructions = instructions.join("\n\n");
+    if (opts.tools?.length && opts.toolChoice !== "none") {
+      body.tools = opts.tools.map((t) => ({
+        type: "function",
+        name: t.function.name,
+        description: t.function.description,
+        parameters: t.function.parameters,
+      }));
+      body.tool_choice = opts.toolChoice ?? "auto";
+    }
+    if (opts.temperature !== undefined) body.temperature = opts.temperature;
+    const maxTokens = opts.maxTokens ?? this.defaultMaxTokens;
+    if (maxTokens !== undefined) body.max_output_tokens = maxTokens;
+    const effort = opts.reasoningEffort ?? this.defaultEffort;
+    if (effort) body.reasoning = { effort };
+    return body;
+  }
+
+  private async post(body: Record<string, unknown>, signal?: AbortSignal): Promise<Response> {
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      ...this.headers,
+    };
+    if (this.apiKey) headers.Authorization = `Bearer ${this.apiKey}`;
+
+    const timed = combineSignal(signal, this.timeoutMs);
+    try {
+      const res = await fetch(`${this.baseUrl}/responses`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+        signal: timed.signal,
+      });
+      if (!res.ok) {
+        const text = await res.text();
+        throw new LLMHttpError(this.label, res.status, text);
+      }
+      return res;
+    } finally {
+      timed.cleanup();
+    }
+  }
+
+  private parseOutputPayload(data: {
+    model?: string;
+    output_text?: string;
+    output?: {
+      type?: string;
+      id?: string;
+      call_id?: string;
+      name?: string;
+      arguments?: string;
+      summary?: { text?: string }[];
+      content?: { type?: string; text?: string }[];
+    }[];
+    usage?: { input_tokens?: number; output_tokens?: number; total_tokens?: number };
+  }): ChatResponse {
+    let content = "";
+    let reasoning = "";
+    const toolCalls: ToolCall[] = [];
+
+    for (const item of data.output ?? []) {
+      if (item.type === "reasoning") {
+        for (const s of item.summary ?? []) if (s.text) reasoning += s.text;
+        for (const c of item.content ?? []) if (c.text) reasoning += c.text;
+      } else if (item.type === "message") {
+        for (const c of item.content ?? []) {
+          if ((c.type === "output_text" || c.type === "text" || !c.type) && c.text) {
+            content += c.text;
+          }
+        }
+      } else if (item.type === "function_call" && item.name) {
+        toolCalls.push({
+          id: item.call_id || item.id || `call_${toolCalls.length}`,
+          type: "function",
+          function: { name: item.name, arguments: item.arguments || "{}" },
+        });
+      }
+    }
+    if (!content && typeof data.output_text === "string") content = data.output_text;
+
+    const usage = data.usage
+      ? {
+          inputTokens: data.usage.input_tokens ?? 0,
+          outputTokens: data.usage.output_tokens ?? 0,
+          totalTokens:
+            data.usage.total_tokens ??
+            (data.usage.input_tokens ?? 0) + (data.usage.output_tokens ?? 0),
+        }
+      : undefined;
+
+    return {
+      content,
+      toolCalls,
+      reasoning: reasoning || undefined,
+      usage,
+      model: data.model ?? this.model,
+    };
+  }
+
+  async complete(messages: ChatMessage[]): Promise<string> {
+    const res = await this.chat(messages);
+    return res.content;
+  }
+
+  async chat(messages: ChatMessage[], opts: ChatOptions = {}): Promise<ChatResponse> {
+    const body = this.buildBody(messages, opts, false);
+    const res = await this.post(body, opts.signal);
+    const data = (await res.json()) as Parameters<OpenAIResponsesLLM["parseOutputPayload"]>[0];
+    const parsed = this.parseOutputPayload(data);
+    if (parsed.reasoning) opts.onReasoningDelta?.(parsed.reasoning);
+    return parsed;
+  }
+
+  async stream(messages: ChatMessage[], onDelta: (delta: string) => void): Promise<string> {
+    const res = await this.streamChat(messages, {}, onDelta);
+    return res.content;
+  }
+
+  async streamChat(
+    messages: ChatMessage[],
+    opts: ChatOptions,
+    onDelta: (delta: string) => void,
+  ): Promise<ChatResponse> {
+    const body = this.buildBody(messages, opts, true);
+    const res = await this.post(body, opts.signal);
+    if (!res.body) throw new Error("响应没有 body，无法流式读取");
+
+    let content = "";
+    let reasoning = "";
+    let usage: TokenUsage | undefined;
+    let respModel: string | undefined;
+    const calls = new Map<number, { id?: string; name?: string; args: string; finalized?: boolean }>();
+    let completedFallback: ChatResponse | undefined;
+
+    for await (const payload of readSseDataLines(res.body)) {
+      let ev: Record<string, unknown>;
+      try {
+        ev = JSON.parse(payload) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      const type = String(ev.type ?? "");
+      if (type === "response.output_text.delta" && typeof ev.delta === "string") {
+        content += ev.delta;
+        onDelta(ev.delta);
+        continue;
+      }
+      if (
+        (type === "response.reasoning_text.delta" ||
+          type === "response.reasoning_summary_text.delta") &&
+        typeof ev.delta === "string"
+      ) {
+        reasoning += ev.delta;
+        opts.onReasoningDelta?.(ev.delta);
+        continue;
+      }
+      if (type === "response.output_item.added" && ev.item && typeof ev.item === "object") {
+        const item = ev.item as { type?: string; id?: string; call_id?: string; name?: string; arguments?: string };
+        if (item.type === "function_call") {
+          const idx = typeof ev.output_index === "number" ? ev.output_index : calls.size;
+          calls.set(idx, {
+            id: item.call_id || item.id,
+            name: item.name,
+            args: item.arguments ?? "",
+          });
+        }
+        continue;
+      }
+      if (type === "response.function_call_arguments.delta" && typeof ev.delta === "string") {
+        const idx = typeof ev.output_index === "number" ? ev.output_index : 0;
+        const slot = calls.get(idx) ?? { args: "" };
+        slot.args += ev.delta;
+        calls.set(idx, slot);
+        continue;
+      }
+      if (type === "response.output_item.done" && ev.item && typeof ev.item === "object") {
+        const item = ev.item as { type?: string; id?: string; call_id?: string; name?: string; arguments?: string };
+        if (item.type === "function_call") {
+          const idx = typeof ev.output_index === "number" ? ev.output_index : calls.size;
+          const prev = calls.get(idx);
+          calls.set(idx, {
+            id: item.call_id || item.id || prev?.id,
+            name: item.name || prev?.name,
+            args: item.arguments || prev?.args || "{}",
+            finalized: true,
+          });
+        }
+        continue;
+      }
+      if (type === "response.completed" && ev.response && typeof ev.response === "object") {
+        const parsed = this.parseOutputPayload(
+          ev.response as Parameters<OpenAIResponsesLLM["parseOutputPayload"]>[0],
+        );
+        completedFallback = parsed;
+        respModel = parsed.model;
+        usage = parsed.usage ?? usage;
+      }
+    }
+
+    const toolCalls: ToolCall[] = [...calls.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .filter(([, v]) => v.name)
+      .map(([i, v]) => ({
+        id: v.id ?? `call_${i}`,
+        type: "function" as const,
+        function: { name: v.name!, arguments: v.args || "{}" },
+      }));
+
+    // 某些网关流式只在 response.completed 一次性带回文本或工具调用，这里兜底补齐
+    if (!content && completedFallback?.content) {
+      content = completedFallback.content;
+      onDelta(content);
+    }
+    const finalCalls =
+      toolCalls.length > 0 ? toolCalls : (completedFallback?.toolCalls ?? []);
+
+    return {
+      content,
+      toolCalls: finalCalls,
+      reasoning: (reasoning || completedFallback?.reasoning) ?? undefined,
+      usage,
+      model: respModel ?? this.model,
+    };
+  }
+}
+
+// ============================================================================
+// 3. Anthropic Messages API 协议（/messages）
+// ============================================================================
+
+export class AnthropicMessagesLLM implements LLM {
+  private readonly baseUrl: string;
+  private readonly model: string;
+  private readonly apiKey: string;
+  private readonly label: string;
+  private readonly headers: Record<string, string>;
+  private readonly defaultMaxTokens: number;
+  private readonly timeoutMs?: number;
+
+  constructor(config: Omit<ProviderLLMConfig, "protocol">) {
+    this.apiKey = config.apiKey ?? "";
+    const trimmed = config.baseUrl.replace(/\/+$/, "");
+    // 兼容既传 https://api.anthropic.com 又传 https://api.anthropic.com/v1 的写法
+    this.baseUrl = /\/v\d+$/.test(trimmed) ? trimmed : `${trimmed}/v1`;
+    this.model = config.model;
+    this.label = config.label ?? config.model;
+    this.headers = config.headers ?? {};
+    this.defaultMaxTokens = config.maxTokens ?? 8192;
+    this.timeoutMs = config.timeoutMs;
+  }
+
+  get modelName(): string {
+    return this.label;
+  }
+
+  private buildBody(messages: ChatMessage[], opts: ChatOptions, stream: boolean): Record<string, unknown> {
+    const systems: string[] = [];
+    const converted: { role: "user" | "assistant"; content: unknown[] }[] = [];
+
+    const pushBlocks = (role: "user" | "assistant", blocks: unknown[]) => {
+      if (blocks.length === 0) return;
+      const last = converted[converted.length - 1];
+      // Anthropic 严禁连续两条同角色消息（尤其是并行工具返回的多条 tool_result）
+      if (last && last.role === role) {
+        last.content.push(...blocks);
+      } else {
+        converted.push({ role, content: [...blocks] });
+      }
+    };
+
+    for (const m of messages) {
+      if (m.role === "system") {
+        if (m.content?.trim()) systems.push(m.content.trim());
+        continue;
+      }
+      if (m.role === "user") {
+        const blocks: unknown[] = [];
+        for (const img of m.images ?? []) {
+          if (img.base64) {
+            const raw = img.base64.replace(/^data:[^;]+;base64,/, "");
+            blocks.push({
+              type: "image",
+              source: { type: "base64", media_type: img.mediaType || "image/png", data: raw },
+            });
+          } else if (img.url?.startsWith("data:")) {
+            const match = img.url.match(/^data:([^;]+);base64,(.+)$/);
+            if (match) {
+              blocks.push({
+                type: "image",
+                source: { type: "base64", media_type: match[1], data: match[2] },
+              });
+            }
+          } else if (img.url) {
+            blocks.push({ type: "image", source: { type: "url", url: img.url } });
+          }
+        }
+        blocks.push({ type: "text", text: m.content || " " });
+        pushBlocks("user", blocks);
+        continue;
+      }
+      if (m.role === "assistant") {
+        const blocks: unknown[] = [];
+        if (m.content) blocks.push({ type: "text", text: m.content });
+        for (const tc of m.tool_calls ?? []) {
+          blocks.push({
+            type: "tool_use",
+            id: tc.id,
+            name: tc.function.name,
+            input: parseJsonObject(tc.function.arguments),
+          });
+        }
+        pushBlocks("assistant", blocks);
+        continue;
+      }
+      if (m.role === "tool") {
+        pushBlocks("user", [
+          {
+            type: "tool_result",
+            tool_use_id: m.tool_call_id ?? "",
+            content: m.content ?? "",
+          },
+        ]);
+      }
+    }
+
+    const body: Record<string, unknown> = {
+      model: this.model,
+      max_tokens: opts.maxTokens ?? this.defaultMaxTokens,
+      messages: converted,
+      stream,
+    };
+    if (systems.length > 0) body.system = systems.join("\n\n");
+    if (opts.tools?.length && opts.toolChoice !== "none") {
+      body.tools = opts.tools.map((t) => ({
+        name: t.function.name,
+        description: t.function.description,
+        input_schema: t.function.parameters,
+      }));
+      body.tool_choice = { type: "auto" };
+    }
+    if (opts.temperature !== undefined) body.temperature = opts.temperature;
+    return body;
+  }
+
+  private async post(body: Record<string, unknown>, signal?: AbortSignal): Promise<Response> {
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      "anthropic-version": "2023-06-01",
+      ...this.headers,
+    };
+    if (this.apiKey) {
+      headers["x-api-key"] = this.apiKey;
+      if (!headers.Authorization) headers.Authorization = `Bearer ${this.apiKey}`;
+    }
+
+    const timed = combineSignal(signal, this.timeoutMs);
+    try {
+      const res = await fetch(`${this.baseUrl}/messages`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+        signal: timed.signal,
+      });
+      if (!res.ok) {
+        const text = await res.text();
+        throw new LLMHttpError(this.label, res.status, text);
+      }
+      return res;
+    } finally {
+      timed.cleanup();
+    }
+  }
+
+  async complete(messages: ChatMessage[]): Promise<string> {
+    const res = await this.chat(messages);
+    return res.content;
+  }
+
+  async chat(messages: ChatMessage[], opts: ChatOptions = {}): Promise<ChatResponse> {
+    const body = this.buildBody(messages, opts, false);
+    const res = await this.post(body, opts.signal);
+    const data = (await res.json()) as {
+      model?: string;
+      content?: {
+        type?: string;
+        text?: string;
+        thinking?: string;
+        id?: string;
+        name?: string;
+        input?: unknown;
+      }[];
+      usage?: { input_tokens?: number; output_tokens?: number };
+    };
+
+    let content = "";
+    let reasoning = "";
+    const toolCalls: ToolCall[] = [];
+    for (const block of data.content ?? []) {
+      if (block.type === "text" && block.text) content += block.text;
+      else if (block.type === "thinking" && block.thinking) reasoning += block.thinking;
+      else if (block.type === "tool_use" && block.name) {
+        toolCalls.push({
+          id: block.id ?? `call_${toolCalls.length}`,
+          type: "function",
+          function: {
+            name: block.name,
+            arguments: JSON.stringify(block.input ?? {}),
+          },
+        });
+      }
+    }
+    if (reasoning) opts.onReasoningDelta?.(reasoning);
+    const inTok = data.usage?.input_tokens ?? 0;
+    const outTok = data.usage?.output_tokens ?? 0;
+    const usage = data.usage
+      ? { inputTokens: inTok, outputTokens: outTok, totalTokens: inTok + outTok }
+      : undefined;
+
+    return {
+      content,
+      toolCalls,
+      reasoning: reasoning || undefined,
+      usage,
+      model: data.model ?? this.model,
+    };
+  }
+
+  async stream(messages: ChatMessage[], onDelta: (delta: string) => void): Promise<string> {
+    const res = await this.streamChat(messages, {}, onDelta);
+    return res.content;
+  }
+
+  async streamChat(
+    messages: ChatMessage[],
+    opts: ChatOptions,
+    onDelta: (delta: string) => void,
+  ): Promise<ChatResponse> {
+    const body = this.buildBody(messages, opts, true);
+    const res = await this.post(body, opts.signal);
+    if (!res.body) throw new Error("响应没有 body，无法流式读取");
+
+    let content = "";
+    let reasoning = "";
+    let inputTokens = 0;
+    let outputTokens = 0;
+    let hasUsage = false;
+    let respModel: string | undefined;
+    const blocks = new Map<number, { id: string; name: string; json: string }>();
+
+    for await (const payload of readSseDataLines(res.body)) {
+      let ev: Record<string, unknown>;
+      try {
+        ev = JSON.parse(payload) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      const type = String(ev.type ?? "");
+      if (type === "message_start" && ev.message && typeof ev.message === "object") {
+        const msg = ev.message as { model?: string; usage?: { input_tokens?: number; output_tokens?: number } };
+        if (msg.model) respModel = msg.model;
+        if (msg.usage) {
+          hasUsage = true;
+          inputTokens += msg.usage.input_tokens ?? 0;
+          outputTokens += msg.usage.output_tokens ?? 0;
+        }
+        continue;
+      }
+      if (type === "content_block_start" && ev.content_block && typeof ev.content_block === "object") {
+        const block = ev.content_block as { type?: string; id?: string; name?: string; input?: unknown };
+        if (block.type === "tool_use" && block.name) {
+          const idx = typeof ev.index === "number" ? ev.index : blocks.size;
+          const preset =
+            block.input && typeof block.input === "object" && Object.keys(block.input as object).length > 0
+              ? JSON.stringify(block.input)
+              : "";
+          blocks.set(idx, {
+            id: block.id ?? `call_${idx}`,
+            name: block.name,
+            json: preset,
+          });
+        }
+        continue;
+      }
+      if (type === "content_block_delta" && ev.delta && typeof ev.delta === "object") {
+        const delta = ev.delta as { type?: string; text?: string; thinking?: string; partial_json?: string };
+        if (delta.type === "text_delta" && delta.text) {
+          content += delta.text;
+          onDelta(delta.text);
+        } else if (delta.type === "thinking_delta" && delta.thinking) {
+          reasoning += delta.thinking;
+          opts.onReasoningDelta?.(delta.thinking);
+        } else if (delta.type === "input_json_delta" && delta.partial_json) {
+          const idx = typeof ev.index === "number" ? ev.index : 0;
+          const slot = blocks.get(idx);
+          if (slot) slot.json += delta.partial_json;
+        }
+        continue;
+      }
+      if (type === "message_delta" && ev.usage && typeof ev.usage === "object") {
+        const u = ev.usage as { output_tokens?: number };
+        hasUsage = true;
+        if (typeof u.output_tokens === "number") outputTokens = u.output_tokens;
+      }
+    }
+
+    const toolCalls: ToolCall[] = [...blocks.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([, b]) => ({
+        id: b.id,
+        type: "function" as const,
+        function: { name: b.name, arguments: b.json || "{}" },
+      }));
+
+    return {
+      content,
+      toolCalls,
+      reasoning: reasoning || undefined,
+      usage: hasUsage
+        ? { inputTokens, outputTokens, totalTokens: inputTokens + outputTokens }
+        : undefined,
+      model: respModel ?? this.model,
+    };
+  }
+}
+
+/** 按协议名构造对应的原生 LLM 客户端 */
+export function createProviderLLM(config: ProviderLLMConfig): LLM {
+  switch (config.protocol ?? "openai-completions") {
+    case "openai-responses":
+      return new OpenAIResponsesLLM(config);
+    case "anthropic-messages":
+      return new AnthropicMessagesLLM(config);
+    case "openai-completions":
+    default:
+      return new OpenAICompletionsLLM(config);
   }
 }

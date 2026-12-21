@@ -41,6 +41,7 @@ export function estimateChars(messages: ChatMessage[]): number {
   let total = 0;
   for (const m of messages) {
     total += m.content?.length ?? 0;
+    if (m.images?.length) total += m.images.length * 1000;
     if (m.tool_calls) total += JSON.stringify(m.tool_calls).length;
   }
   return total;

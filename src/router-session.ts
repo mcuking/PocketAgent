@@ -41,8 +41,8 @@ export interface RouterTurnInfo {
 
 export interface RouterSessionDeps {
   llm: LLM;
-  /** 派一个新任务，立刻返回（不等结果） */
-  dispatch(goal: string, threadId?: string): Task;
+  /** 派一个新任务，立刻返回（不等结果）；可按任务难度指定 modelTier */
+  dispatch(goal: string, threadId?: string, modelTier?: string): Task;
   listTasks(): Task[];
   getTask(id: string): Task | undefined;
   /** 给在跑的任务追加要求，返回是否找到该任务 */
@@ -83,6 +83,14 @@ export interface RouterSessionDeps {
    * 策略可能在会话存活期间改掉，抄一次就会让模型一直按旧规则说话。
    */
   policy?: () => { version: string; mode: string; rules: IntakeRule[]; allowedSenders?: string[] };
+  /** 按当前批次文本动态拉取个人核心画像与相关记忆，让 Router 直接答话时也认识用户 */
+  notes?: (query: string, threadId?: string) => Promise<string[]> | string[];
+  /** 一轮用户交互完成后回调，供上层触发异步无感记忆提炼 */
+  onUserExchange?: (exchange: {
+    userText: string;
+    assistantText: string;
+    threadId?: string;
+  }) => void;
 }
 
 /** Router 观测到的一条事件：知道「有这件事、投给了几个 Worker」，细节按 id 取 */
@@ -108,6 +116,7 @@ const ROUTER_PROMPT = `你是 PocketAgent 的 Router，一个常驻的调度中�
 2. 需要读文件、跑命令、多步分析、产出内容的事——调用 dispatch_worker 派给独立 Worker。
    - goal 要写成完整可独立执行的指令，Worker 看不到你和用户的对话。
    - 同一件事的后续用同一个 threadId；不同的事用不同 threadId，它们会并行跑。
+   - 按难度选 modelTier：简单查询用 fast，常规执行默认 smart，深度推演/复杂方案/长文写作传 reasoning，识图传 vision。
 3. 用户在给正在跑的任务补充要求或改变方向——用 steer_task，不要重复派一遍。
 4. 问进度、问有哪些任务——用 list_tasks 查现状再回答，不要凭印象。
 5. 要旧任务的细节——用 read_task 按 id 取，不要猜。
@@ -115,6 +124,7 @@ const ROUTER_PROMPT = `你是 PocketAgent 的 Router，一个常驻的调度中�
 你自己也有一手能动手的能力（read_file / list_dir / run_shell），但只用来处理
 「看一眼就够」的小事（确认一个文件在不在、瞥一行内容）。凡是需要多步、需要写东西、
 需要试错的，一律派给 Worker——你被新消息打断的代价比 Worker 高。
+同时你拥有个人记忆工具（memory_search / memory_upsert / memory_forget）：需要查用户过往经历或某位联系人背景时先调 memory_search；用户交代个人习惯、阶段目标或要求忘掉某事时可直接调 memory_upsert / memory_forget。
 run_shell 是后台作业：调用后立刻返回 job id，命令在后台跑，结束时你会收到结果消息；
 要不要继续别的活由你判断，跑偏了用 stop_job 掐掉。
 
@@ -179,6 +189,11 @@ const MANAGEMENT_TOOLS: OpenAITool[] = [
           threadId: {
             type: "string",
             description: "归属会话。同一话题的跟进复用同一个 threadId；不同话题用不同值以便并行。省略则自动分配",
+          },
+          modelTier: {
+            type: "string",
+            description:
+              "模型能力档位：fast（简单查询/轻量整理）、smart（默认常规任务）、reasoning（复杂方案推演/深度调研/长文写作）、vision（看图识图）、local（本机隐私模型）",
           },
         },
         required: ["goal"],
@@ -300,7 +315,15 @@ const MANAGEMENT_TOOLS: OpenAITool[] = [
 ];
 
 /** Router 允许自己动手的工具：只读 + shell，写文件仍交给 Worker */
-const LOCAL_TOOL_NAMES = ["read_file", "list_dir", "run_shell"];
+const LOCAL_TOOL_NAMES = [
+  "read_file",
+  "list_dir",
+  "run_shell",
+  "memory_search",
+  "memory_upsert",
+  "memory_forget",
+  "update_memory",
+];
 
 /** 单条回调结果内联进上下文时的上限：超出的部分留在窗口外，靠 read_task 取 */
 const CALLBACK_CLIP = 1200;
@@ -456,6 +479,7 @@ export class RouterSession {
     if (this.running) return this.running;
     this.running = this.loop().finally(() => {
       this.running = null;
+      if (this.queue.length > 0) void this.drain().catch(() => {});
     });
     return this.running;
   }
@@ -477,11 +501,17 @@ export class RouterSession {
   private async runBatch(batch: QueuedEvent[]): Promise<void> {
     // 这一批主要属于哪个会话：回复要记到那个会话名下，不然账本里"我"说的话是没有归属的
     this.batchThreadIds = [...new Set(batch.map((q) => q.event.threadId).filter(Boolean))] as string[];
-    const messages = await this.loadMessages();
+    const userQuery = batch
+      .filter((q) => q.event.source === "user")
+      .map((q) => q.event.text)
+      .join("\n")
+      .trim();
+    const messages = await this.loadMessages(userQuery, this.batchThreadIds[0]);
     messages.push({ role: "user", content: this.renderIncoming(batch) });
 
     const dispatched: string[] = [];
     let replied = false;
+    const spoken: string[] = [];
     let steps = 0;
 
     while (steps < this.maxSteps) {
@@ -490,7 +520,9 @@ export class RouterSession {
 
       // 有话说就说，调度轮里也可以先安抚一句
       if (response.content?.trim()) {
-        this.deps.reply(response.content.trim(), this.batchThreadIds[0]);
+        const cleanReply = response.content.trim();
+        this.deps.reply(cleanReply, this.batchThreadIds[0]);
+        spoken.push(cleanReply);
         replied = true;
       }
 
@@ -514,6 +546,13 @@ export class RouterSession {
     // 落盘只留主干：下一轮从「人说了什么 / 我说了什么」继续
     this.messages = trunkOnly(messages.filter((m) => m.role !== "system"));
     this.deps.sessions?.save(this.threadId, this.messages);
+    if (userQuery) {
+      this.deps.onUserExchange?.({
+        userText: userQuery,
+        assistantText: spoken.join("\n"),
+        threadId: this.batchThreadIds[0],
+      });
+    }
     this.deps.onTurn?.({ batch: batch.length, steps, dispatched, replied });
   }
 
@@ -619,7 +658,7 @@ export class RouterSession {
   }
 
   /** Router 的历史从磁盘恢复，并按预算压缩（与 Worker 用同一套压缩逻辑） */
-  private async loadMessages(): Promise<ChatMessage[]> {
+  private async loadMessages(query = "", threadId?: string): Promise<ChatMessage[]> {
     if (!this.messages) {
       this.messages = this.deps.sessions?.load(this.threadId) ?? [];
     }
@@ -633,7 +672,20 @@ export class RouterSession {
         this.deps.sessions?.save(this.threadId, history);
       }
     }
-    return [{ role: "system", content: `${ROUTER_PROMPT}${this.renderPolicy()}` }, ...history];
+    const sys: ChatMessage[] = [
+      { role: "system", content: `${ROUTER_PROMPT}${this.renderPolicy()}` },
+    ];
+    if (this.deps.notes) {
+      try {
+        const notes = await this.deps.notes(query, threadId);
+        if (notes?.length) {
+          sys.push({ role: "system", content: notes.join("\n") });
+        }
+      } catch {
+        // 取记忆失败绝不阻断调度主流程
+      }
+    }
+    return [...sys, ...history];
   }
 
   /**
@@ -706,12 +758,17 @@ export class RouterSession {
         case "dispatch_worker": {
           const goal = str("goal");
           if (!goal) return "错误：goal 不能为空";
-          const task = this.deps.dispatch(goal, str("threadId") || undefined);
+          const task = this.deps.dispatch(
+            goal,
+            str("threadId") || undefined,
+            str("modelTier") || undefined,
+          );
           dispatched.push(task.id);
           return JSON.stringify({
             taskId: task.id,
             threadId: task.threadId,
             status: task.status,
+            modelTier: task.modelTier,
             note: "已派出，结果会以 callback 事件回来",
           });
         }
