@@ -163,10 +163,40 @@ export function renderCompanionHtml(): string {
   .topbar-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
   .menu-toggle { display: none; border: none; background: transparent; font-size: 20px; cursor: pointer; padding: 4px; }
   .topbar-title { font-weight: 600; font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .topbar-right { display: flex; align-items: center; gap: 8px; }
-  .pill-select {
+  .topbar-status {
+    font-size: 11.5px; color: var(--accent); background: var(--accent-soft);
+    padding: 2px 8px; border-radius: 99px; font-weight: 500; white-space: nowrap; display: none;
+  }
+  .topbar-status.show { display: inline-flex; align-items: center; gap: 5px; }
+  .topbar-right { display: flex; align-items: center; gap: 8px; position: relative; }
+
+  /* Compact Custom Model Dropdown (告别手机原生全屏大弹窗) */
+  .model-dropdown { position: relative; }
+  .pill-btn {
     background: var(--panel-subtle); border: 1px solid var(--border);
-    border-radius: 99px; padding: 5px 11px; font-size: 12px; outline: none; max-width: 210px;
+    border-radius: 99px; padding: 5px 11px; font-size: 12px; cursor: pointer;
+    display: inline-flex; align-items: center; gap: 6px; max-width: 175px;
+  }
+  .pill-btn span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .pill-btn:hover { border-color: var(--accent); }
+  .model-menu {
+    display: none; position: absolute; top: calc(100% + 6px); right: 0;
+    width: 210px; max-height: 250px; overflow-y: auto;
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 12px; padding: 5px; box-shadow: var(--shadow); z-index: 80;
+  }
+  .model-menu.open { display: block; }
+  .model-opt {
+    width: 100%; border: none; background: transparent; text-align: left;
+    padding: 7px 9px; border-radius: 8px; font-size: 12.5px; cursor: pointer;
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  }
+  .model-opt:hover { background: var(--panel-subtle); }
+  .model-opt.selected { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+  .model-opt-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .model-sep {
+    font-size: 10.5px; color: var(--muted); padding: 6px 9px 3px;
+    border-top: 1px solid var(--border); margin-top: 4px;
   }
 
   /* Approval Banner */
@@ -236,6 +266,23 @@ export function renderCompanionHtml(): string {
   .msg-meta { font-size: 11px; color: var(--muted); padding: 0 4px; }
   .msg-imgs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 4px; }
   .msg-imgs img { max-height: 140px; border-radius: 10px; border: 1px solid var(--border); }
+
+  /* Animated Thinking / Sending Bubble */
+  .thinking-bubble {
+    display: inline-flex; align-items: center; gap: 9px;
+    color: var(--muted); font-size: 13px; padding: 10px 14px;
+  }
+  .dots { display: inline-flex; gap: 4px; align-items: center; }
+  .dots i {
+    width: 6px; height: 6px; border-radius: 50%; background: var(--accent);
+    display: inline-block; animation: dotWave 1.2s infinite ease-in-out;
+  }
+  .dots i:nth-child(2) { animation-delay: 0.18s; }
+  .dots i:nth-child(3) { animation-delay: 0.36s; }
+  @keyframes dotWave {
+    0%, 80%, 100% { opacity: 0.28; transform: translateY(0); }
+    40% { opacity: 1; transform: translateY(-3px); }
+  }
 
   /* Composer */
   .composer-wrap {
@@ -355,15 +402,16 @@ export function renderCompanionHtml(): string {
       <div class="topbar-left">
         <button class="menu-toggle" onclick="toggleSidebar()">☰</button>
         <div class="topbar-title" id="topTitle"># default</div>
+        <span class="topbar-status" id="topThinkingBadge"><span class="pulse" style="width:6px;height:6px"></span><span id="topThinkingText">思考中…</span></span>
       </div>
       <div class="topbar-right">
-        <select class="pill-select" id="threadModelSelect" onchange="onChangeThreadModel(this.value)" title="当前会话使用的模型档位">
-          <option value="">模型：跟随默认 (smart)</option>
-          <option value="fast">⚡ fast（极速轻量）</option>
-          <option value="smart">✨ smart（均衡主力）</option>
-          <option value="reasoning">🧠 reasoning（深度推理）</option>
-          <option value="vision">👁 vision（视觉识图）</option>
-        </select>
+        <div class="model-dropdown" id="modelDropdown">
+          <button class="pill-btn" id="modelPillBtn" onclick="toggleModelMenu(event)" title="切换当前会话模型">
+            <span id="modelPillLabel">✨ 默认</span>
+            <span style="opacity:.65;font-size:10px">▾</span>
+          </button>
+          <div class="model-menu" id="modelMenu"></div>
+        </div>
       </div>
     </header>
 
@@ -379,7 +427,7 @@ export function renderCompanionHtml(): string {
           <input type="file" id="imgInput" accept="image/*" multiple style="display:none" onchange="handleFiles(this.files)" />
           <button class="icon-btn" onclick="document.getElementById('imgInput').click()" title="上传截图或拍照识图">📷</button>
           <textarea id="chatInput" rows="1" placeholder="交代工作或生活琐事（可直接粘贴截图；Enter 发送，Shift+Enter 换行）"></textarea>
-          <button class="btn primary" onclick="sendMessage()">发送</button>
+          <button class="btn primary" id="sendBtn" onclick="sendMessage()">发送</button>
         </div>
       </div>
     </section>
@@ -546,6 +594,9 @@ const state = {
   activeThread: localStorage.getItem('pa_thread') || 'default',
   threads: new Set(['default', 'work', 'life']),
   runningThreads: new Set(),
+  thinkingByThread: {},
+  sendingThreads: new Set(),
+  modelOptions: [],
   threadModels: {},
   messagesByThread: {},
   approvals: [],
@@ -639,16 +690,85 @@ function renderThreads() {
   const box = document.getElementById('threadList');
   const names = [...state.threads];
   box.innerHTML = names.map((t) => {
-    const busy = state.runningThreads.has(t);
+    const busy = state.runningThreads.has(t) || Boolean(state.thinkingByThread[t]);
     return '<button class="thread-item ' + (t === state.activeThread ? 'active' : '') + '" onclick="selectThread(\\'' + escapeHtml(t) + '\\')">' +
       '<span class="thread-name"># ' + escapeHtml(t) + '</span>' +
       (busy ? '<span class="pulse"></span>' : '') +
       '</button>';
   }).join('');
   document.getElementById('topTitle').textContent = '# ' + state.activeThread;
-  const sel = document.getElementById('threadModelSelect');
+  updateTopStatusAndModelPill();
+}
+
+function shortModelLabel(val) {
+  if (!val) return '✨ 默认';
+  const presets = { fast: '⚡ 极速', smart: '✨ 均衡', reasoning: '🧠 推理', vision: '👁 识图', local: '🔒 本地' };
+  if (presets[val]) return presets[val];
+  const slash = val.indexOf('/');
+  return '📦 ' + (slash >= 0 ? val.slice(slash + 1) : val);
+}
+
+function updateTopStatusAndModelPill() {
   const bound = state.threadModels[state.activeThread] || '';
-  if ([...sel.options].some((o) => o.value === bound)) sel.value = bound;
+  const labelEl = document.getElementById('modelPillLabel');
+  if (labelEl) labelEl.textContent = shortModelLabel(bound);
+  renderModelMenuItems();
+
+  const thinking = state.thinkingByThread[state.activeThread];
+  const sending = state.sendingThreads.has(state.activeThread);
+  const busyTask = state.runningThreads.has(state.activeThread);
+  const badge = document.getElementById('topThinkingBadge');
+  const textEl = document.getElementById('topThinkingText');
+  if (sending || thinking || busyTask) {
+    badge.classList.add('show');
+    textEl.textContent = sending ? '发送中…' : (thinking || '执行中…');
+  } else {
+    badge.classList.remove('show');
+  }
+}
+
+function toggleModelMenu(ev) {
+  ev.stopPropagation();
+  const menu = document.getElementById('modelMenu');
+  menu.classList.toggle('open');
+  if (menu.classList.contains('open')) renderModelMenuItems();
+}
+
+function renderModelMenuItems() {
+  const menu = document.getElementById('modelMenu');
+  if (!menu) return;
+  const cur = state.threadModels[state.activeThread] || '';
+  const tiers = [
+    ['', '✨ 跟随默认 (smart)'],
+    ['fast', '⚡ 极速轻量 (fast)'],
+    ['smart', '✨ 均衡主力 (smart)'],
+    ['reasoning', '🧠 深度推理 (reasoning)'],
+    ['vision', '👁 视觉识图 (vision)'],
+  ];
+  let html = tiers.map(([v, label]) =>
+    '<button class="model-opt ' + (cur === v ? 'selected' : '') + '" onclick="selectModelOpt(\\'' + escapeHtml(v) + '\\')">' +
+      '<span class="model-opt-label">' + escapeHtml(label) + '</span>' +
+      (cur === v ? '<span>✓</span>' : '') +
+    '</button>'
+  ).join('');
+
+  if (state.modelOptions.length > 0) {
+    html += '<div class="model-sep">指定具体模型</div>';
+    html += state.modelOptions.map((m) => {
+      const shortName = m.spec.includes('/') ? m.spec.split('/').slice(1).join('/') : m.spec;
+      return '<button class="model-opt ' + (cur === m.spec ? 'selected' : '') + '" onclick="selectModelOpt(\\'' + escapeHtml(m.spec) + '\\')">' +
+        '<span class="model-opt-label">' + escapeHtml(shortName) + '</span>' +
+        (cur === m.spec ? '<span>✓</span>' : '') +
+      '</button>';
+    }).join('');
+  }
+  menu.innerHTML = html;
+}
+
+async function selectModelOpt(val) {
+  document.getElementById('modelMenu').classList.remove('open');
+  await onChangeThreadModel(val);
+  updateTopStatusAndModelPill();
 }
 
 async function selectThread(t) {
@@ -670,17 +790,36 @@ function createNewThread() {
 async function loadThreadHistory(t) {
   try {
     const data = await api('/sessions/' + encodeURIComponent(t));
-    state.messagesByThread[t] = data.messages || [];
+    reconcileThreadMessages(t, data.messages || []);
+    if (data.busy) {
+      state.thinkingByThread[t] = state.thinkingByThread[t] || '正在思考…';
+      ensureReplyPolling(t);
+    } else if (!state.sendingThreads.has(t)) {
+      delete state.thinkingByThread[t];
+    }
+    renderThreads();
     renderMessages();
   } catch {
     renderMessages();
   }
 }
 
+function reconcileThreadMessages(thread, serverMsgs) {
+  const local = state.messagesByThread[thread] || [];
+  // 若本地正有一条刚发出尚未落到服务端的乐观消息，且服务端条数更少，先保留本地乐观视图
+  if (state.sendingThreads.has(thread) && serverMsgs.length < local.length) {
+    return;
+  }
+  if (serverMsgs.length >= local.length || !state.thinkingByThread[thread]) {
+    state.messagesByThread[thread] = serverMsgs;
+  }
+}
+
 function renderMessages() {
   const box = document.getElementById('messages');
   const list = state.messagesByThread[state.activeThread] || [];
-  if (list.length === 0) {
+  const activeThinking = state.thinkingByThread[state.activeThread] || (state.runningThreads.has(state.activeThread) ? '后台执行任务中…' : '');
+  if (list.length === 0 && !activeThinking) {
     box.innerHTML =
       '<div class="empty-hero">' +
       '<img src="/icon.svg" style="width:54px;height:54px;border-radius:14px" />' +
@@ -694,19 +833,32 @@ function renderMessages() {
       '</div></div>';
     return;
   }
-  box.innerHTML = list.map((m) => {
+  let html = list.map((m) => {
     const role = m.role === 'user' ? 'user' : 'assistant';
     const imgs = (m.images || []).map((im) => {
       const src = im.url || ('data:' + (im.mediaType || 'image/png') + ';base64,' + im.base64);
       return '<img src="' + src + '" />';
     }).join('');
-    const time = m.at ? new Date(m.at).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false }) : '';
+    const metaText = m.sending
+      ? '发送中…'
+      : (m.at ? new Date(m.at).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false }) : '');
     return '<div class="msg ' + role + '">' +
       (imgs ? '<div class="msg-imgs">' + imgs + '</div>' : '') +
       '<div class="bubble">' + renderMarkdown(m.content || '') + '</div>' +
-      (time ? '<div class="msg-meta">' + time + '</div>' : '') +
+      (metaText ? '<div class="msg-meta">' + escapeHtml(metaText) + '</div>' : '') +
       '</div>';
   }).join('');
+
+  if (activeThinking) {
+    html +=
+      '<div class="msg assistant">' +
+        '<div class="bubble thinking-bubble">' +
+          '<span class="dots"><i></i><i></i><i></i></span>' +
+          '<span>' + escapeHtml(activeThinking) + '</span>' +
+        '</div>' +
+      '</div>';
+  }
+  box.innerHTML = html;
   box.scrollTop = box.scrollHeight;
 }
 
@@ -742,6 +894,7 @@ function removeImg(idx) { state.pendingImages.splice(idx, 1); renderImagePreview
 
 async function sendMessage() {
   const input = document.getElementById('chatInput');
+  const sendBtn = document.getElementById('sendBtn');
   const text = input.value.trim();
   if (!text && state.pendingImages.length === 0) return;
   const images = state.pendingImages.map((i) => ({ base64: i.base64, mediaType: i.mediaType }));
@@ -752,7 +905,14 @@ async function sendMessage() {
 
   const thread = state.activeThread;
   state.messagesByThread[thread] = state.messagesByThread[thread] || [];
-  state.messagesByThread[thread].push({ role: 'user', content: text || '（发送了图片）', images, at: Date.now() });
+  const optimisticMsg = { role: 'user', content: text || '（发送了图片）', images, at: Date.now(), sending: true };
+  state.messagesByThread[thread].push(optimisticMsg);
+  const expectedMinLen = state.messagesByThread[thread].length + 1;
+
+  state.sendingThreads.add(thread);
+  state.thinkingByThread[thread] = '正在发送请求…';
+  if (sendBtn) sendBtn.textContent = '发送中…';
+  renderThreads();
   renderMessages();
 
   try {
@@ -760,12 +920,83 @@ async function sendMessage() {
       method: 'POST',
       body: JSON.stringify({ text: text || '请查看并分析这张图片', thread, images: images.length ? images : undefined }),
     });
+    optimisticMsg.sending = false;
+    state.sendingThreads.delete(thread);
+    state.thinkingByThread[thread] = '正在思考…';
+    if (sendBtn) sendBtn.textContent = '发送';
+    renderThreads();
+    renderMessages();
+    // 启动轮询双保险：即使公网隧道或移动网络吞掉了 SSE 推送，也能在 1 秒内把新回复拉回界面
+    ensureReplyPolling(thread, expectedMinLen);
   } catch (err) {
+    optimisticMsg.sending = false;
+    state.sendingThreads.delete(thread);
+    delete state.thinkingByThread[thread];
+    if (sendBtn) sendBtn.textContent = '发送';
     state.messagesByThread[thread].push({ role: 'assistant', content: '发送失败：' + err.message, at: Date.now() });
+    renderThreads();
     renderMessages();
   }
 }
 
+const pollTimers = {};
+function ensureReplyPolling(thread, minMessages = 0) {
+  if (pollTimers[thread]) return;
+  const startedAt = Date.now();
+  const step = async () => {
+    try {
+      const data = await syncFromServer(thread);
+      const srvMsgs = (data && data.messages) || [];
+      const lastRole = srvMsgs.length ? srvMsgs[srvMsgs.length - 1].role : '';
+      const gotReply = srvMsgs.length >= minMessages && lastRole === 'assistant' && !(data && data.busy);
+      if (gotReply || (!(data && data.busy) && Date.now() - startedAt > 2500)) {
+        delete state.thinkingByThread[thread];
+        delete pollTimers[thread];
+        renderThreads();
+        if (thread === state.activeThread) renderMessages();
+        return;
+      }
+    } catch {}
+    if (Date.now() - startedAt < 120000) {
+      pollTimers[thread] = setTimeout(step, 1000);
+    } else {
+      delete state.thinkingByThread[thread];
+      delete pollTimers[thread];
+      renderThreads();
+      if (thread === state.activeThread) renderMessages();
+    }
+  };
+  pollTimers[thread] = setTimeout(step, 800);
+}
+
+async function syncFromServer(thread) {
+  const th = thread || state.activeThread;
+  const data = await api('/sync?thread=' + encodeURIComponent(th));
+  const srvMsgs = data.messages || [];
+  const prevMsgs = state.messagesByThread[th] || [];
+  const prevLen = prevMsgs.length;
+  if (!state.sendingThreads.has(th) && (srvMsgs.length >= prevLen || !state.thinkingByThread[th])) {
+    state.messagesByThread[th] = srvMsgs;
+  }
+  if (data.busy) {
+    state.thinkingByThread[th] = data.thinkingDetail || state.thinkingByThread[th] || '正在思考…';
+  } else if (!state.sendingThreads.has(th)) {
+    delete state.thinkingByThread[th];
+  }
+  if (Array.isArray(data.tasks)) {
+    state.tasks = data.tasks;
+    renderTaskStrip();
+  }
+  if (Array.isArray(data.pendingApprovals)) {
+    state.approvals = data.pendingApprovals;
+    renderApprovals();
+  }
+  renderThreads();
+  if (th === state.activeThread && (srvMsgs.length !== prevLen || data.busy)) {
+    renderMessages();
+  }
+  return data;
+}
 async function onChangeThreadModel(val) {
   await api('/model', { method: 'POST', body: JSON.stringify({ thread: state.activeThread, model: val || '' }) });
   if (val) state.threadModels[state.activeThread] = val;
@@ -1055,20 +1286,8 @@ async function toggleTunnelUI(enable) {
 
 async function refreshModelsUI(refresh) {
   const data = await api('/models' + (refresh ? '?refresh=1' : ''));
-  const sel = document.getElementById('threadModelSelect');
-  const baseOptions = [
-    ['', '模型：跟随默认 (smart)'],
-    ['fast', '⚡ fast（极速轻量）'],
-    ['smart', '✨ smart（均衡主力）'],
-    ['reasoning', '🧠 reasoning（深度推理）'],
-    ['vision', '👁 vision（视觉识图）'],
-  ];
-  const modelSpecs = (data.models || []).map((m) => [m.spec, '📦 ' + m.spec]);
-  const curVal = state.threadModels[state.activeThread] || '';
-  sel.innerHTML = [...baseOptions, ...modelSpecs]
-    .map(([v, l]) => '<option value="' + escapeHtml(v) + '">' + escapeHtml(l) + '</option>')
-    .join('');
-  sel.value = curVal;
+  state.modelOptions = data.models || [];
+  updateTopStatusAndModelPill();
 
   const roles = data.roles || {};
   document.getElementById('rolesBox').innerHTML = Object.entries(roles).map(([r, chain]) =>
@@ -1134,10 +1353,22 @@ function connectEvents() {
       if (msg.type === 'reply') {
         const th = msg.threadId || 'default';
         state.threads.add(th);
-        state.messagesByThread[th] = state.messagesByThread[th] || [];
-        state.messagesByThread[th].push({ role: 'assistant', content: msg.text, at: msg.at || Date.now() });
+        const list = state.messagesByThread[th] || [];
+        const last = list[list.length - 1];
+        if (!last || last.role !== 'assistant' || last.content !== msg.text) {
+          list.push({ role: 'assistant', content: msg.text, at: msg.at || Date.now() });
+          state.messagesByThread[th] = list;
+        }
+        delete state.thinkingByThread[th];
+        renderThreads();
         if (th === state.activeThread) renderMessages();
         notifyHost('PocketAgent · #' + th, msg.text.slice(0, 90));
+      } else if (msg.type === 'thinking') {
+        const th = msg.threadId || 'default';
+        if (msg.busy) state.thinkingByThread[th] = msg.detail || '正在思考…';
+        else delete state.thinkingByThread[th];
+        renderThreads();
+        if (th === state.activeThread) renderMessages();
       } else if (msg.type === 'task' && msg.task) {
         const idx = state.tasks.findIndex((t) => t.id === msg.task.id);
         if (idx >= 0) state.tasks[idx] = msg.task;
@@ -1207,6 +1438,20 @@ document.addEventListener('paste', (e) => {
   }
   if (files.length > 0) handleFiles(files);
 });
+document.addEventListener('click', (e) => {
+  const dd = document.getElementById('modelDropdown');
+  const menu = document.getElementById('modelMenu');
+  if (dd && menu && !dd.contains(e.target)) menu.classList.remove('open');
+});
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) syncFromServer(state.activeThread).catch(() => {});
+});
+// 轻量前台保活同步：应对 Cloudflare Quick Tunnel 缓冲长连接 SSE 的情况，确保双端消息与审批实时可见
+setInterval(() => {
+  if (!document.hidden && state.view === 'chat' && !pollTimers[state.activeThread]) {
+    syncFromServer(state.activeThread).catch(() => {});
+  }
+}, 3500);
 
 window.PocketApp = { quickAsk, switchView, selectThread, loadBriefing };
 if ('Notification' in window && Notification.permission === 'default') {
