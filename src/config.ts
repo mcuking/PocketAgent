@@ -83,6 +83,8 @@ export const DEFAULT_CONFIG: PocketConfig = {
     vault_read: "allow",
     vault_write: "ask",
     load_skill: "allow",
+    macos_reminders: "ask",
+    macos_calendar: "ask",
     write_file: "ask",
     edit_file: "ask",
     run_shell: "ask",

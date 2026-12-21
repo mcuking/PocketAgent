@@ -128,6 +128,7 @@ export interface CompactInfo {
 
 /** 任务状态变化通知（供 CLI/UI 呈现） */
 export type TaskListener = (task: Task) => void;
+export type ReplyListener = (event: { threadId: string; text: string; at: number }) => void;
 
 /** 一次拆分产生的并行任务组 */
 interface TaskGroup {
@@ -234,6 +235,9 @@ export class Router {
   /** 会话 → 该会话最后一次运行。换了会话就能并行，同一个会话必须排队 */
   private threadChain = new Map<string, Promise<void>>();
   private listeners = new Set<TaskListener>();
+  private replyListeners = new Set<ReplyListener>();
+  /** 每个前端会话的完整对话记录（兼顾 llm 常驻回复与 Worker 任务结果，供桌面/移动端切换查看） */
+  private transcripts = new Map<string, ChatMessage[]>();
   private groups = new Map<string, TaskGroup>();
   private groupSeq = 0;
   /** threadId -> 取消订阅（Worker 起来就订阅，会话收敛就退订） */
@@ -392,6 +396,70 @@ export class Router {
     return () => this.listeners.delete(listener);
   }
 
+  /** 订阅对外回复（供 SSE 实时推送到桌面端与手机端） */
+  onReplyMessage(listener: ReplyListener): () => void {
+    this.replyListeners.add(listener);
+    return () => this.replyListeners.delete(listener);
+  }
+
+  private emitReply(threadId: string, text: string): void {
+    const at = Date.now();
+    this.appendTranscript(threadId, { role: "assistant", content: text });
+    for (const fn of this.replyListeners) fn({ threadId, text, at });
+  }
+
+  private transcriptKey(threadId: string): string {
+    return `ui__${threadId}`;
+  }
+
+  private loadTranscript(threadId: string): ChatMessage[] {
+    let list = this.transcripts.get(threadId);
+    if (!list) {
+      const savedUi = this.sessions?.load(this.transcriptKey(threadId)) ?? [];
+      list = savedUi.length > 0 ? savedUi : [...this.historyFor(threadId)];
+      this.transcripts.set(threadId, list);
+    }
+    return list;
+  }
+
+  private appendTranscript(threadId: string, msg: ChatMessage): void {
+    if (!threadId || threadId === "router") return;
+    const list = this.loadTranscript(threadId);
+    list.push(msg);
+    this.transcripts.set(threadId, list);
+    this.sessions?.save(this.transcriptKey(threadId), list);
+  }
+
+  /** 供客户端查询所有已知会话列表 */
+  listSessionSummaries(): { threadId: string; updatedAt: number; messages: number; preview: string }[] {
+    const map = new Map<string, { threadId: string; updatedAt: number; messages: number; preview: string }>();
+    for (const meta of this.sessions?.list() ?? []) {
+      if (meta.threadId === "router") continue;
+      const logical = meta.threadId.startsWith("ui__") ? meta.threadId.slice(4) : meta.threadId;
+      if (logical.startsWith("th_") || logical.includes("__sub_")) continue;
+      const existing = map.get(logical);
+      if (!existing || meta.updatedAt > existing.updatedAt) {
+        map.set(logical, { ...meta, threadId: logical });
+      }
+    }
+    for (const [th, msgs] of this.transcripts.entries()) {
+      if (th === "router" || th.startsWith("th_")) continue;
+      const last = [...msgs].reverse().find((m) => m.role === "user") ?? msgs[msgs.length - 1];
+      map.set(th, {
+        threadId: th,
+        updatedAt: Date.now(),
+        messages: msgs.length,
+        preview: (last?.content ?? "").slice(0, 60),
+      });
+    }
+    return [...map.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+
+  /** 供客户端拉取指定会话的完整展示消息 */
+  getConversation(threadId: string): ChatMessage[] {
+    return [...this.loadTranscript(threadId)];
+  }
+
   private emit(task: Task): void {
     for (const l of this.listeners) l(task);
     this.persist();
@@ -471,6 +539,13 @@ export class Router {
     // 先登记再判定：哪怕这条最后被丢弃，它也可能是别人要引用的那一句。
     // 只登记不参与判断，所以不影响准入。
     const messageId = this.inbox.record(event);
+    if (event.source === "user" && event.text.trim()) {
+      this.appendTranscript(event.threadId ?? "default", {
+        role: "user",
+        content: event.text,
+        ...(event.images?.length ? { images: event.images } : {}),
+      });
+    }
     // 事件带了项目就登记：同一个会话后续每一轮都沿用，不用每条消息都带
     if (event.threadId && typeof event.meta?.project === "string") {
       this.setScope(event.threadId, { project: event.meta.project });
@@ -787,6 +862,7 @@ export class Router {
       const registry = this.agentDefaults.registry;
       this.routerSession = new RouterSession({
         llm: this.fastLLM(),
+        visionLlm: this.modelHub ? this.modelHub.forRole("vision") : undefined,
         sessions: this.sessions,
         contextBudget: this.contextBudget,
         maxSteps: this.routerMaxSteps,
@@ -812,16 +888,18 @@ export class Router {
           });
         },
         reply: (text, threadId) => {
+          const targetThread = threadId ?? "default";
           // 自己说的话也进账本：别人回它的时候，"回复了谁"才指得回来
           const id = `agent_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
           this.inbox.add({
             id,
-            threadId: threadId ?? "default",
+            threadId: targetThread,
             source: "user",
             text,
             at: Date.now(),
             outgoing: true,
           });
+          this.emitReply(targetThread, text);
           this.onReply?.(text, this.lastTurnInfo ?? { batch: 1, steps: 0, dispatched: [], replied: true });
         },
         inbox: this.inbox,
@@ -1457,6 +1535,7 @@ export class Router {
       if (!task.hidden) this.sessions?.save(task.threadId, history);
       // program 形态下消息不经过常驻 RouterSession，在这里补齐后台隐式提炼
       if (this.mode !== "llm" && !task.hidden && !task.speculative) {
+        this.emitReply(task.threadId, task.result);
         this.memoryExtractor?.scheduleExchange({
           userText: task.goal,
           assistantText: task.result,

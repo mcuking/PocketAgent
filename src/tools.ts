@@ -21,6 +21,7 @@ import type { VaultManager } from "./vaults.js";
 import type { SkillRegistry } from "./skills.js";
 import type { WebSearchConfig } from "./web-tools.js";
 import { PERSONAL_TOOLS } from "./personal-tools.js";
+import { MACOS_TOOLS } from "./macos-tools.js";
 
 const execAsync = promisify(exec);
 
@@ -425,6 +426,7 @@ export const ALL_TOOLS: ToolSpec[] = [
   memoryUpsertTool,
   memoryForgetTool,
   ...PERSONAL_TOOLS,
+  ...MACOS_TOOLS,
 ];
 
 export class ToolRegistry {

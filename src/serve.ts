@@ -22,6 +22,7 @@ import {
   SkillRegistry,
   McpHub,
   ProactiveButler,
+  ApprovalBroker,
   createEvent,
   FileSessionStore,
   FileTaskStore,
@@ -44,9 +45,19 @@ function parsePort(argv: string[]): number {
   return Number(process.env.POCKETAGENT_PORT ?? 4318);
 }
 
+function parseHost(argv: string[]): string {
+  const flag = argv.find((a) => a.startsWith("--host="));
+  if (flag) return flag.split("=")[1];
+  const idx = argv.indexOf("--host");
+  if (idx >= 0 && argv[idx + 1]) return argv[idx + 1];
+  return process.env.POCKETAGENT_HOST?.trim() || "127.0.0.1";
+}
+
 export async function runServe(argv: string[]): Promise<void> {
   const config = loadConfig();
   const port = parsePort(argv);
+  const host = parseHost(argv);
+  const strictHeadless = argv.includes("--deny-ask");
   const token = process.env.POCKETAGENT_TOKEN?.trim() || undefined;
 
   const stateDir = ensureStateDir();
@@ -86,17 +97,26 @@ export async function runServe(argv: string[]): Promise<void> {
       : new StateTaskStore(stateBackend);
   if (taskStore instanceof StateTaskStore) await taskStore.hydrate();
 
-  // 没有终端可弹审批：一律走「拒绝并说明」，需要放行的工具在 config.json 里显式 allow
+  // 默认启用远程异步审批票据（供 macOS 桌面端 / Android 端点击放行，5 分钟未响应自动拒绝）；
+  // 纯无人脚本若传 --deny-ask 则直接拒绝一切 ask 工具。
+  const approvals = new ApprovalBroker();
   const mergedPerms = { ...mcpHub.defaultPermissions(), ...config.permissions };
-  const permissions = new PermissionManager(mergedPerms, async () => "deny" as const);
+  const permissions = new PermissionManager(
+    mergedPerms,
+    strictHeadless ? async () => "deny" as const : (req) => approvals.request(req),
+  );
   const scheduler = new Scheduler({ storePath: path.join(stateDir, "schedules.json") });
+  let serverHandleRef: import("./server.js").ServerHandle | null = null;
   const butler = new ProactiveButler({
     todoStore,
     memoryStore,
     scheduler,
     llm: modelHub.isMock ? undefined : modelHub.forRole("fast"),
     config: config.proactive,
-    onNotify: (n) => line(`🌅 [管家] ${n.title}\n${n.body}`),
+    onNotify: (n) => {
+      line(`🌅 [管家] ${n.title}\n${n.body}`);
+      serverHandleRef?.broadcastProactive(n);
+    },
   });
   butler.start();
   const toolContext = {
@@ -169,7 +189,9 @@ export async function runServe(argv: string[]): Promise<void> {
   const server = await startServer({
     router,
     port,
+    host,
     token,
+    approvals,
     defaultThread: "default",
     runOptions: {
       registry: toolRegistry,
@@ -178,8 +200,10 @@ export async function runServe(argv: string[]): Promise<void> {
       maxSteps: config.maxToolSteps,
     },
   });
+  serverHandleRef = server;
 
   line(`PocketAgent 服务已启动：${server.url}`);
+  line(`Web / 桌面伴侣页：${server.url}${token ? `/?token=${token}` : "/"}`);
   line(`模型：${label}`);
   line(`分发：${config.router === "llm" ? "常驻模型调度（router 会话）" : "程序分发（不调模型）"}`);
   line(`工作区：${config.workspace}`);
@@ -210,10 +234,14 @@ export async function runServe(argv: string[]): Promise<void> {
     const stop = () => resolve();
     process.once("SIGINT", stop);
     process.once("SIGTERM", stop);
-    readline.createInterface({ input: process.stdin }).once("close", stop);
+    // 只有在前台交互终端里才监听 stdin 关闭（Ctrl+D）；后台守护/桌面端拉起时 stdin 为 /dev/null，立即触发 close 会把服务秒关！
+    if (process.stdin.isTTY) {
+      readline.createInterface({ input: process.stdin }).once("close", stop);
+    }
   });
 
   await server.close();
+  approvals.closeAll();
   butler.stop();
   scheduler.stopTimers();
   await mcpHub.closeAll();
