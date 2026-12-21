@@ -15,6 +15,7 @@
     "demo:real": "node --disable-warning=ExperimentalWarning --env-file-if-exists=.env dist/demo-real.js",
     "app:mac": "bash apps/macos/build-macos-app.sh",
     "app:mac:install": "bash apps/macos/build-macos-app.sh --install",
+    "app:android": "bash apps/android/build-android-apk.sh",
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "vitest run"

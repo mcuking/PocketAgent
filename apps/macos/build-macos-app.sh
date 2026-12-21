@@ -3,16 +3,27 @@ set -euo pipefail
 
 # PocketAgent macOS 原生桌面端打包与本地安装脚本
 # 用法：
-#   bash apps/macos/build-macos-app.sh             # 编译产出 dist/PocketAgent.app
-#   bash apps/macos/build-macos-app.sh --install   # 编译并安装到 /Applications/PocketAgent.app
+#   bash apps/macos/build-macos-app.sh             # 编译产出压缩包 dist/PocketAgent-macos.zip（不留散装 .app 防启动台重影）
+#   bash apps/macos/build-macos-app.sh --install   # 编译并直接安装到 /Applications/PocketAgent.app
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 APP_NAME="PocketAgent"
-OUT_APP="${ROOT_DIR}/dist/${APP_NAME}.app"
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+
+# 在系统临时目录中组装 .app，避免 Spotlight / 启动台把仓库 dist 下的构建产物也扫进去出现两个图标
+STAGE_ROOT="$(mktemp -d)"
+trap 'rm -rf "${STAGE_ROOT}"' EXIT
+OUT_APP="${STAGE_ROOT}/${APP_NAME}.app"
 CONTENTS="${OUT_APP}/Contents"
 MACOS_DIR="${CONTENTS}/MacOS"
 RES_DIR="${CONTENTS}/Resources"
 BACKEND_DIR="${RES_DIR}/backend"
+
+# 清理历史遗留在 dist/ 下的旧 .app 副本并注销 LaunchServices 记录
+if [[ -d "${ROOT_DIR}/dist/${APP_NAME}.app" ]]; then
+  "${LSREGISTER}" -u "${ROOT_DIR}/dist/${APP_NAME}.app" 2>/dev/null || true
+  rm -rf "${ROOT_DIR}/dist/${APP_NAME}.app"
+fi
 
 echo "▸ [1/5] 编译 PocketAgent TypeScript 核心与共享前端…"
 (cd "${ROOT_DIR}" && pnpm build)
@@ -20,7 +31,6 @@ echo "▸ [1/5] 编译 PocketAgent TypeScript 核心与共享前端…"
 NODE_REAL="$(node -e 'const fs = require("fs"); console.log(fs.realpathSync(process.execPath));')"
 echo "▸ 解析到持久化 Node.js 路径：${NODE_REAL}"
 
-rm -rf "${OUT_APP}"
 mkdir -p "${MACOS_DIR}" "${RES_DIR}" "${BACKEND_DIR}"
 
 echo "▸ [2/5] 编译 macOS 原生外壳（AppKit + WKWebView + 全局热键 ⌥Space + 系统通知）…"
@@ -106,8 +116,6 @@ if [[ -f "${ROOT_DIR}/.env" && ! -f "${HOME}/.pocketagent/.env" ]]; then
   chmod 600 "${HOME}/.pocketagent/.env"
 fi
 
-echo "✓ 已生成桌面应用：${OUT_APP}"
-
 if [[ "${1:-}" == "--install" ]]; then
   TARGET_DIR="/Applications"
   if [[ ! -w "${TARGET_DIR}" ]]; then
@@ -116,5 +124,11 @@ if [[ "${1:-}" == "--install" ]]; then
   fi
   rm -rf "${TARGET_DIR}/${APP_NAME}.app"
   cp -R "${OUT_APP}" "${TARGET_DIR}/${APP_NAME}.app"
-  echo "✓ 已安装至：${TARGET_DIR}/${APP_NAME}.app"
+  "${LSREGISTER}" -f "${TARGET_DIR}/${APP_NAME}.app" 2>/dev/null || true
+  echo "✓ 已唯一安装至：${TARGET_DIR}/${APP_NAME}.app"
+else
+  OUT_ZIP="${ROOT_DIR}/dist/${APP_NAME}-macos.zip"
+  rm -f "${OUT_ZIP}"
+  ditto -c -k --sequesterRsrc --keepParent "${OUT_APP}" "${OUT_ZIP}"
+  echo "✓ 已生成桌面应用安装包：${OUT_ZIP}"
 fi

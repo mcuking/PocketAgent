@@ -1,18 +1,24 @@
 # PocketAgent Android 移动端
 
-轻量原生 Kotlin 客户端（`WebView` + 系统相机/相册选择器 + 原生通知通道），与电脑端共享同一个常驻 PocketAgent 大脑、同一份三层个人记忆和并发任务池。
+轻量原生 Android 客户端（体积约 21KB，`WebView` + 系统相机/相册选择器 + 原生通知通道 + 自适应矢量图标），与电脑端共享同一个常驻 PocketAgent 大脑、同一份三层个人记忆和并发任务池。
 
-## 使用与连接方式
+## 一键生成安装包（APK）
 
-1. **在电脑/服务器上启动监听局域网或 Tailscale 的服务**：
+在仓库根目录执行：
 
-   ```bash
-   POCKETAGENT_TOKEN=你的安全口令 pnpm serve -- --host 0.0.0.0 --port 4318
-   ```
+```bash
+pnpm app:android
+```
 
-2. **用 Android Studio 打开 `apps/android` 目录**，连接安卓手机运行 `app` 模块（或执行 `./gradlew assembleDebug` 生成安装包 `app/build/outputs/apk/debug/app-debug.apk`）。
+会自动调用本机 Android SDK 生成已签名、4 字节对齐的正式安装包：
+`dist/PocketAgent-android-v0.5.0.apk`（签名密钥持久化在 `~/.pocketagent/android-keystore.jks`，后续重打覆盖安装不会丢失 App 内配置）。
 
-3. **首次打开 App**：输入电脑的局域网 IP 或 Tailscale 地址（如 `http://192.168.1.10:4318`）与口令即可接入：
+## 连接方式（免命令行）
+
+1. **在 Mac 端一键开启局域网监听**：
+   点击屏幕右上角 PocketAgent 菜单栏图标 → **「📱 手机局域网连接（地址与口令）」**，会自动开启 `0.0.0.0:4318` 监听并展示你的 Mac 局域网 IP（或 Tailscale IP）与随机安全口令。
+2. **在手机上安装打开 `PocketAgent-android-v0.5.0.apk`**：
+   首次进入填入上述地址（如 `http://192.168.1.10:4318`）与口令即可接入：
    - 电脑上派出去的长任务，出门在手机上实时看进度、中途 `纠偏 (Steer)` 或点击通过**远程权限审批卡片**；
    - 点击输入框旁 `📷` 直接调起手机相册/拍照上传账单、白板或日程海报交由 `vision` 模型识别；
-   - 也可以直接在手机浏览器（Chrome / Edge）打开上述地址并「添加到主屏幕」作为全屏 PWA 使用。
+   - 右下角悬浮 `⚙ 连接` 胶囊可随时切换不同网络下的服务器地址。
