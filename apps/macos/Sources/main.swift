@@ -1,5 +1,6 @@
 import AppKit
 import Carbon
+import Darwin
 import Foundation
 import UserNotifications
 import WebKit
@@ -69,6 +70,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
 
     private var serverURL: URL {
         URL(string: "http://127.0.0.1:\(serverPort)")!
+    }
+
+    private var uiURL: URL {
+        let envVars = readPocketEnv()
+        if let tok = envVars["POCKETAGENT_TOKEN"], !tok.isEmpty {
+            var comps = URLComponents(url: serverURL, resolvingAgainstBaseURL: false)!
+            comps.queryItems = [URLQueryItem(name: "token", value: tok)]
+            return comps.url ?? serverURL
+        }
+        return serverURL
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -159,6 +170,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
         menu.addItem(withTitle: "查看待办与管家", action: #selector(openButlerView), keyEquivalent: "")
         menu.addItem(withTitle: "查看我的画像与记忆", action: #selector(openPersonaView), keyEquivalent: "")
         menu.addItem(.separator())
+        menu.addItem(withTitle: "📱 手机局域网连接（地址与口令）", action: #selector(enableLanForPhone), keyEquivalent: "")
         menu.addItem(withTitle: "打开数据与配置目录 (~/.pocketagent)", action: #selector(openPocketHome), keyEquivalent: "")
         menu.addItem(withTitle: "在浏览器中打开", action: #selector(openInBrowser), keyEquivalent: "")
         menu.addItem(withTitle: "重启后台内核", action: #selector(restartDaemon), keyEquivalent: "")
@@ -346,12 +358,69 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
         checkHealth { [weak self] alreadyUp in
             guard let self = self else { return }
             if alreadyUp {
-                self.webView.load(URLRequest(url: self.serverURL))
+                self.webView.load(URLRequest(url: self.uiURL))
                 return
             }
             self.startDaemon(manifest: manifest)
             self.pollUntilReady(attemptsLeft: 40)
         }
+    }
+
+    private func readPocketEnv() -> [String: String] {
+        let envFile = pocketHome.appendingPathComponent(".env")
+        guard let raw = try? String(contentsOf: envFile, encoding: .utf8) else { return [:] }
+        var out: [String: String] = [:]
+        for line in raw.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
+            if let idx = trimmed.firstIndex(of: "=") {
+                let k = String(trimmed[..<idx]).trimmingCharacters(in: .whitespaces)
+                let v = String(trimmed[trimmed.index(after: idx)...]).trimmingCharacters(in: .whitespaces)
+                out[k] = v
+            }
+        }
+        return out
+    }
+
+    private func upsertPocketEnv(_ updates: [String: String]) {
+        try? FileManager.default.createDirectory(at: pocketHome, withIntermediateDirectories: true)
+        let envFile = pocketHome.appendingPathComponent(".env")
+        let raw = (try? String(contentsOf: envFile, encoding: .utf8)) ?? ""
+        var lines = raw.components(separatedBy: .newlines).filter { line in
+            let t = line.trimmingCharacters(in: .whitespaces)
+            if t.isEmpty { return false }
+            for k in updates.keys where t.hasPrefix("\(k)=") { return false }
+            return true
+        }
+        for (k, v) in updates {
+            lines.append("\(k)=\(v)")
+        }
+        let content = lines.joined(separator: "\n") + "\n"
+        try? content.write(to: envFile, atomically: true, encoding: .utf8)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: envFile.path)
+    }
+
+    private func localIPv4Addresses() -> [String] {
+        var addrs: [String] = []
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return addrs }
+        defer { freeifaddrs(first) }
+        var ptr: UnsafeMutablePointer<ifaddrs>? = first
+        while let cur = ptr {
+            let flags = Int32(cur.pointee.ifa_flags)
+            if (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0,
+               let sa = cur.pointee.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET) {
+                var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                if getnameinfo(sa, socklen_t(sa.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
+                    let ip = String(cString: host)
+                    if !ip.hasPrefix("169.254.") && !addrs.contains(ip) {
+                        addrs.append(ip)
+                    }
+                }
+            }
+            ptr = cur.pointee.ifa_next
+        }
+        return addrs
     }
 
     private func startDaemon(manifest: RuntimeManifest?) {
@@ -373,6 +442,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
         daemonLogHandle?.seekToEndOfFile()
 
         let envFile = pocketHome.appendingPathComponent(".env").path
+        let pocketEnv = readPocketEnv()
+        let bindHost = pocketEnv["POCKETAGENT_HOST"] ?? "127.0.0.1"
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: node)
         proc.arguments = [
@@ -380,7 +451,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
             "--env-file-if-exists=\(envFile)",
             cli,
             "serve",
-            "--host", "127.0.0.1",
+            "--host", bindHost,
             "--port", String(serverPort)
         ]
 
@@ -415,7 +486,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
         checkHealth { [weak self] ok in
             guard let self = self else { return }
             if ok {
-                self.webView.load(URLRequest(url: self.serverURL))
+                self.webView.load(URLRequest(url: self.uiURL))
             } else {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
                     self.pollUntilReady(attemptsLeft: attemptsLeft - 1)
@@ -478,7 +549,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
     }
 
     @objc private func openInBrowser() {
-        NSWorkspace.shared.open(serverURL)
+        NSWorkspace.shared.open(uiURL)
+    }
+
+    @objc private func enableLanForPhone() {
+        let env = readPocketEnv()
+        let existingToken = env["POCKETAGENT_TOKEN"] ?? ""
+        let token = existingToken.isEmpty
+            ? "pa_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16).lowercased()
+            : existingToken
+        let wasLan = (env["POCKETAGENT_HOST"] == "0.0.0.0") && !existingToken.isEmpty
+        upsertPocketEnv([
+            "POCKETAGENT_HOST": "0.0.0.0",
+            "POCKETAGENT_TOKEN": token
+        ])
+        if !wasLan {
+            restartDaemon()
+        }
+
+        let ips = localIPv4Addresses()
+        let urlList = ips.isEmpty
+            ? "http://<本机局域网IP>:\(serverPort)"
+            : ips.map { "http://\($0):\(serverPort)" }.joined(separator: "\n")
+
+        let alert = NSAlert()
+        alert.messageText = "Android 手机端连接信息（已开启局域网监听）"
+        alert.informativeText = """
+        在手机 PocketAgent App 中填入以下任一可达地址与口令：
+
+        服务器地址：
+        \(urlList)
+
+        访问口令（Bearer Token）：
+        \(token)
+        """
+        alert.addButton(withTitle: "复制地址与口令")
+        alert.addButton(withTitle: "好的")
+        let resp = alert.runModal()
+        if resp == .alertFirstButtonReturn {
+            let firstUrl = ips.first.map { "http://\($0):\(serverPort)" } ?? "http://127.0.0.1:\(serverPort)"
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString("地址：\(firstUrl)\n口令：\(token)", forType: .string)
+        }
     }
 
     @objc private func restartDaemon() {
