@@ -14,6 +14,7 @@
  */
 
 import http from "node:http";
+import os from "node:os";
 import type { AddressInfo } from "node:net";
 import type { Router } from "./router.js";
 import { isModelRole } from "./models.js";
@@ -239,6 +240,29 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
 
       if (!authorized(req, url)) {
         json(res, 401, { error: "未授权：需要 Authorization: Bearer <token>" });
+        return;
+      }
+
+      if (path === "/connection" && req.method === "GET") {
+        const addr = server.address() as AddressInfo | null;
+        const actualPort = addr?.port ?? opts.port ?? 4318;
+        const bindHost = opts.host ?? "127.0.0.1";
+        const lanUrls: string[] = [];
+        const nets = os.networkInterfaces();
+        for (const list of Object.values(nets)) {
+          for (const iface of list ?? []) {
+            if (iface.family === "IPv4" && !iface.internal && !iface.address.startsWith("169.254.")) {
+              lanUrls.push(`http://${iface.address}:${actualPort}`);
+            }
+          }
+        }
+        json(res, 200, {
+          bindHost,
+          port: actualPort,
+          lanListening: bindHost === "0.0.0.0" || bindHost === "::",
+          lanUrls,
+          token: token ?? "",
+        });
         return;
       }
 

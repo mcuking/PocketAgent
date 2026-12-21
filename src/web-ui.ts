@@ -490,6 +490,14 @@ export function renderCompanionHtml(): string {
     <section class="view" id="view-settings">
       <div class="page">
         <div class="grid">
+          <div class="card full">
+            <h3>
+              <span>📱 手机端（Android）连接地址与口令</span>
+              <span class="tag" id="lanStatusTag">检测中…</span>
+            </h3>
+            <div id="connInfoBox" style="font-size:13.5px;line-height:1.7">加载中…</div>
+          </div>
+
           <div class="card">
             <h3>
               <span>⚡ 多模型角色分层路由</span>
@@ -624,7 +632,7 @@ function switchView(v) {
   toggleSidebar(false);
   if (v === 'butler') refreshButlerData();
   if (v === 'persona') loadMemoriesUI();
-  if (v === 'settings') { refreshModelsUI(false); refreshUsageUI(); }
+  if (v === 'settings') { refreshConnInfoUI(); refreshModelsUI(false); refreshUsageUI(); }
 }
 
 function renderThreads() {
@@ -1000,6 +1008,26 @@ async function showHistoryUI(key) {
 }
 
 /* Settings & Models View */
+async function refreshConnInfoUI() {
+  const box = document.getElementById('connInfoBox');
+  const tag = document.getElementById('lanStatusTag');
+  try {
+    const info = await api('/connection');
+    tag.textContent = info.lanListening ? '局域网监听已开启 (0.0.0.0:' + info.port + ')' : '仅本机回环 (' + info.bindHost + ':' + info.port + ')';
+    const urls = (info.lanUrls && info.lanUrls.length) ? info.lanUrls : ['http://127.0.0.1:' + info.port];
+    const tok = info.token || '（当前未设口令，留空即可）';
+    box.innerHTML =
+      '<div><strong>服务地址（同一 Wi-Fi 或 Tailscale 下填入手机 App）：</strong></div>' +
+      urls.map((u) => '<div style="margin:4px 0"><code>' + escapeHtml(u) + '</code> <button class="icon-btn" onclick="navigator.clipboard.writeText(\\'' + escapeHtml(u) + '\\')">复制地址</button></div>').join('') +
+      '<div style="margin-top:10px"><strong>访问口令（Bearer Token）：</strong> <code>' + escapeHtml(tok) + '</code> ' +
+      (info.token ? '<button class="icon-btn" onclick="navigator.clipboard.writeText(\\'' + escapeHtml(info.token) + '\\')">复制口令</button>' : '') +
+      '</div>' +
+      (!info.lanListening ? '<div style="color:var(--warn);font-size:12px;margin-top:8px">提示：当前服务仅监听本机 127.0.0.1，点击 Mac 顶部菜单栏 ✨ 图标 →「📱 手机局域网连接」即可切换为局域网可访问。</div>' : '');
+  } catch (e) {
+    box.textContent = '无法读取连接信息（请确认底部访问口令填写正确）：' + e.message;
+  }
+}
+
 async function refreshModelsUI(refresh) {
   const data = await api('/models' + (refresh ? '?refresh=1' : ''));
   const sel = document.getElementById('threadModelSelect');
