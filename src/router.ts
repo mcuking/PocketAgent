@@ -967,9 +967,15 @@ export class Router {
           }
           this.onRouterTurn?.(info);
         },
-        onError: (err) => {
+        onError: (err, errThread) => {
           for (const th of [...this.thinkingThreads]) {
             if (!this.hasActiveTask(th)) this.emitThinking(th, false);
+          }
+          if (errThread) {
+            this.emitReply(
+              errThread,
+              `⚠️ 模型请求失败：${err.message}\n（请检查 ~/.pocketagent/config.json 中模型提供商的 baseUrl 与密钥是否可用）`,
+            );
           }
           this.onRouterError?.(err);
         },
