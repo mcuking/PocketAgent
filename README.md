@@ -18,31 +18,238 @@ PocketAgent 把 **Super-agent 内核（P0–P7）** 与 **懂我的全场景个�
 
 ---
 
-## 整体架构
+## 系统架构全景（Detailed Architecture）
 
-```text
-┌───────────────────────────────────────────────────────────────────────────┐
-│  多端入口层                                                                 │
-│  交互式 CLI  │  macOS 原生桌面端 (菜单栏常驻 + ⌥Space)  │  Android 随身客户端 │
-└─────────────────────────────────────┬─────────────────────────────────────┘
-                                      │ HTTP / SSE / 聚合 /sync / HTTPS 安全穿透
-                                      ▼
-┌───────────────────────────────────────────────────────────────────────────┐
-│  Super-agent 常驻协调与主动管家内核                                           │
-│  准入闸 (Intake & Mandate) · 常驻 Router 会话 · 隔离并发 ReActWorker 池        │
-│  模型判官 Watchdog · 异步作业 JobManager · 远程审批票据 ApprovalBroker         │
-│  早间简报 / 晚间复盘 / 长期目标心跳 (ProactiveButler) · 夜间免打扰配额          │
-└──────────┬──────────────────────────┼───────────────────────────┬─────────┘
-           ▼                          ▼                           ▼
-┌────────────────────┐   ┌─────────────────────────┐   ┌────────────────────┐
-│ 多模型智能中枢       │   │ 「懂我」的三层个人记忆库   │   │ 生活与工作工具生态  │
-│ (ModelHub)         │   │ (node:sqlite 混合检索)   │   │ (Personal + MCP)   │
-│ • OpenAI / DeepSeek│   │ • L1 核心画像（常驻注入） │   │ • 持久化 Cron 提醒  │
-│ • OpenAI Responses │   │ • L2 情景经历时间轴      │   │ • GTD 待办与长期目标│
-│ • Anthropic Claude │   │ • L3 人物关系与偏好演化链 │   │ • 随手记账/健康统计 │
-│ • Ollama 本地隐私   │   │ • 对话后无感提炼          │   │ • 多知识库挂载 & 联网│
-│ • 五档分层+主备容灾  │   │ • Steer 纠偏自动转规则    │   │ • macOS 日历提醒/MCP│
-└────────────────────┘   └─────────────────────────┘   └────────────────────┘
+PocketAgent 采用 **「多端薄壳 + 常驻双层并发调度内核 + 分层多模型中枢 + SQLite 三层个人记忆 + 主动式管家」** 的七层解耦架构。以下三张架构图分别从 **静态模块拓扑**、**动态全双工执行时序** 与 **记忆演化及持久化存储** 三个维度完整呈现当前代码实现。
+
+### 1. 七层全模块静态拓扑与数据流架构图
+
+```mermaid
+flowchart TB
+    %% ==================== 1. 多端接入与跨网穿透层 ====================
+    subgraph L1_Clients ["1. 多端交互与跨网穿透层 (Omnichannel & Edge Tunnel)"]
+        direction LR
+        CLI["交互式终端 CLI<br/>src/cli.ts<br/>REPL · 续行 · 终端内联审批"]
+        MacApp["macOS 原生桌面端<br/>apps/macos/Sources/main.swift<br/>Swift AppKit · WKWebView<br/>菜单栏常驻 · ⌥Space 全局热键<br/>系统通知 · 守护进程托管"]
+        AndroidApp["Android 原生移动端<br/>apps/android/.../MainActivity.java<br/>原生全屏连接页 · 剪贴板智能配网<br/>相机/相册识图上传 · 原生通知通道"]
+        ExtHook["外部事件源<br/>Webhook / CI / 脚本回调"]
+        Tunnel["Cloudflare 反向安全隧道<br/>src/tunnel.ts (QuickTunnelManager)<br/>出站 QUIC/HTTP2 穿透 NAT 与公司隔离<br/>tunnel.json 跨重启持久化复用"]
+        Server["HTTP / SSE / Sync 统一网关<br/>src/server.ts · src/serve.ts · src/web-ui.ts<br/>Bearer 口令鉴权 · 2KB 垫片无缓冲 SSE<br/>GET /sync 聚合状态同步 · 共享响应式 UI"]
+    end
+
+    %% ==================== 2. 准入闸、账本与事件总线层 ====================
+    subgraph L2_Intake ["2. 准入授权闸、引用账本与两级事件分发层 (Intake & EventBus)"]
+        direction LR
+        Inbox["有界消息引用账本<br/>src/inbox.ts<br/>triggerId 幂等键 · replyTo 引用链追溯<br/>被挤出消息显式报 gap 断链"]
+        IntakeGate["程序层零成本准入闸<br/>src/intake.ts<br/>explicit / inferred / none 三档强度<br/>off/observe/auto 策略 · Mandate 凭据快照<br/>policyVersion 指纹与续做复核"]
+        EventBus["两级过滤事件总线<br/>src/events.ts<br/>Fast Path: 活跃会话订阅直通 Worker<br/>Slow Path: 无订阅事件唤醒 Router<br/>ObservedEvent 观测环防总调度失明"]
+        Speculative["投机执行草稿箱<br/>src/speculative.ts (DraftStore)<br/>仅对 readOnly 规则后台预跑<br/>adopt_draft 转正 / drop_draft 连带中止"]
+    end
+
+    %% ==================== 3. 常驻协调与上下文调度层 ====================
+    subgraph L3_Router ["3. 常驻 Router 协调中枢层 (Persistent Coordinator)"]
+        direction LR
+        RouterCore["Router 调度内核<br/>src/router.ts<br/>同会话 Promise 链严格串行<br/>跨会话并发隔离 (上限默认 5)<br/>originThreadId 子任务结果回流<br/>orphanJobs 孤儿后台作业接管"]
+        RouterSession["常驻 LLM 调度会话<br/>src/router-session.ts<br/>积压事件自动合并批处理 renderBatch<br/>注入时间/信道现场提醒 renderReminder<br/>trunkOnly 落盘只留对话主干"]
+        Planner["两级任务拆分器 (program 模式)<br/>src/planner.ts<br/>启发式并列切分 + LLM 兜底<br/>顺序词与指代依赖硬拦截防盲拆"]
+        Compactor["按体积上下文压缩器<br/>src/context.ts (Inline & Spill)<br/>超 24k 字符压成 ≤300 字幂等内联摘要<br/>保留最近 12 条原文 · 失败退化安全截断"]
+    end
+
+    %% ==================== 4. 隔离执行、全双工异步与模型化监督层 ====================
+    subgraph L4_Workers ["4. 隔离 Worker 池、全双工异步作业与模型化监督层 (Execution & Supervision)"]
+        direction LR
+        WorkerPool["并发隔离执行池<br/>src/worker.ts · src/agent.ts<br/>ReActWorker w1..wN 独立上下文<br/>步数闸门 · 重复失败调用满 3 次硬拦截<br/>流式文本与思考流增量透传"]
+        JobMgr["全双工后台作业底座<br/>src/jobs.ts (JobManager)<br/>run_shell 秒回 Started + job_id<br/>按归属谓词 waitNext 非轮询等待<br/>reapBackground 30 分钟收尾兜底"]
+        TraceStage["留痕、纠偏与阶段推导<br/>src/trace.ts · guidance.ts · stage.ts<br/>区分真进展与原地死循环<br/>guideTask 抢在下一步决策前注入纠偏<br/>实时推导 waitingFor 阶段视图"]
+        Watchdog["独立模型判官监督器<br/>src/watchdog.ts · watchdog-judge.ts<br/>每 5s 巡检 · 2m 无实质进展唤醒判官会话<br/>裁决 continue / steer / abort<br/>10m 硬超时强制兜底"]
+    end
+
+    %% ==================== 5. 主动式管家与触发引擎层 ====================
+    subgraph L5_Proactive ["5. 主动式个人管家与环境触发层 (Proactive Butler & Triggers)"]
+        direction LR
+        Butler["主动式管家引擎<br/>src/proactive.ts (ProactiveButler)<br/>08:30 早间简报 · 21:30 晚间复盘<br/>长期目标按 checkEveryDays 自动心跳巡检"]
+        AttnGate["注意力保护闸门<br/>src/proactive.ts (AttentionGate)<br/>23:00-08:00 跨零点免打扰静默入盒<br/>隔夜积压合并入早报 · 同源 5m 冷却限频"]
+        SchedWatch["持久化定时器与文件监听<br/>src/scheduler.ts · src/watcher.ts<br/>支持工作日/每周/每月/5 段 Cron<br/>20 天分段延时防 32 位溢出 · 离线错过补报<br/>fs.watch 400ms 去抖文件变更触发"]
+    end
+
+    %% ==================== 6. 安全护栏、远程审批与全场景工具层 ====================
+    subgraph L6_Tools ["6. 三态权限护栏、远程审批中心与生活/工作工具生态层 (Guardrails & Tooling)"]
+        direction LR
+        PermMgr["安全沙箱与权限护栏<br/>src/permissions.ts · src/config.ts<br/>realpath 路径与符号链接防逃逸沙箱<br/>rm -rf / sudo 等高危命令黑名单直拒<br/>allow / ask / deny 三态与会话放行"]
+        ApprovalBroker["异步远程授权中心<br/>src/approvals.ts (ApprovalBroker)<br/>非终端挂起 ask 级敏感操作生成票据<br/>推送双端授权卡片 · 5m 超时自动拒绝"]
+        PersonalTools["个人生活与工作工具集<br/>src/personal-tools.ts · todos.ts<br/>日程排程 · GTD 待办 · 长期目标 · 随手记账<br/>src/macos-tools.ts 系统日历与提醒 JXA 桥接"]
+        KnowledgeWeb["多知识库、联网与 MCP 生态<br/>src/vaults.ts (只读/读写多目录白名单挂载)<br/>src/web-tools.ts (SSRF 拦截 + HTML 净化提取)<br/>src/skills.ts (按需加载个人 SOP 技能包)<br/>src/mcp.ts (零依赖 stdio + HTTP MCP 客户端)"]
+    end
+
+    %% ==================== 7. 多模型中枢与三层记忆存储层 ====================
+    subgraph L7_Infra ["7. 多提供商大模型中枢与本地持久化状态底座 (ModelHub & Storage)"]
+        direction LR
+        ModelHub["多协议分层模型中枢<br/>src/models.ts · src/llm.ts<br/>原生适配 OpenAI / Responses / Anthropic<br/>支持图片多模态与 reasoning 思考流<br/>fast / smart / reasoning / vision / local 五档<br/>主备模型链自动容灾降级 + Token 账单"]
+        MemEngine["三层个人记忆与无感提炼引擎<br/>src/memory-store.ts · memory-extractor.ts<br/>内置 node:sqlite (WAL 并发安全)<br/>L1 核心画像 + L2 情景时间轴 + L3 人物偏好<br/>中英双字 FTS5 + 128 维局部向量混合检索<br/>superseded_by 演化链 · 对话/纠偏自动提炼"]
+        StateDisk["本地状态目录 ~/.pocketagent/ 与远端后端<br/>src/state.ts · tasks.ts · sessions.ts<br/>memory.db · todos.db · schedules.json<br/>tasks.json 崩溃恢复快照 · sessions/*.json<br/>audit.jsonl 审计日志 · config.json"]
+    end
+
+    %% ==================== 核心连接关系 ====================
+    AndroidApp ==>|"5G / 隔离 Wi-Fi HTTPS"| Tunnel
+    Tunnel ==>|"127.0.0.1:4318"| Server
+    MacApp ==>|"本地守护 / WKWebView"| Server
+    ExtHook -->|"POST /webhook/:thread"| Server
+    CLI ==>|"直连内核"| RouterCore
+    Server ==>|"POST /ingest · GET /sync · SSE"| RouterCore
+
+    RouterCore --> Inbox
+    RouterCore --> IntakeGate
+    IntakeGate -->|"放行并签发 Mandate"| EventBus
+    IntakeGate -.->|"readOnly 候选预跑"| Speculative
+    EventBus ==>|"Fast Path 直投在跑会话"| WorkerPool
+    EventBus ==>|"Slow Path 入队批处理"| RouterSession
+
+    RouterSession <-->|"一句话小事直调本地工具"| PersonalTools
+    RouterSession ==>|"dispatch_worker (带 modelTier & originThreadId)"| RouterCore
+    RouterCore -->|"program 模式"| Planner
+    RouterCore --> Compactor
+    RouterCore ==>|"同会话串行 · 跨会话并行"| WorkerPool
+
+    WorkerPool --> PermMgr
+    PermMgr <-->|"ask 挂起等待远端决策"| ApprovalBroker
+    ApprovalBroker -.->|"SSE / /sync 推送授权卡片"| Server
+    PermMgr ==>|"放行执行"| PersonalTools
+    PermMgr ==>|"放行执行"| KnowledgeWeb
+    WorkerPool <-->|"异步命令 start / waitNext"| JobMgr
+    WorkerPool --> TraceStage
+    Watchdog -.->|"巡检留痕 · 注入 steer 或 abort"| WorkerPool
+    Watchdog -.->|"独立判官会话"| ModelHub
+
+    SchedWatch -->|"timer / watch 事件"| AttnGate
+    Butler -->|"早晚简报 · 目标心跳"| AttnGate
+    AttnGate -->|"非免打扰时段放行"| RouterCore
+
+    RouterSession ==>|"fast 槽位"| ModelHub
+    Compactor -->|"fast 槽位"| ModelHub
+    WorkerPool ==>|"按档位解析 smart / reasoning / vision"| ModelHub
+
+    RouterCore <-->|"动态注入画像与召回记忆"| MemEngine
+    RouterCore -.->|"对话完成 / steer 异步提炼"| MemEngine
+    MemEngine <--> StateDisk
+    PersonalTools <--> StateDisk
+    RouterCore <-->|"任务快照与会话落盘"| StateDisk
+    PermMgr -->|"写入审计记录"| StateDisk
+```
+
+---
+
+### 2. 核心全双工执行、远程审批与无感记忆沉淀时序图
+
+下面这张时序图展示一条典型复杂请求（例如你在手机端发出需要写文件或跑耗时命令的任务）在系统内部的**真实全链路生命周期**：
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor User as 用户 (Android / macOS)
+    participant Edge as 服务端与穿透隧道 (server / tunnel)
+    participant Gate as 准入闸与账本 (intake / inbox)
+    participant RSession as 常驻 RouterSession (fast 模型)
+    participant RCore as Router 调度内核 (router.ts)
+    participant Worker as 隔离 ReActWorker (smart / reasoning)
+    participant Guard as 权限与作业底座 (ApprovalBroker / Jobs)
+    participant Dog as 模型判官 Watchdog (watchdog-judge)
+    participant Mem as 三层记忆与提炼器 (memory-store / extractor)
+
+    User->>Edge: POST /ingest (文本或截图 Base64, Bearer Token)
+    Edge->>RCore: router.post(AgentEvent)
+    Edge-->>User: 立即返回 202 Accepted (前台零阻塞, 标记 busy=true)
+
+    RCore->>Gate: 记入 Inbox 账本 + gate() 校验权限与 triggerId 幂等
+    Gate-->>RCore: 签发 Mandate 授权凭据快照
+    RCore->>Mem: buildContextNotes(query) 读取 L1 核心画像 + 混合检索 L2/L3
+    Mem-->>RSession: 注入精炼个人背景与技能目录
+
+    RSession->>RSession: 合并积压事件 (renderBatch) + 调 fast 模型判断意图
+    RSession-->>User: 先回一句安抚 ("好，我去处理，结果出来告诉你")
+    RSession->>RCore: dispatch_worker(goal, threadId="th_1", modelTier="reasoning", originThreadId="default")
+
+    RCore->>Worker: 分配空闲 Worker (同会话串行锁 · 跨会话并发)
+    loop 异步全双工 ReAct 循环 (agent.ts)
+        Worker->>Worker: 调 reasoning 模型决策下一步工具
+        alt 触发 ask 级敏感工具 (如 write_file / vault_write / MCP)
+            Worker->>Guard: permissions.check() 请求授权
+            Guard-->>User: 挂起 Worker，经 SSE 与 GET /sync 推送「远程审批卡片」
+            User->>Edge: POST /approvals/:id (点击「本次允许」)
+            Edge->>Guard: approvals.decide("allow") 唤醒挂起 Promise
+            Guard-->>Worker: 放行并写入 audit.jsonl 审计日志
+        else 触发耗时命令 (run_shell)
+            Worker->>Guard: jobs.start() 启动后台子进程
+            Guard-->>Worker: 立即返回 Started + job_id (不卡死事件循环)
+            Worker->>Guard: waitNext(predicate) 仅监听归属自身的作业完成事件
+        end
+
+        par 独立外部监督闭环
+            Dog->>RCore: 每 5s 检查 lastProgressAt (区分真进展与死循环重试)
+            opt 超过 2 分钟无实质进展
+                Dog->>Dog: 独立模型会话核实留痕，裁决 continue / steer / abort
+                Dog->>Worker: 若跑偏则通过 GuidanceQueue 抢在下一步前注入 steer 纠偏
+            end
+        end
+    end
+
+    Worker-->>RCore: 任务完成 (status="done")，释放 Worker
+    RCore->>RSession: 投递 callback 事件 (沿 originThreadId 指回用户原会话 "default")
+    RSession->>RSession: 提炼关键结论与数字生成最终答复
+    RSession-->>User: 交付最终结果并立即将原会话 busy 归零 (Loading 消失)
+
+    par 后台无感记忆闭环 (零前台延迟)
+        RCore-->>Mem: scheduleExchange() 异步调 fast 模型扫描本轮对话
+        Mem->>Mem: 提取新偏好/人物关系写入 memory.db；若习惯改变则置旧记录 superseded_by=newId
+    end
+```
+
+---
+
+### 3. 「懂我」的三层个人记忆演化与 `~/.pocketagent` 存储拓扑图
+
+所有个人状态均与代码工作区物理隔离，统一持久化在 `~/.pocketagent/` 下（换项目不丢记忆，备份只需拷走一个文件夹）：
+
+```mermaid
+flowchart LR
+    subgraph Inputs ["记忆输入源 (三路汇入)"]
+        ChatTurn["日常自然对话<br/>(无需手敲“请记住”)"]
+        SteerAct["中途打断纠偏 (/steer)<br/>自动区分临时修改与长期习惯"]
+        ExplicitTool["显式工具与命令写入<br/>memory_upsert / /memory add"]
+    end
+
+    subgraph Extractor ["后台无感提炼层 (src/memory-extractor.ts)"]
+        FastFilter["程序层噪音快筛<br/>过滤纯寒暄与短口令"]
+        FastLLM["fast 轻量模型提炼<br/>附带已有相近 key 列表对齐"]
+    end
+
+    subgraph SQLiteMem ["SQLite 混合记忆引擎 (~/.pocketagent/memory.db)"]
+        direction TB
+        L1["L1 核心画像层 (layer = persona)<br/>identity · routine · style · boundary · focus<br/>精炼 ≤800 字，每轮对话常驻注入"]
+        L2["L2 情景时间轴 (layer = episodic)<br/>decision · event · commitment<br/>携带 happened_at 与来源 threadId 可溯源"]
+        L3["L3 人物与偏好网 (layer = semantic)<br/>person/姓名 · preference · project 约定<br/>支持 project > role > global 三层作用域覆盖"]
+        Chain["习惯演化链机制 (superseded_by)<br/>旧：早上喝冰美式 (superseded_by = mem_2)<br/>新：改喝热燕麦拿铁 (superseded_by = NULL)<br/>日常召回只取最新态，/memory history 可查全链"]
+        HybridIdx["双路混合检索引擎<br/>① 中英双字切分 FTS5 全文索引 (BM25)<br/>② 128 维局部特征哈希向量余弦相似度<br/>③ 时间衰减 + 访问频次 + 作用域加成"]
+    end
+
+    subgraph OtherFiles ["~/.pocketagent/ 其余持久化资产"]
+        direction TB
+        TodosDB["todos.db (SQLite)<br/>todos 待办表 · goals 长期目标表<br/>quick_logs 随手记账/健康表"]
+        SchedJSON["schedules.json (原子写)<br/>单次与周期提醒 · 启动自动补报离线错过项"]
+        TasksJSON["tasks.json / StateBackend<br/>运行中任务快照 · kill -9 重启可 /retry"]
+        SessDir["sessions/*.json<br/>各会话历史主干与 UI 跨端聊天记录"]
+        ConfigEnv["config.json · .env · skills/*.md<br/>多模型槽位 · 知识库白名单 · MCP · 审计日志 audit.jsonl"]
+    end
+
+    ChatTurn --> FastFilter --> FastLLM
+    SteerAct --> FastLLM
+    FastLLM -->|"复用旧 key 自动触发演进"| Chain
+    ExplicitTool --> Chain
+    Chain --> L1
+    Chain --> L2
+    Chain --> L3
+    L1 <--> HybridIdx
+    L2 <--> HybridIdx
+    L3 <--> HybridIdx
 ```
 
 ### 六大核心亮点
