@@ -69,7 +69,7 @@ export interface RouterSessionDeps {
   threadId?: string;
   onTurn?: (info: RouterTurnInfo) => void;
   /** 模型异常时通知；不影响后续事件继续处理 */
-  onError?: (err: Error) => void;
+  onError?: (err: Error, threadId?: string) => void;
   /**
    * Router 自己动手用的基础工具。文章两边有张力：一边说 Router 可以不配 Bash，
    * 一边的消融实验说「完全禁止 Router 干活偏激进」。取后者：挂只读 + shell，
@@ -504,7 +504,8 @@ export class RouterSession {
         await this.runBatch(batch);
       } catch (err) {
         // 一条事件处理失败不能让常驻会话停摆
-        this.deps.onError?.(err instanceof Error ? err : new Error(String(err)));
+        const errThread = batch.find((q) => q.event.threadId)?.event.threadId;
+        this.deps.onError?.(err instanceof Error ? err : new Error(String(err)), errThread);
       }
     }
   }
