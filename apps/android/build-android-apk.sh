@@ -6,11 +6,11 @@ set -euo pipefail
 # 无需等待数百 MB 的 Gradle 依赖下载；签名密钥持久化在 ~/.pocketagent/android-keystore.jks，
 # 保证后续升级安装可无缝覆盖、保留 App 内已保存的服务器地址与口令。
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+ROOT_DIR="$(node -e 'console.log(require("path").resolve(process.argv[1], "../../.."))' "${BASH_SOURCE[0]}")"
 APP_SRC="${ROOT_DIR}/apps/android/app/src/main"
 OUT_DIR="${ROOT_DIR}/dist"
-OUT_APK="${OUT_DIR}/PocketAgent-android-v0.5.1.apk"
-rm -f "${OUT_DIR}/PocketAgent-android-v0.5.0.apk"
+OUT_APK="${OUT_DIR}/PocketAgent-v0.5.1-android.apk"
+rm -f "${OUT_DIR}/PocketAgent-android-v0.5.0.apk" "${OUT_DIR}/PocketAgent-android-v0.5.1.apk"
 
 # 1. 探测 Android SDK 与 JDK
 SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}"
