@@ -3,7 +3,7 @@ set -euo pipefail
 
 # PocketAgent macOS 原生桌面端打包与本地安装脚本
 # 用法：
-#   bash apps/macos/build-macos-app.sh             # 编译产出压缩包 dist/PocketAgent-macos.zip（不留散装 .app 防启动台重影）
+#   bash apps/macos/build-macos-app.sh             # 编译产出通用分发包 dist/PocketAgent-v0.5.1-macos-arm64.zip（不含本机个人路径）
 #   bash apps/macos/build-macos-app.sh --install   # 编译并直接安装到 /Applications/PocketAgent.app
 
 ROOT_DIR="$(node -e 'console.log(require("path").resolve(process.argv[1], "../../.."))' "${BASH_SOURCE[0]}")"
@@ -26,7 +26,7 @@ if [[ -d "${ROOT_DIR}/dist/${APP_NAME}.app" ]]; then
 fi
 
 echo "▸ [1/5] 编译 PocketAgent TypeScript 核心与共享前端…"
-"${ROOT_DIR}/node_modules/.bin/tsc" -p "${ROOT_DIR}/tsconfig.json"
+node "${ROOT_DIR}/node_modules/typescript/bin/tsc" -p "${ROOT_DIR}/tsconfig.json"
 
 NODE_REAL="$(node -e 'const fs = require("fs"); console.log(fs.realpathSync(process.execPath));')"
 echo "▸ 解析到持久化 Node.js 路径：${NODE_REAL}"
@@ -57,12 +57,21 @@ mkdir -p "${BACKEND_DIR}/node_modules"
 ZOD_REAL="$(node -e 'const fs = require("fs"); const p = require("path"); console.log(p.dirname(fs.realpathSync(require.resolve("zod/package.json", { paths: [process.argv[1]] }))));' "${ROOT_DIR}")"
 cp -R "${ZOD_REAL}" "${BACKEND_DIR}/node_modules/zod"
 
-cat > "${RES_DIR}/runtime.json" <<EOF
+if [[ "${1:-}" == "--install" ]]; then
+  cat > "${RES_DIR}/runtime.json" <<EOF
 {
   "nodePath": "${NODE_REAL}",
   "port": 4318
 }
 EOF
+else
+  # 通用发行包不写入打包者本机的个人路径，运行时自动探测目标机器的 Homebrew / fnm / nvm / volta Node.js
+  cat > "${RES_DIR}/runtime.json" <<'EOF'
+{
+  "port": 4318
+}
+EOF
+fi
 
 cat > "${CONTENTS}/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -84,9 +93,9 @@ cat > "${CONTENTS}/Info.plist" <<'EOF'
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.5.0</string>
+  <string>0.5.1</string>
   <key>CFBundleVersion</key>
-  <string>5</string>
+  <string>6</string>
   <key>LSMinimumSystemVersion</key>
   <string>13.0</string>
   <key>NSHighResolutionCapable</key>
@@ -125,7 +134,7 @@ if [[ "${1:-}" == "--install" ]]; then
   "${LSREGISTER}" -f "${TARGET_DIR}/${APP_NAME}.app" 2>/dev/null || true
   echo "✓ 已唯一安装至：${TARGET_DIR}/${APP_NAME}.app"
 else
-  OUT_ZIP="${ROOT_DIR}/dist/${APP_NAME}-macos.zip"
+  OUT_ZIP="${ROOT_DIR}/dist/${APP_NAME}-v0.5.1-macos-arm64.zip"
   rm -f "${OUT_ZIP}"
   ditto -c -k --sequesterRsrc --keepParent "${OUT_APP}" "${OUT_ZIP}"
   echo "✓ 已生成桌面应用安装包：${OUT_ZIP}"

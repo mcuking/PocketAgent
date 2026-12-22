@@ -599,7 +599,7 @@ Agent 接的是真实文件和真实命令，这是它区别于聊天机器人�
 
 - 路线与阶段取舍：[ROADMAP.md](ROADMAP.md)
 - 批处理实测数据（可复算）：[BATCH.md](BATCH.md)
-- 使用方式与命令表：[README.zh-CN.md](../README.zh-CN.md) / [README.md](../README.md)
+- 使用方式与命令表：[README.md](../README.md) / [README.en.md](../README.en.md)
 
 ---
 
