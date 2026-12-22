@@ -434,7 +434,20 @@ export class Router {
   /** 指定会话当前是否有尚在处理中的推理或后台任务 */
   isThreadBusy(threadId: string): boolean {
     if (this.thinkingThreads.has(threadId)) return true;
-    if (this.hasActiveTask(threadId)) return true;
+    if (this.hasActiveTaskForUiThread(threadId)) return true;
+    return false;
+  }
+
+  /** 检查某个前端会话自身、或由它派出去的后台 Worker 是否仍在排队/运行 */
+  private hasActiveTaskForUiThread(uiThread: string): boolean {
+    for (const t of this.tasks.values()) {
+      if (
+        (t.status === "running" || t.status === "queued") &&
+        (t.threadId === uiThread || t.originThreadId === uiThread)
+      ) {
+        return true;
+      }
+    }
     return false;
   }
 
@@ -952,7 +965,8 @@ export class Router {
           adoptDraft: (id: string) => this.adoptDraft(id),
           dropDraft: (id: string) => this.dropDraft(id),
         },
-        dispatch: (goal, threadId, modelTier) => this.dispatchFromRouter(goal, threadId, modelTier),
+        dispatch: (goal, threadId, modelTier, originThreadId) =>
+          this.dispatchFromRouter(goal, threadId, modelTier, originThreadId),
         listTasks: () => [...this.tasks.values()].filter((t) => !t.hidden),
         getTask: (id) => this.tasks.get(id),
         // 任务在跑 → 立即注入（下一步就看得到）；还在排队 → 排进队列，等轮到它
@@ -960,8 +974,14 @@ export class Router {
         cancel: (id) => this.abortTask(id),
         onTurn: (info) => {
           this.lastTurnInfo = info;
+          // 注意：onTurn 在 runBatch 内部触发时 routerSession.running 尚未置空，
+          // 不能判断 routerSession.busy（恒为 true！），必须只看队列剩余事件与关联在跑任务。
+          const routerJobRunning = this.jobs
+            .list()
+            .some((j) => j.owner === "router" && j.status === "running");
           for (const th of [...this.thinkingThreads]) {
-            if (!this.hasActiveTask(th) && !this.routerSession?.busy) {
+            const queued = this.routerSession?.hasQueuedForThread(th) ?? false;
+            if (!this.hasActiveTaskForUiThread(th) && !queued && !routerJobRunning) {
               this.emitThinking(th, false);
             }
           }
@@ -969,7 +989,7 @@ export class Router {
         },
         onError: (err, errThread) => {
           for (const th of [...this.thinkingThreads]) {
-            if (!this.hasActiveTask(th)) this.emitThinking(th, false);
+            if (!this.hasActiveTaskForUiThread(th)) this.emitThinking(th, false);
           }
           if (errThread) {
             this.emitReply(
@@ -1005,12 +1025,24 @@ export class Router {
   }
 
   /** Router 派活：没指定会话就自动开一个，保证不同话题并行 */
-  private dispatchFromRouter(goal: string, threadId?: string, modelTier?: string): Task {
+  private dispatchFromRouter(
+    goal: string,
+    threadId?: string,
+    modelTier?: string,
+    originThreadId?: string,
+  ): Task {
     const thread = threadId || `th_${++this.autoThreadSeq}`;
-    return this.submit(goal, thread, {
+    const task = this.createTask(goal, thread, {
+      ...(modelTier ? { modelTier } : {}),
+      ...(originThreadId ? { originThreadId } : {}),
+    });
+    this.taskOpts.set(task.id, {
       ...this.agentDefaults,
       ...(modelTier ? { modelTier } : {}),
     });
+    this.emitThinking(originThreadId ?? thread, true, "正在后台执行任务…");
+    this.pump();
+    return task;
   }
 
   /**
@@ -1233,9 +1265,10 @@ export class Router {
     return gone.length;
   }
 
-  private notifyRouter(task: Task, source: "task" | "follow-up" = "task"): void {
+    private notifyRouter(task: Task, source: "task" | "follow-up" = "task"): void {
     if (this.mode !== "llm") return;
     const session = this.routerSession ?? this.ensureRouterSession();
+    const replyThread = task.originThreadId ?? task.threadId;
     const ok = task.status === "done";
     const head =
       source === "follow-up"
@@ -1246,7 +1279,7 @@ export class Router {
     const body = ok ? task.result ?? "" : `错误：${task.result ?? "未知"}`;
     session.offer(
       createEvent("callback", `${head}\n${body}`, {
-        threadId: task.threadId,
+        threadId: replyThread,
         meta: { taskId: task.id, status: task.status },
       }),
     );
@@ -1561,8 +1594,11 @@ export class Router {
     // 留痕：把原回调包一层，既不改变外部行为，又让监督者拿到事实
     const outerToolEvent = runOpts.onToolEvent;
     runOpts.onToolEvent = (event: ToolEvent) => {
-      if (event.phase === "allowed" || event.phase === "request") {
-        this.emitThinking(task.threadId, true, event.summary || `调用 ${event.tool}`);
+      const uiThread = task.originThreadId ?? task.threadId;
+      if (event.phase === "request") {
+        this.emitThinking(uiThread, true, `等待授权：${event.summary || event.tool}`);
+      } else if (event.phase === "allowed") {
+        this.emitThinking(uiThread, true, event.summary || `调用 ${event.tool}`);
       }
       if (event.phase === "done" || event.phase === "error") {
         trace.push({

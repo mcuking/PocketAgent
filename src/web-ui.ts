@@ -596,6 +596,7 @@ const state = {
   runningThreads: new Set(),
   thinkingByThread: {},
   sendingThreads: new Set(),
+  lastRenderSig: '',
   modelOptions: [],
   threadModels: {},
   messagesByThread: {},
@@ -819,6 +820,16 @@ function renderMessages() {
   const box = document.getElementById('messages');
   const list = state.messagesByThread[state.activeThread] || [];
   const activeThinking = state.thinkingByThread[state.activeThread] || (state.runningThreads.has(state.activeThread) ? '后台执行任务中…' : '');
+  const lastMsg = list[list.length - 1];
+  const sig = [
+    state.activeThread,
+    list.length,
+    lastMsg ? (lastMsg.role + ':' + (lastMsg.sending ? '1' : '0') + ':' + String(lastMsg.content || '').length) : 'empty',
+    activeThinking
+  ].join('|');
+  if (sig === state.lastRenderSig) return;
+  state.lastRenderSig = sig;
+
   if (list.length === 0 && !activeThinking) {
     box.innerHTML =
       '<div class="empty-hero">' +
@@ -1036,10 +1047,15 @@ async function decideApproval(id, decision) {
 
 function renderTaskStrip() {
   const running = state.tasks.filter((t) => t.status === 'running' || t.status === 'queued');
-  state.runningThreads = new Set(running.map((t) => t.threadId));
+  const busySet = new Set();
+  for (const t of running) {
+    busySet.add(t.threadId);
+    if (t.originThreadId) busySet.add(t.originThreadId);
+  }
+  state.runningThreads = busySet;
   renderThreads();
   const box = document.getElementById('taskStrip');
-  const cur = running.filter((t) => t.threadId === state.activeThread);
+  const cur = running.filter((t) => t.threadId === state.activeThread || t.originThreadId === state.activeThread);
   box.innerHTML = cur.map((t) =>
     '<div class="task-chip">' +
       '<div style="display:flex;align-items:center;gap:8px;min-width:0">' +
@@ -1359,7 +1375,9 @@ function connectEvents() {
           list.push({ role: 'assistant', content: msg.text, at: msg.at || Date.now() });
           state.messagesByThread[th] = list;
         }
-        delete state.thinkingByThread[th];
+        if (!state.runningThreads.has(th)) {
+          delete state.thinkingByThread[th];
+        }
         renderThreads();
         if (th === state.activeThread) renderMessages();
         notifyHost('PocketAgent · #' + th, msg.text.slice(0, 90));

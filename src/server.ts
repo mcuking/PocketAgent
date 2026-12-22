@@ -327,6 +327,7 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
           tasks: router.listTasks().map((t) => ({
             id: t.id,
             threadId: t.threadId,
+            originThreadId: t.originThreadId,
             goal: t.goal,
             status: t.status,
             result: t.result,
@@ -382,6 +383,7 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
           tasks: router.listTasks().filter((t) => !t.hidden).map((t) => ({
             id: t.id,
             threadId: t.threadId,
+            originThreadId: t.originThreadId,
             goal: t.goal,
             status: t.status,
             modelUsed: t.modelUsed,

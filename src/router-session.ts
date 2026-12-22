@@ -44,7 +44,7 @@ export interface RouterSessionDeps {
   /** 当用户事件携带图片附件时，优先切换到支持视觉理解的模型 */
   visionLlm?: LLM;
   /** 派一个新任务，立刻返回（不等结果）；可按任务难度指定 modelTier */
-  dispatch(goal: string, threadId?: string, modelTier?: string): Task;
+  dispatch(goal: string, threadId?: string, modelTier?: string, originThreadId?: string): Task;
   listTasks(): Task[];
   getTask(id: string): Task | undefined;
   /** 给在跑的任务追加要求，返回是否找到该任务 */
@@ -471,6 +471,11 @@ export class RouterSession {
     return this.queue.length;
   }
 
+  /** 队列中是否还有属于指定会话的待处理事件 */
+  hasQueuedForThread(threadId: string): boolean {
+    return this.queue.some((q) => (q.event.threadId ?? "default") === threadId);
+  }
+
   /** 上一轮合并了几条事件（批处理是否生效的直接证据） */
   get lastBatchSize(): number {
     return this.lastBatch;
@@ -779,6 +784,7 @@ export class RouterSession {
             goal,
             str("threadId") || undefined,
             str("modelTier") || undefined,
+            this.batchThreadIds[0] || undefined,
           );
           dispatched.push(task.id);
           return JSON.stringify({

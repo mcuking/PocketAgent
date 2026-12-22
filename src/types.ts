@@ -69,6 +69,8 @@ export interface Task {
   id: string;
   /** 任务归属的会话（thread）。同一会话可包含多个任务。 */
   threadId: string;
+  /** 发起该任务的前端用户会话（当 Worker 使用独立子会话并行执行时，结果汇报与思考态归属回原会话） */
+  originThreadId?: string;
   /** 任务目标的一句话描述，喂给 Worker 的 prompt 基调 */
   goal: string;
   status: TaskStatus;

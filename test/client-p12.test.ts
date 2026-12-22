@@ -194,4 +194,138 @@ describe("P12 异步远程审批（ApprovalBroker）与双端共享 Client API",
     while (router.isBusy() && Date.now() < until) await new Promise((r) => setTimeout(r, 20));
     expect(visionCalled).toBe(true);
   });
+
+  it("直接对话回复结束后 /sync 的 busy 立即归零，绝不残留正在思考 loading", async () => {
+    let releaseModel!: () => void;
+    const gate = new Promise<void>((r) => {
+      releaseModel = r;
+    });
+
+    const slowDirectLlm: LLM = {
+      async complete() {
+        return "ok";
+      },
+      async chat() {
+        await gate;
+        return { content: "你好！我是你的个人助理。", toolCalls: [] };
+      },
+    };
+
+    const router = new Router({
+      llm: slowDirectLlm,
+      longTerm: new InMemoryLongTerm(),
+      working: new InMemoryWorking(),
+      workers: [new ReActWorker("w1")],
+      mode: "llm",
+    });
+    const srv = await startServer({ router, port: 0 });
+    cleanups.push(() => srv.close());
+
+    await fetch(`${srv.url}/ingest`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text: "打个招呼", thread: "direct-ui" }),
+    });
+
+    // 模型推理期间 busy 必须为 true
+    const mid = (await (await fetch(`${srv.url}/sync?thread=direct-ui`)).json()) as {
+      busy: boolean;
+      thinkingDetail: string | null;
+    };
+    expect(mid.busy).toBe(true);
+    expect(mid.thinkingDetail).toContain("思考");
+
+    // 放行模型完成回复后，busy 必须立刻变为 false，thinkingDetail 清空为 null
+    releaseModel();
+    const until = Date.now() + 3000;
+    while (router.isBusy() && Date.now() < until) await new Promise((r) => setTimeout(r, 15));
+
+    const after = (await (await fetch(`${srv.url}/sync?thread=direct-ui`)).json()) as {
+      busy: boolean;
+      thinkingDetail: string | null;
+      messages: ChatMessage[];
+    };
+    expect(after.busy).toBe(false);
+    expect(after.thinkingDetail).toBeNull();
+    expect(after.messages.map((m) => m.role)).toEqual(["user", "assistant"]);
+    expect(after.messages[1].content).toBe("你好！我是你的个人助理。");
+  });
+
+  it("派发独立子会话 Worker 时：执行中保持原会话 busy=true，完成后结果回到原会话并归零 busy", async () => {
+    let releaseWorker!: () => void;
+    const workerGate = new Promise<void>((r) => {
+      releaseWorker = r;
+    });
+
+    let routerStep = 0;
+    const llm: LLM = {
+      async complete() {
+        await workerGate;
+        return "找到 12 个文件";
+      },
+      async chat(messages) {
+        routerStep++;
+        const last = messages[messages.length - 1]?.content ?? "";
+        if (last.includes("来源=callback")) {
+          return { content: "统计完毕：一共 12 个文件。", toolCalls: [] };
+        }
+        if (routerStep === 1) {
+          return {
+            content: "稍等，我派后台去数一下。",
+            toolCalls: [
+              {
+                id: "d1",
+                type: "function" as const,
+                function: {
+                  name: "dispatch_worker",
+                  arguments: JSON.stringify({ goal: "数文件", threadId: "isolated_worker_thread" }),
+                },
+              },
+            ],
+          };
+        }
+        return { content: "", toolCalls: [] };
+      },
+    };
+
+    const router = new Router({
+      llm,
+      longTerm: new InMemoryLongTerm(),
+      working: new InMemoryWorking(),
+      workers: [new ReActWorker("w1")],
+      mode: "llm",
+    });
+    const srv = await startServer({ router, port: 0 });
+    cleanups.push(() => srv.close());
+
+    await fetch(`${srv.url}/ingest`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text: "帮我数数文件", thread: "main-chat" }),
+    });
+
+    // 等第一轮调度派出 Worker，此时 Worker 挂在 workerGate 上
+    await new Promise((r) => setTimeout(r, 80));
+    const duringWorker = (await (await fetch(`${srv.url}/sync?thread=main-chat`)).json()) as {
+      busy: boolean;
+      tasks: { originThreadId?: string; status: string }[];
+    };
+    expect(duringWorker.busy).toBe(true);
+    expect(duringWorker.tasks[0]?.originThreadId).toBe("main-chat");
+
+    // 放行 Worker 结束并完成回调汇报
+    releaseWorker();
+    const until = Date.now() + 3000;
+    while (router.isBusy() && Date.now() < until) await new Promise((r) => setTimeout(r, 15));
+
+    const finalSync = (await (await fetch(`${srv.url}/sync?thread=main-chat`)).json()) as {
+      busy: boolean;
+      thinkingDetail: string | null;
+      messages: ChatMessage[];
+    };
+    expect(finalSync.busy).toBe(false);
+    expect(finalSync.thinkingDetail).toBeNull();
+    // 最终结论必须准确回到用户所在的 main-chat，而不是遗失在 isolated_worker_thread
+    expect(finalSync.messages.at(-1)?.content).toBe("统计完毕：一共 12 个文件。");
+  });
 });
