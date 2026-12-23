@@ -27,6 +27,8 @@ export interface JobInfo {
   cwd: string;
   /** 谁发起的：router = 调度层自己动手，worker = 某个执行任务 */
   owner?: string;
+  /** 发起该命令时所归属的前端用户会话（避免回调时丢失会话归属落回 default） */
+  threadId?: string;
   /** 这条作业的时间预算（毫秒），超时即终止。记下来是为了事后能核对预算是否合适 */
   timeoutMs: number;
   status: JobStatus;
@@ -46,6 +48,8 @@ export interface StartJobOptions {
   cwd: string;
   /** 发起方标记，用于把结果投回正确的会话 */
   owner?: string;
+  /** 关联的前端用户会话（owner=router 时用于精准回投到原提问会话） */
+  threadId?: string;
   /** 超时后自动终止，默认 60s */
   timeoutMs?: number;
   /** 单个作业保留的输出上限（字符），防止撑爆上下文 */
@@ -91,6 +95,7 @@ export class JobManager {
       command,
       cwd: opts.cwd,
       owner: opts.owner,
+      threadId: opts.threadId,
       timeoutMs: opts.timeoutMs ?? DEFAULT_JOB_TIMEOUT_MS,
       status: "running",
       output: "",
@@ -273,6 +278,7 @@ export class JobManager {
       command: record.command,
       cwd: record.cwd,
       owner: record.owner,
+      threadId: record.threadId,
       timeoutMs: record.timeoutMs,
       status: record.status,
       output: record.output,

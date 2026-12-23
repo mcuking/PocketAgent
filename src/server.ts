@@ -355,7 +355,27 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
       if (path === "/sessions" && req.method === "GET") {
         json(res, 200, {
           sessions: router.listSessionSummaries(),
+          archivedThreads: router.listArchivedSessions(),
           threadModels: router.listThreadModels(),
+        });
+        return;
+      }
+
+      const sessionArchive = path.match(/^\/sessions\/([^/]+)\/archive$/);
+      if (sessionArchive && req.method === "POST") {
+        const th = decodeURIComponent(sessionArchive[1]);
+        const body = JSON.parse((await readBody(req)) || "{}") as { archived?: boolean };
+        const targetArchived = body.archived !== false;
+        const ok = router.setSessionArchived(th, targetArchived);
+        if (!ok) {
+          json(res, 400, { error: th === "default" ? "默认主会话不能归档" : "无效的会话名称" });
+          return;
+        }
+        json(res, 200, {
+          ok: true,
+          threadId: th,
+          archived: router.isSessionArchived(th),
+          archivedThreads: router.listArchivedSessions(),
         });
         return;
       }
@@ -367,6 +387,7 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
           threadId: th,
           busy: router.isThreadBusy(th),
           thinkingDetail: router.getThreadThinking(th) ?? null,
+          archived: router.isSessionArchived(th),
           messages: router.getConversation(th),
         });
         return;
@@ -380,6 +401,7 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
           busy: router.isThreadBusy(th),
           thinkingDetail: router.getThreadThinking(th) ?? null,
           threadModels: router.listThreadModels(),
+          archivedThreads: router.listArchivedSessions(),
           messages: router.getConversation(th),
           tasks: router.listTasks().filter((t) => !t.hidden).map((t) => ({
             id: t.id,

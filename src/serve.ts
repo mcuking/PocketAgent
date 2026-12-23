@@ -155,6 +155,7 @@ export async function runServe(argv: string[]): Promise<void> {
     workers: [1, 2, 3].map((i) => new ReActWorker(`w${i}`)),
     sessions: new FileSessionStore(path.join(stateDir, "sessions")),
     threadModelsFile: path.join(stateDir, "thread-models.json"),
+    archivedSessionsFile: path.join(stateDir, "archived-sessions.json"),
     tasks: taskStore,
     plannerMode: config.planner,
     mode: config.router,
