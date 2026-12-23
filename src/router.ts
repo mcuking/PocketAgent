@@ -19,6 +19,8 @@
  */
 
 import { EventBus, createEvent, type Admission } from "./events.js";
+import fs from "node:fs";
+import path from "node:path";
 import {
   DEFAULT_INTAKE,
   IntakeLedger,
@@ -86,6 +88,8 @@ export interface RouterOptions {
   agentDefaults?: RunOptions;
   /** 会话历史持久化；不传则只在内存里 */
   sessions?: SessionStore;
+  /** 会话级模型绑定的持久化文件路径（如 ~/.pocketagent/thread-models.json） */
+  threadModelsFile?: string;
   /** 任务快照；传了才能在崩溃重启后提示「上次哪些没做完」 */
   tasks?: TaskStore;
   /** 任务拆分策略，默认启发式（零成本） */
@@ -129,12 +133,19 @@ export interface CompactInfo {
 /** 任务状态变化通知（供 CLI/UI 呈现） */
 export type TaskListener = (task: Task) => void;
 export type ReplyListener = (event: { threadId: string; text: string; at: number }) => void;
-export type ActivityListener = (event: {
-  type: "thinking";
-  threadId: string;
-  busy: boolean;
-  detail?: string;
-}) => void;
+export type ActivityEvent =
+  | {
+      type: "thinking";
+      threadId: string;
+      busy: boolean;
+      detail?: string;
+    }
+  | {
+      type: "thread_model";
+      threadId: string;
+      model: string | null;
+    };
+export type ActivityListener = (event: ActivityEvent) => void;
 
 /** 一次拆分产生的并行任务组 */
 interface TaskGroup {
@@ -161,6 +172,7 @@ export class Router {
   private modelHub?: ModelHub;
   /** 会话级固定的模型标识或档位（/model --thread 绑定） */
   private threadModels = new Map<string, string>();
+  private threadModelsFile?: string;
   private longTerm: LongTermMemory;
   private working: WorkingMemory;
   private memoryStore?: PersonalMemoryStore;
@@ -267,6 +279,8 @@ export class Router {
     this.maxActiveThreads = opts.maxActiveThreads ?? 5;
     this.agentDefaults = opts.agentDefaults ?? {};
     this.sessions = opts.sessions;
+    this.threadModelsFile = opts.threadModelsFile;
+    this.loadThreadModelsFromDisk();
     this.taskStore = opts.tasks;
     this.plannerMode = opts.plannerMode ?? "heuristic";
     // 默认开启：未超预算时零成本（不调模型），超了才有动作
@@ -369,11 +383,39 @@ export class Router {
     return lines.length > 0 ? lines : undefined;
   }
 
+  private loadThreadModelsFromDisk(): void {
+    if (!this.threadModelsFile || !fs.existsSync(this.threadModelsFile)) return;
+    try {
+      const raw = JSON.parse(fs.readFileSync(this.threadModelsFile, "utf8")) as Record<string, unknown>;
+      for (const [k, v] of Object.entries(raw)) {
+        if (typeof v === "string" && v.trim()) this.threadModels.set(k, v.trim());
+      }
+    } catch {
+      // 忽略损坏的绑定文件
+    }
+  }
+
+  private saveThreadModelsToDisk(): void {
+    if (!this.threadModelsFile) return;
+    try {
+      fs.mkdirSync(path.dirname(this.threadModelsFile), { recursive: true });
+      const tmp = `${this.threadModelsFile}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(this.listThreadModels(), null, 2) + "\n", "utf8");
+      fs.renameSync(tmp, this.threadModelsFile);
+    } catch {
+      // 忽略磁盘写入异常
+    }
+  }
+
   /** 为指定会话绑定（或清除）固定模型/档位 */
   setThreadModel(threadId: string, specOrRole?: string): void {
     const trimmed = specOrRole?.trim();
     if (!trimmed) this.threadModels.delete(threadId);
     else this.threadModels.set(threadId, trimmed);
+    this.saveThreadModelsToDisk();
+    for (const fn of this.activityListeners) {
+      fn({ type: "thread_model", threadId, model: trimmed || null });
+    }
   }
 
   getThreadModel(threadId: string): string | undefined {
@@ -395,7 +437,8 @@ export class Router {
     const requested =
       opts.modelTier?.trim() ||
       task.modelTier?.trim() ||
-      this.threadModels.get(task.threadId);
+      this.threadModels.get(task.threadId) ||
+      (task.originThreadId ? this.threadModels.get(task.originThreadId) : undefined);
     return this.modelHub.resolve(requested);
   }
 
@@ -919,6 +962,11 @@ export class Router {
       this.routerSession = new RouterSession({
         llm: this.fastLLM(),
         visionLlm: this.modelHub ? this.modelHub.forRole("vision") : undefined,
+        resolveThreadLlm: (th) => {
+          if (!th || !this.modelHub) return undefined;
+          const bound = this.threadModels.get(th);
+          return bound ? this.modelHub.resolve(bound) : undefined;
+        },
         sessions: this.sessions,
         contextBudget: this.contextBudget,
         maxSteps: this.routerMaxSteps,

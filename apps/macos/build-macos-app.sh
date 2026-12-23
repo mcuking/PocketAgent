@@ -93,9 +93,9 @@ cat > "${CONTENTS}/Info.plist" <<'EOF'
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.5.2</string>
+  <string>0.5.3</string>
   <key>CFBundleVersion</key>
-  <string>7</string>
+  <string>8</string>
   <key>LSMinimumSystemVersion</key>
   <string>13.0</string>
   <key>NSHighResolutionCapable</key>
@@ -134,8 +134,8 @@ if [[ "${1:-}" == "--install" ]]; then
   "${LSREGISTER}" -f "${TARGET_DIR}/${APP_NAME}.app" 2>/dev/null || true
   echo "✓ 已唯一安装至：${TARGET_DIR}/${APP_NAME}.app"
 else
-  OUT_ZIP="${ROOT_DIR}/dist/${APP_NAME}-v0.5.2-macos-arm64.zip"
-  rm -f "${OUT_ZIP}" "${ROOT_DIR}/dist/${APP_NAME}-v0.5.1-macos-arm64.zip"
+  OUT_ZIP="${ROOT_DIR}/dist/${APP_NAME}-v0.5.3-macos-arm64.zip"
+  rm -f "${OUT_ZIP}" "${ROOT_DIR}/dist/${APP_NAME}-v0.5.1-macos-arm64.zip" "${ROOT_DIR}/dist/${APP_NAME}-v0.5.2-macos-arm64.zip"
   ditto -c -k --sequesterRsrc --keepParent "${OUT_APP}" "${OUT_ZIP}"
   echo "✓ 已生成桌面应用安装包：${OUT_ZIP}"
 fi

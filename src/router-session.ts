@@ -43,6 +43,8 @@ export interface RouterSessionDeps {
   llm: LLM;
   /** 当用户事件携带图片附件时，优先切换到支持视觉理解的模型 */
   visionLlm?: LLM;
+  /** 按用户所在会话查询显式绑定的固定模型（绑定后连直接回复也走该模型） */
+  resolveThreadLlm?: (threadId?: string) => LLM | undefined;
   /** 派一个新任务，立刻返回（不等结果）；可按任务难度指定 modelTier */
   dispatch(goal: string, threadId?: string, modelTier?: string, originThreadId?: string): Task;
   listTasks(): Task[];
@@ -538,7 +540,7 @@ export class RouterSession {
 
     while (steps < this.maxSteps) {
       steps++;
-      const response = await this.chat(messages, batchImages.length > 0);
+      const response = await this.chat(messages, batchImages.length > 0, this.batchThreadIds[0]);
 
       // 有话说就说，调度轮里也可以先安抚一句
       if (response.content?.trim()) {
@@ -752,8 +754,16 @@ export class RouterSession {
    * 调模型。模型不支持工具时退化成一次纯文本回答——
    * 这种情况下 Router 只能说话，派不了活，明确说出来比假装调度了更诚实。
    */
-  private async chat(messages: ChatMessage[], hasImages = false): Promise<ChatResponse> {
-    const llm = hasImages && this.deps.visionLlm ? this.deps.visionLlm : this.deps.llm;
+  private async chat(
+    messages: ChatMessage[],
+    hasImages = false,
+    threadId?: string,
+  ): Promise<ChatResponse> {
+    const bound = threadId ? this.deps.resolveThreadLlm?.(threadId) : undefined;
+    const llm =
+      hasImages && this.deps.visionLlm && !bound
+        ? this.deps.visionLlm
+        : (bound ?? this.deps.llm);
     const opts: ChatOptions = { tools: this.tools };
     if (llm.chat) return llm.chat(messages, opts);
     if (llm.streamChat) return llm.streamChat(messages, opts, () => {});

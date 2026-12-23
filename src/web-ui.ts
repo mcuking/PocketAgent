@@ -311,7 +311,7 @@ export function renderCompanionHtml(): string {
   }
   .bubble :not(pre) > code {
     background: var(--panel-subtle); padding: 1px 5px; border-radius: 5px;
-    word-break: break-all; overflow-wrap: anywhere;
+    word-break: normal; overflow-wrap: anywhere;
   }
   .msg.user .bubble :not(pre) > code {
     background: rgba(255, 255, 255, 0.18); color: #fff;
@@ -1199,6 +1199,9 @@ function ensureReplyPolling(thread, minMessages = 0) {
 async function syncFromServer(thread) {
   const th = thread || state.activeThread;
   const data = await api('/sync?thread=' + encodeURIComponent(th));
+  if (data.threadModels && typeof data.threadModels === 'object') {
+    state.threadModels = data.threadModels;
+  }
   const srvMsgs = data.messages || [];
   const prevMsgs = state.messagesByThread[th] || [];
   const prevLen = prevMsgs.length;
@@ -1628,6 +1631,11 @@ function connectEvents() {
         else delete state.thinkingByThread[th];
         renderThreads();
         if (th === state.activeThread) renderMessages();
+      } else if (msg.type === 'thread_model') {
+        const th = msg.threadId || 'default';
+        if (msg.model) state.threadModels[th] = msg.model;
+        else delete state.threadModels[th];
+        updateTopbarByView();
       } else if (msg.type === 'task' && msg.task) {
         const idx = state.tasks.findIndex((t) => t.id === msg.task.id);
         if (idx >= 0) state.tasks[idx] = msg.task;

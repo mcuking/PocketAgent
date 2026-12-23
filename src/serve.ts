@@ -154,6 +154,7 @@ export async function runServe(argv: string[]): Promise<void> {
     working: new InMemoryWorking(),
     workers: [1, 2, 3].map((i) => new ReActWorker(`w${i}`)),
     sessions: new FileSessionStore(path.join(stateDir, "sessions")),
+    threadModelsFile: path.join(stateDir, "thread-models.json"),
     tasks: taskStore,
     plannerMode: config.planner,
     mode: config.router,
