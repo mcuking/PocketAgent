@@ -452,6 +452,32 @@ export function renderCompanionHtml(): string {
   .bnav-dot.show { display: block; }
   .backdrop { display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.48); z-index: 35; }
 
+  /* Built-in Unified Modal & Toast (彻底替代 WKWebView 默认静默拦截的原生 prompt / alert) */
+  .pa-modal-mask {
+    display: none; position: fixed; inset: 0; z-index: 120;
+    background: rgba(8, 15, 30, 0.58); backdrop-filter: blur(4px);
+    align-items: center; justify-content: center; padding: 18px;
+  }
+  .pa-modal-mask.open { display: flex; }
+  .pa-modal {
+    width: 100%; max-width: 400px; background: var(--panel);
+    border: 1px solid var(--border); border-radius: 16px;
+    padding: 18px 18px 16px; box-shadow: var(--shadow);
+  }
+  .pa-modal-title { font-size: 15.5px; font-weight: 700; margin: 0 0 8px; }
+  .pa-modal-desc {
+    font-size: 13px; color: var(--muted); line-height: 1.6;
+    margin-bottom: 12px; white-space: pre-wrap; max-height: 240px; overflow-y: auto;
+  }
+  .pa-modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+  .pa-toast {
+    position: fixed; bottom: 76px; left: 50%; transform: translateX(-50%) translateY(12px);
+    background: var(--text); color: var(--bg); padding: 8px 16px; border-radius: 99px;
+    font-size: 12.5px; font-weight: 600; box-shadow: var(--shadow); z-index: 130;
+    opacity: 0; pointer-events: none; transition: opacity 0.18s ease, transform 0.18s ease;
+  }
+  .pa-toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
   @media (max-width: 780px) {
     .sidebar { position: fixed; inset: 0 auto 0 0; transform: translateX(-100%); width: 268px; }
     .sidebar.open { transform: translateX(0); }
@@ -714,6 +740,19 @@ export function renderCompanionHtml(): string {
   </main>
 </div>
 
+<div class="pa-modal-mask" id="paModalMask" onclick="if(event.target===this)closePaModal(null)">
+  <div class="pa-modal">
+    <div class="pa-modal-title" id="paModalTitle"></div>
+    <div class="pa-modal-desc" id="paModalDesc"></div>
+    <input class="input" id="paModalInput" />
+    <div class="pa-modal-actions">
+      <button class="btn" id="paModalCancelBtn" onclick="closePaModal(null)">取消</button>
+      <button class="btn primary" id="paModalOkBtn" onclick="confirmPaModal()">确定</button>
+    </div>
+  </div>
+</div>
+<div class="pa-toast" id="paToast"></div>
+
 <script>
 const VIEW_TITLES = {
   butler: '🌅 今日管家',
@@ -721,10 +760,13 @@ const VIEW_TITLES = {
   settings: '⚡ 模型与连接',
 };
 
+const savedCustomThreads = (() => {
+  try { return JSON.parse(localStorage.getItem('pa_custom_threads') || '[]'); } catch { return []; }
+})();
 const state = {
   view: 'chat',
   activeThread: localStorage.getItem('pa_thread') || 'default',
-  threads: new Set(['default', 'work', 'life']),
+  threads: new Set(['default', 'work', 'life', ...savedCustomThreads]),
   runningThreads: new Set(),
   thinkingByThread: {},
   sendingThreads: new Set(),
@@ -791,6 +833,61 @@ function copyText(text, btn) {
     btn.textContent = '已复制 ✓';
     setTimeout(() => { btn.textContent = old; }, 1200);
   }).catch(() => {});
+}
+
+let modalResolver = null;
+let modalIsInput = false;
+function uiPrompt(title, defaultVal = '', desc = '') {
+  return new Promise((resolve) => {
+    modalResolver = resolve;
+    modalIsInput = true;
+    document.getElementById('paModalTitle').textContent = title;
+    const descEl = document.getElementById('paModalDesc');
+    descEl.textContent = desc;
+    descEl.style.display = desc ? 'block' : 'none';
+    const inputEl = document.getElementById('paModalInput');
+    inputEl.style.display = 'block';
+    inputEl.value = defaultVal;
+    document.getElementById('paModalCancelBtn').style.display = 'inline-block';
+    document.getElementById('paModalMask').classList.add('open');
+    setTimeout(() => { inputEl.focus(); inputEl.select(); }, 20);
+  });
+}
+
+function uiAlert(title, body = '') {
+  return new Promise((resolve) => {
+    modalResolver = resolve;
+    modalIsInput = false;
+    document.getElementById('paModalTitle').textContent = title;
+    const descEl = document.getElementById('paModalDesc');
+    descEl.textContent = body;
+    descEl.style.display = body ? 'block' : 'none';
+    document.getElementById('paModalInput').style.display = 'none';
+    document.getElementById('paModalCancelBtn').style.display = 'none';
+    document.getElementById('paModalMask').classList.add('open');
+    setTimeout(() => document.getElementById('paModalOkBtn').focus(), 20);
+  });
+}
+
+function confirmPaModal() {
+  const val = modalIsInput ? document.getElementById('paModalInput').value : true;
+  closePaModal(val);
+}
+
+function closePaModal(result) {
+  document.getElementById('paModalMask').classList.remove('open');
+  const fn = modalResolver;
+  modalResolver = null;
+  if (fn) fn(result);
+}
+
+let toastTimer = null;
+function uiToast(msg) {
+  const el = document.getElementById('paToast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 2000);
 }
 
 /* 安全的分阶段 Markdown 渲染器：先抽离代码块占位，绝不被空行切碎 <pre>，代码仅在块内横向滚动 */
@@ -994,16 +1091,22 @@ async function selectThread(t) {
   state.lastRenderSig = '';
   localStorage.setItem('pa_thread', t);
   state.threads.add(t);
+  localStorage.setItem('pa_custom_threads', JSON.stringify([...state.threads]));
   switchView('chat');
   renderThreads();
   renderTaskStrip();
   await loadThreadHistory(t);
 }
 
-function createNewThread() {
-  const name = prompt('新会话名称（不同会话可并发执行任务且互不干扰）：', 'topic-' + Math.floor(Math.random() * 900 + 100));
+async function createNewThread() {
+  const suggested = 'topic-' + Math.floor(Math.random() * 900 + 100);
+  const name = await uiPrompt('新建并发会话', suggested, '不同会话各自拥有独立上下文，可同时并发执行不同任务且互不干扰：');
   if (!name || !name.trim()) return;
-  selectThread(name.trim());
+  const clean = name.trim().replace(/^#+\\s*/, '');
+  if (!clean) return;
+  await selectThread(clean);
+  uiToast('已切换到新会话 # ' + clean);
+  setTimeout(() => document.getElementById('chatInput').focus(), 40);
 }
 
 async function loadThreadHistory(t) {
@@ -1296,9 +1399,10 @@ function renderTaskStrip() {
 }
 
 async function steerTaskUI(id) {
-  const note = prompt('输入要中途补充或纠正的指示（下一步立即生效，通用习惯会自动记入个人画像）：');
+  const note = await uiPrompt('中途纠偏 / 补充条件', '', '下一步模型决策前立即生效；表达通用习惯时会自动沉淀进个人画像：');
   if (!note || !note.trim()) return;
   await api('/tasks/' + encodeURIComponent(id) + '/steer', { method: 'POST', body: JSON.stringify({ note }) });
+  uiToast('已注入纠偏指示 ✓');
 }
 
 async function cancelTaskUI(id) {
@@ -1390,10 +1494,11 @@ async function addGoalUI() {
   refreshButlerData();
 }
 async function bumpGoalUI(id, cur) {
-  const next = prompt('更新目标完成百分比 (0~100)：', String(cur));
+  const next = await uiPrompt('更新目标完成百分比 (0~100)', String(cur));
   if (next === null) return;
   await api('/goals/' + encodeURIComponent(id), { method: 'PATCH', body: JSON.stringify({ progress: Number(next) }) });
   refreshButlerData();
+  uiToast('目标进度已更新 ✓');
 }
 async function addSchedUI() {
   const w = document.getElementById('newSchedWhen');
@@ -1403,7 +1508,8 @@ async function addSchedUI() {
     await api('/schedules', { method: 'POST', body: JSON.stringify({ when: w.value.trim(), text: t.value.trim(), threadId: state.activeThread }) });
     w.value = ''; t.value = '';
     refreshButlerData();
-  } catch (e) { alert(e.message); }
+    uiToast('定时提醒已排定 ✓');
+  } catch (e) { await uiAlert('排定提醒失败', e.message); }
 }
 async function delSchedUI(id) {
   await api('/schedules/' + encodeURIComponent(id), { method: 'DELETE' });
@@ -1482,7 +1588,7 @@ async function showHistoryUI(key) {
     (i + 1) + '. [' + new Date(h.createdAt).toISOString().slice(0, 10) + '] ' +
     (h.supersededBy ? '(已归档) ' : '(当前生效) ') + h.content
   );
-  alert('「' + key + '」的演化历史：\\n\\n' + (lines.join('\\n') || '无记录'));
+  await uiAlert('「' + key + '」的演化历史', lines.join('\\n') || '无历史记录');
 }
 
 /* Settings & Models View */
@@ -1539,7 +1645,7 @@ async function toggleTunnelUI(enable) {
     await api('/connection/tunnel', { method: 'POST', body: JSON.stringify({ enabled: enable }) });
     await refreshConnInfoUI();
   } catch (e) {
-    alert('操作失败：' + e.message);
+    await uiAlert('操作失败', e.message);
     await refreshConnInfoUI();
   }
 }
@@ -1560,12 +1666,13 @@ async function refreshModelsUI(refresh) {
 }
 
 async function editRoleUI(role, current) {
-  const next = prompt('设置角色槽位 [' + role + '] 的主备模型链（逗号分隔）：', current);
+  const next = await uiPrompt('设置角色 [' + role + '] 模型链', current, '可填多个模型标识（逗号分隔），按顺序作为主备自动容灾：');
   if (!next || !next.trim()) return;
   try {
     await api('/model', { method: 'POST', body: JSON.stringify({ role, model: next.split(',').map((s) => s.trim()).filter(Boolean) }) });
     refreshModelsUI(false);
-  } catch (e) { alert(e.message); }
+    uiToast('角色模型链已更新 ✓');
+  } catch (e) { await uiAlert('切换失败', e.message); }
 }
 
 async function refreshUsageUI() {
@@ -1583,7 +1690,7 @@ async function saveQuietUI() {
   const s = document.getElementById('quietStart').value.trim();
   const e = document.getElementById('quietEnd').value.trim();
   await api('/proactive', { method: 'POST', body: JSON.stringify({ quietHours: { start: s, end: e } }) });
-  alert('已更新免打扰时段：' + s + ' ~ ' + e);
+  uiToast('已保存免打扰时段：' + s + ' ~ ' + e);
 }
 
 function saveTokenUI() {
@@ -1704,6 +1811,15 @@ document.addEventListener('paste', (e) => {
     }
   }
   if (files.length > 0) handleFiles(files);
+});
+document.getElementById('paModalInput').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); confirmPaModal(); }
+  if (e.key === 'Escape') { e.preventDefault(); closePaModal(null); }
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && document.getElementById('paModalMask').classList.contains('open')) {
+    closePaModal(null);
+  }
 });
 document.addEventListener('click', (e) => {
   const dd = document.getElementById('modelDropdown');
