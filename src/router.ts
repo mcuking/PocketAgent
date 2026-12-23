@@ -90,6 +90,8 @@ export interface RouterOptions {
   sessions?: SessionStore;
   /** 会话级模型绑定的持久化文件路径（如 ~/.pocketagent/thread-models.json） */
   threadModelsFile?: string;
+  /** 已归档会话集合的持久化文件路径（如 ~/.pocketagent/archived-sessions.json） */
+  archivedSessionsFile?: string;
   /** 任务快照；传了才能在崩溃重启后提示「上次哪些没做完」 */
   tasks?: TaskStore;
   /** 任务拆分策略，默认启发式（零成本） */
@@ -144,6 +146,11 @@ export type ActivityEvent =
       type: "thread_model";
       threadId: string;
       model: string | null;
+    }
+  | {
+      type: "session_archived";
+      threadId: string;
+      archived: boolean;
     };
 export type ActivityListener = (event: ActivityEvent) => void;
 
@@ -173,6 +180,8 @@ export class Router {
   /** 会话级固定的模型标识或档位（/model --thread 绑定） */
   private threadModels = new Map<string, string>();
   private threadModelsFile?: string;
+  private archivedThreads = new Set<string>();
+  private archivedSessionsFile?: string;
   private longTerm: LongTermMemory;
   private working: WorkingMemory;
   private memoryStore?: PersonalMemoryStore;
@@ -281,6 +290,8 @@ export class Router {
     this.sessions = opts.sessions;
     this.threadModelsFile = opts.threadModelsFile;
     this.loadThreadModelsFromDisk();
+    this.archivedSessionsFile = opts.archivedSessionsFile;
+    this.loadArchivedSessionsFromDisk();
     this.taskStore = opts.tasks;
     this.plannerMode = opts.plannerMode ?? "heuristic";
     // 默认开启：未超预算时零成本（不调模型），超了才有动作
@@ -308,8 +319,11 @@ export class Router {
         return;
       }
       if (job.owner !== "router" || this.mode !== "llm") return;
+      const replyThread = job.threadId ?? "default";
+      this.emitThinking(replyThread, true, "正在汇总命令结果…");
       this.ensureRouterSession().offer(
         createEvent("callback", renderJobEvent(job), {
+          threadId: replyThread,
           meta: { jobId: job.id, status: job.status },
         }),
       );
@@ -407,6 +421,55 @@ export class Router {
     }
   }
 
+  private loadArchivedSessionsFromDisk(): void {
+    if (!this.archivedSessionsFile || !fs.existsSync(this.archivedSessionsFile)) return;
+    try {
+      const raw = JSON.parse(fs.readFileSync(this.archivedSessionsFile, "utf8")) as unknown;
+      if (Array.isArray(raw)) {
+        for (const item of raw) {
+          if (typeof item === "string" && item.trim() && item.trim() !== "default") {
+            this.archivedThreads.add(item.trim());
+          }
+        }
+      }
+    } catch {
+      // 忽略损坏的归档记录文件
+    }
+  }
+
+  private saveArchivedSessionsToDisk(): void {
+    if (!this.archivedSessionsFile) return;
+    try {
+      fs.mkdirSync(path.dirname(this.archivedSessionsFile), { recursive: true });
+      const tmp = `${this.archivedSessionsFile}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify([...this.archivedThreads], null, 2) + "\n", "utf8");
+      fs.renameSync(tmp, this.archivedSessionsFile);
+    } catch {
+      // 忽略磁盘写入异常
+    }
+  }
+
+  /** 归档或恢复指定会话（default 主收件会话始终保持活跃不可归档） */
+  setSessionArchived(threadId: string, archived: boolean): boolean {
+    const clean = threadId.trim();
+    if (!clean || clean === "router" || (clean === "default" && archived)) return false;
+    if (archived) this.archivedThreads.add(clean);
+    else this.archivedThreads.delete(clean);
+    this.saveArchivedSessionsToDisk();
+    for (const fn of this.activityListeners) {
+      fn({ type: "session_archived", threadId: clean, archived });
+    }
+    return true;
+  }
+
+  isSessionArchived(threadId: string): boolean {
+    return this.archivedThreads.has(threadId);
+  }
+
+  listArchivedSessions(): string[] {
+    return [...this.archivedThreads];
+  }
+
   /** 为指定会话绑定（或清除）固定模型/档位 */
   setThreadModel(threadId: string, specOrRole?: string): void {
     const trimmed = specOrRole?.trim();
@@ -478,6 +541,13 @@ export class Router {
   isThreadBusy(threadId: string): boolean {
     if (this.thinkingThreads.has(threadId)) return true;
     if (this.hasActiveTaskForUiThread(threadId)) return true;
+    if (
+      this.jobs
+        .list()
+        .some((j) => j.owner === "router" && j.status === "running" && (j.threadId ?? "default") === threadId)
+    ) {
+      return true;
+    }
     return false;
   }
 
@@ -528,15 +598,24 @@ export class Router {
   }
 
   /** 供客户端查询所有已知会话列表 */
-  listSessionSummaries(): { threadId: string; updatedAt: number; messages: number; preview: string }[] {
-    const map = new Map<string, { threadId: string; updatedAt: number; messages: number; preview: string }>();
+  listSessionSummaries(): {
+    threadId: string;
+    updatedAt: number;
+    messages: number;
+    preview: string;
+    archived: boolean;
+  }[] {
+    const map = new Map<
+      string,
+      { threadId: string; updatedAt: number; messages: number; preview: string; archived: boolean }
+    >();
     for (const meta of this.sessions?.list() ?? []) {
       if (meta.threadId === "router") continue;
       const logical = meta.threadId.startsWith("ui__") ? meta.threadId.slice(4) : meta.threadId;
       if (logical.startsWith("th_") || logical.includes("__sub_")) continue;
       const existing = map.get(logical);
       if (!existing || meta.updatedAt > existing.updatedAt) {
-        map.set(logical, { ...meta, threadId: logical });
+        map.set(logical, { ...meta, threadId: logical, archived: this.archivedThreads.has(logical) });
       }
     }
     for (const [th, msgs] of this.transcripts.entries()) {
@@ -547,6 +626,7 @@ export class Router {
         updatedAt: Date.now(),
         messages: msgs.length,
         preview: (last?.content ?? "").slice(0, 60),
+        archived: this.archivedThreads.has(th),
       });
     }
     return [...map.values()].sort((a, b) => b.updatedAt - a.updatedAt);
@@ -638,6 +718,9 @@ export class Router {
     const messageId = this.inbox.record(event);
     if (event.source === "user" && event.text.trim()) {
       const targetTh = event.threadId ?? "default";
+      if (this.archivedThreads.has(targetTh)) {
+        this.setSessionArchived(targetTh, false);
+      }
       this.appendTranscript(event.threadId ?? "default", {
         role: "user",
         content: event.text,
@@ -1024,11 +1107,11 @@ export class Router {
           this.lastTurnInfo = info;
           // 注意：onTurn 在 runBatch 内部触发时 routerSession.running 尚未置空，
           // 不能判断 routerSession.busy（恒为 true！），必须只看队列剩余事件与关联在跑任务。
-          const routerJobRunning = this.jobs
-            .list()
-            .some((j) => j.owner === "router" && j.status === "running");
           for (const th of [...this.thinkingThreads]) {
             const queued = this.routerSession?.hasQueuedForThread(th) ?? false;
+            const routerJobRunning = this.jobs
+              .list()
+              .some((j) => j.owner === "router" && j.status === "running" && (j.threadId ?? "default") === th);
             if (!this.hasActiveTaskForUiThread(th) && !queued && !routerJobRunning) {
               this.emitThinking(th, false);
             }
@@ -1107,11 +1190,14 @@ export class Router {
       threadId: task.threadId,
       scope: this.scopeFor(task.threadId),
     });
-    this.submit(
+    const followTask = this.createTask(
       `补充要求（在上一件事的基础上调整）：${note}`,
       task.threadId,
-      this.taskOpts.get(id) ?? this.agentDefaults,
+      task.originThreadId ? { originThreadId: task.originThreadId } : undefined,
     );
+    this.taskOpts.set(followTask.id, this.taskOpts.get(id) ?? this.agentDefaults);
+    this.emitThinking(task.originThreadId ?? task.threadId, true, "正在执行补充要求…");
+    this.pump();
     return true;
   }
 
@@ -1172,13 +1258,14 @@ export class Router {
    */
   private handOffJobs(task: Task): void {
     if (this.mode !== "llm") return;
+    const replyThread = task.originThreadId ?? task.threadId;
     const done: JobInfo[] = [];
     for (const job of this.jobs.list()) {
       if (job.owner !== task.id || job.consumed) continue;
       if (job.status === "running") {
         this.orphanJobs.set(job.id, {
           taskId: task.id,
-          threadId: task.threadId,
+          threadId: replyThread,
           since: Date.now(),
         });
       } else {
@@ -1186,7 +1273,7 @@ export class Router {
       }
     }
     // 一次汇总成一条事件：三条结果分别投会把会话刷成三问三答
-    if (done.length) this.deliverJobResults(done, task.id, task.threadId);
+    if (done.length) this.deliverJobResults(done, task.id, replyThread);
   }
 
   /**
@@ -1714,7 +1801,7 @@ export class Router {
           this.ensureRouterSession().offer(
             createEvent("callback", `我已经先做了一遍（草稿 ${draft.id}）：${task.goal.slice(0, 100)}
 这份结果还没被你确认，所以不算数。要采用就说一声，我把它转正；不要就丢掉。`, {
-              threadId: task.threadId,
+              threadId: task.originThreadId ?? task.threadId,
               meta: { draftId: draft.id, taskId: task.id, status: "draft_ready" },
             }),
           );

@@ -412,4 +412,206 @@ describe("P12 异步远程审批（ApprovalBroker）与双端共享 Client API",
     });
     expect(restarted.getThreadModel("default")).toBe("mock/pro-reasoning");
   });
+
+  it("在非 default 会话（如 topic-911）触发 Router 本地 run_shell 时，回调结论严格回到 topic-911，绝不串进 default", async () => {
+    const tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pa-shell-thread-")));
+    cleanups.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+    let step = 0;
+    const llm: LLM = {
+      async complete() {
+        return "";
+      },
+      async chat(messages) {
+        step++;
+        const last = messages.at(-1)?.content ?? "";
+        if (last.includes("来源=callback") && last.includes("42M_IN_TOPIC_911")) {
+          return { content: "统计结果：占用 42M。", toolCalls: [] };
+        }
+        if (step === 1) {
+          return {
+            content: "稍等，我跑命令看一眼。",
+            toolCalls: [
+              {
+                id: "sh_1",
+                type: "function" as const,
+                function: {
+                  name: "run_shell",
+                  arguments: JSON.stringify({ command: "echo 42M_IN_TOPIC_911" }),
+                },
+              },
+            ],
+          };
+        }
+        return { content: "", toolCalls: [] };
+      },
+    };
+
+    const perms = new PermissionManager({ run_shell: "allow" });
+    const router = new Router({
+      llm,
+      longTerm: new InMemoryLongTerm(),
+      working: new InMemoryWorking(),
+      workers: [new ReActWorker("w1")],
+      mode: "llm",
+      agentDefaults: {
+        registry: new ToolRegistry(),
+        permissions: perms,
+        toolContext: { workspace: tmpDir, commandTimeoutMs: 5000 },
+      },
+    });
+    const srv = await startServer({ router, port: 0 });
+    cleanups.push(() => srv.close());
+
+    await fetch(`${srv.url}/ingest`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text: "看下目录大小", thread: "topic-911" }),
+    });
+
+    const until = Date.now() + 4000;
+    while (
+      (router.isBusy() || router.isThreadBusy("topic-911")) &&
+      Date.now() < until
+    ) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+
+    const topicSync = (await (await fetch(`${srv.url}/sync?thread=topic-911`)).json()) as {
+      busy: boolean;
+      messages: ChatMessage[];
+    };
+    const defaultSync = (await (await fetch(`${srv.url}/sync?thread=default`)).json()) as {
+      messages: ChatMessage[];
+    };
+
+    expect(topicSync.busy).toBe(false);
+    expect(topicSync.messages.some((m) => m.content.includes("统计结果：占用 42M。"))).toBe(true);
+    // 严禁把 topic-911 的回答串到 default 会话里！
+    expect(defaultSync.messages).toHaveLength(0);
+  });
+
+  it("两个不同会话同时积压消息时按会话分组处理，回复互不串台", async () => {
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((r) => {
+      releaseFirst = r;
+    });
+
+    let callIdx = 0;
+    const llm: LLM = {
+      async complete() {
+        return "";
+      },
+      async chat(messages) {
+        callIdx++;
+        if (callIdx === 1) await firstGate;
+        const last = messages.at(-1)?.content ?? "";
+        if (last.includes("会话=topic-a")) return { content: "回答给 A", toolCalls: [] };
+        if (last.includes("会话=topic-b")) return { content: "回答给 B", toolCalls: [] };
+        return { content: "初始回答", toolCalls: [] };
+      },
+    };
+
+    const router = new Router({
+      llm,
+      longTerm: new InMemoryLongTerm(),
+      working: new InMemoryWorking(),
+      workers: [new ReActWorker("w1")],
+      mode: "llm",
+    });
+    const srv = await startServer({ router, port: 0 });
+    cleanups.push(() => srv.close());
+
+    await fetch(`${srv.url}/ingest`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text: "热身", thread: "default" }),
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    // 在第一轮未结束时同时往 topic-a 与 topic-b 投递
+    await fetch(`${srv.url}/ingest`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text: "问题 A", thread: "topic-a" }),
+    });
+    await fetch(`${srv.url}/ingest`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text: "问题 B", thread: "topic-b" }),
+    });
+
+    releaseFirst();
+    const until = Date.now() + 3000;
+    while (router.isBusy() && Date.now() < until) await new Promise((r) => setTimeout(r, 15));
+
+    expect(router.getConversation("topic-a").at(-1)?.content).toBe("回答给 A");
+    expect(router.getConversation("topic-b").at(-1)?.content).toBe("回答给 B");
+  });
+
+  it("支持会话归档、恢复、跨重启持久化，且在新发消息时自动取消归档", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-archive-"));
+    cleanups.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+    const archiveFile = path.join(tmpDir, "archived-sessions.json");
+
+    const llm: LLM = {
+      async complete() {
+        return "ok";
+      },
+      async chat() {
+        return { content: "收到新消息", toolCalls: [] };
+      },
+    };
+    const router = new Router({
+      llm,
+      longTerm: new InMemoryLongTerm(),
+      working: new InMemoryWorking(),
+      workers: [new ReActWorker("w1")],
+      archivedSessionsFile: archiveFile,
+      mode: "llm",
+    });
+    const srv = await startServer({ router, port: 0 });
+    cleanups.push(() => srv.close());
+
+    // default 主会话不允许归档
+    const forbid = await fetch(`${srv.url}/sessions/default/archive`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ archived: true }),
+    });
+    expect(forbid.status).toBe(400);
+
+    // 归档 topic-911
+    const archRes = await fetch(`${srv.url}/sessions/topic-911/archive`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ archived: true }),
+    });
+    expect(archRes.status).toBe(200);
+    expect(router.isSessionArchived("topic-911")).toBe(true);
+
+    const sync1 = (await (await fetch(`${srv.url}/sync?thread=default`)).json()) as {
+      archivedThreads: string[];
+    };
+    expect(sync1.archivedThreads).toContain("topic-911");
+
+    // 重启后归档状态仍在
+    const restarted = new Router({
+      llm,
+      longTerm: new InMemoryLongTerm(),
+      working: new InMemoryWorking(),
+      workers: [new ReActWorker("w1")],
+      archivedSessionsFile: archiveFile,
+      mode: "llm",
+    });
+    expect(restarted.isSessionArchived("topic-911")).toBe(true);
+
+    // 在已归档会话里重新发消息时自动恢复为活跃
+    await fetch(`${srv.url}/ingest`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text: "继续聊这个话题", thread: "topic-911" }),
+    });
+    expect(router.isSessionArchived("topic-911")).toBe(false);
+  });
 });

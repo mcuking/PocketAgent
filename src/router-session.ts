@@ -504,7 +504,16 @@ export class RouterSession {
 
   private async loop(): Promise<void> {
     while (this.queue.length > 0) {
-      const batch = this.queue.splice(0, this.queue.length);
+      // 只将同一前端会话（threadId）的积压事件合并为一批，严禁不同会话混批导致回复串台到第一个会话
+      const targetThread = this.queue[0].event.threadId ?? "default";
+      const batch: QueuedEvent[] = [];
+      for (let i = 0; i < this.queue.length; ) {
+        if ((this.queue[i].event.threadId ?? "default") === targetThread) {
+          batch.push(...this.queue.splice(i, 1));
+        } else {
+          i++;
+        }
+      }
       this.lastBatch = batch.length;
       this.turns++;
       try {
@@ -990,7 +999,12 @@ export class RouterSession {
         local.context.jobTimeoutMs ?? local.context.commandTimeoutMs,
         ROUTER_SHELL_BUDGET_MS,
       );
-      const job = jobs.start(command, { cwd, owner: "router", timeoutMs: budget });
+      const job = jobs.start(command, {
+        cwd,
+        owner: "router",
+        threadId: this.batchThreadIds[0] ?? local.context.threadId,
+        timeoutMs: budget,
+      });
       return `已启动（Started）：${job.id}\n命令：${command}\n它正在后台跑（预算 ${Math.round(
         budget / 1000,
       )}s，调度层只跑短命令），你先继续；结束时会有结果事件，细节用 job_output 取，跑偏了用 stop_job。`;

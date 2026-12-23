@@ -145,14 +145,33 @@ export function renderCompanionHtml(): string {
   }
   .icon-btn:hover { border-color: var(--accent); color: var(--accent); }
   .thread-list { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 3px; }
+  .thread-row {
+    display: flex; align-items: center; gap: 4px; border-radius: 9px; padding-right: 4px;
+  }
+  .thread-row:hover { background: var(--panel-subtle); }
+  .thread-row.active { background: var(--panel-subtle); }
   .thread-item {
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
-    padding: 9px 10px; border-radius: 9px; cursor: pointer;
-    font-size: 13.5px; border: none; background: transparent; text-align: left; width: 100%;
+    padding: 8px 8px 8px 10px; border-radius: 9px; cursor: pointer;
+    font-size: 13.5px; border: none; background: transparent; text-align: left; flex: 1; min-width: 0;
   }
-  .thread-item:hover { background: var(--panel-subtle); }
-  .thread-item.active { background: var(--panel-subtle); font-weight: 600; }
+  .thread-row.active .thread-item { font-weight: 600; }
   .thread-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  .thread-act {
+    border: none; background: transparent; color: var(--muted); cursor: pointer;
+    font-size: 11.5px; padding: 4px 6px; border-radius: 6px; opacity: 0; flex-shrink: 0;
+    transition: opacity 0.15s ease;
+  }
+  .thread-row:hover .thread-act, .thread-row.active .thread-act { opacity: 0.85; }
+  .thread-act:hover { background: var(--border); color: var(--text); opacity: 1 !important; }
+  .archive-section { border-top: 1px solid var(--border); margin-top: 8px; padding-top: 6px; flex-shrink: 0; }
+  .archive-toggle {
+    width: 100%; border: none; background: transparent; color: var(--muted);
+    font-size: 12px; font-weight: 600; padding: 6px 8px; cursor: pointer;
+    display: flex; align-items: center; justify-content: space-between; border-radius: 8px;
+  }
+  .archive-toggle:hover { background: var(--panel-subtle); color: var(--text); }
+  .archive-list { max-height: 150px; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; margin-top: 3px; }
 
   /* Main Area */
   .main { flex: 1; display: flex; flex-direction: column; min-width: 0; max-width: 100%; overflow: hidden; }
@@ -479,6 +498,7 @@ export function renderCompanionHtml(): string {
   .pa-toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
 
   @media (max-width: 780px) {
+    .thread-act { opacity: 0.78; }
     .sidebar { position: fixed; inset: 0 auto 0 0; transform: translateX(-100%); width: 268px; }
     .sidebar.open { transform: translateX(0); }
     .backdrop.open { display: block; }
@@ -532,6 +552,13 @@ export function renderCompanionHtml(): string {
       <button class="icon-btn" onclick="createNewThread()">+ 新建</button>
     </div>
     <div class="thread-list" id="threadList"></div>
+    <div class="archive-section" id="archiveSection" style="display:none">
+      <button class="archive-toggle" onclick="toggleArchivedList()">
+        <span id="archiveToggleLabel">📦 已归档会话 (0)</span>
+        <span id="archiveChevron">▸</span>
+      </button>
+      <div class="archive-list" id="archivedThreadList" style="display:none"></div>
+    </div>
   </aside>
 
   <main class="main">
@@ -767,6 +794,8 @@ const state = {
   view: 'chat',
   activeThread: localStorage.getItem('pa_thread') || 'default',
   threads: new Set(['default', 'work', 'life', ...savedCustomThreads]),
+  archivedThreads: new Set(),
+  showArchived: false,
   runningThreads: new Set(),
   thinkingByThread: {},
   sendingThreads: new Set(),
@@ -989,15 +1018,66 @@ function switchView(v) {
 
 function renderThreads() {
   const box = document.getElementById('threadList');
-  const names = [...state.threads];
-  box.innerHTML = names.map((t) => {
+  const allNames = [...state.threads];
+  const activeNames = allNames.filter((t) => !state.archivedThreads.has(t));
+  const archivedNames = allNames.filter((t) => state.archivedThreads.has(t));
+
+  box.innerHTML = activeNames.map((t) => {
     const busy = state.runningThreads.has(t) || Boolean(state.thinkingByThread[t]);
-    return '<button class="thread-item ' + (t === state.activeThread ? 'active' : '') + '" onclick="selectThread(\\'' + escapeHtml(t) + '\\')">' +
-      '<span class="thread-name"># ' + escapeHtml(t) + '</span>' +
-      (busy ? '<span class="pulse"></span>' : '') +
-      '</button>';
+    const canArchive = t !== 'default';
+    return '<div class="thread-row ' + (t === state.activeThread ? 'active' : '') + '">' +
+      '<button class="thread-item" onclick="selectThread(\\'' + escapeHtml(t) + '\\')">' +
+        '<span class="thread-name"># ' + escapeHtml(t) + '</span>' +
+        (busy ? '<span class="pulse"></span>' : '') +
+      '</button>' +
+      (canArchive ? '<button class="thread-act" title="归档此会话" onclick="archiveThreadUI(event, \\'' + escapeHtml(t) + '\\', true)">归档</button>' : '') +
+    '</div>';
   }).join('');
+
+  const archSec = document.getElementById('archiveSection');
+  const archList = document.getElementById('archivedThreadList');
+  if (archivedNames.length > 0) {
+    archSec.style.display = 'block';
+    document.getElementById('archiveToggleLabel').textContent = '📦 已归档 (' + archivedNames.length + ')';
+    document.getElementById('archiveChevron').textContent = state.showArchived ? '▾' : '▸';
+    archList.style.display = state.showArchived ? 'flex' : 'none';
+    archList.innerHTML = archivedNames.map((t) =>
+      '<div class="thread-row ' + (t === state.activeThread ? 'active' : '') + '" style="opacity:0.82">' +
+        '<button class="thread-item" onclick="selectThread(\\'' + escapeHtml(t) + '\\')">' +
+          '<span class="thread-name"># ' + escapeHtml(t) + '</span>' +
+        '</button>' +
+        '<button class="thread-act" style="opacity:0.9;color:var(--accent)" title="恢复到活跃列表" onclick="archiveThreadUI(event, \\'' + escapeHtml(t) + '\\', false)">恢复</button>' +
+      '</div>'
+    ).join('');
+  } else {
+    archSec.style.display = 'none';
+  }
   updateTopbarByView();
+}
+
+function toggleArchivedList() {
+  state.showArchived = !state.showArchived;
+  renderThreads();
+}
+
+async function archiveThreadUI(ev, thread, archived) {
+  ev.stopPropagation();
+  try {
+    const res = await api('/sessions/' + encodeURIComponent(thread) + '/archive', {
+      method: 'POST',
+      body: JSON.stringify({ archived }),
+    });
+    state.archivedThreads = new Set(res.archivedThreads || []);
+    if (archived && state.activeThread === thread) {
+      const fallback = [...state.threads].find((x) => !state.archivedThreads.has(x)) || 'default';
+      await selectThread(fallback);
+    } else {
+      renderThreads();
+    }
+    uiToast(archived ? ('已归档会话 # ' + thread) : ('已恢复会话 # ' + thread));
+  } catch (e) {
+    await uiAlert('操作失败', e.message);
+  }
 }
 
 function shortModelLabel(val) {
@@ -1023,7 +1103,8 @@ function updateTopbarByView() {
   }
 
   chatRight.style.display = 'flex';
-  titleEl.textContent = '# ' + state.activeThread;
+  const isArch = state.archivedThreads.has(state.activeThread);
+  titleEl.textContent = '# ' + state.activeThread + (isArch ? ' (已归档)' : '');
 
   const bound = state.threadModels[state.activeThread] || '';
   const labelEl = document.getElementById('modelPillLabel');
@@ -1304,6 +1385,10 @@ async function syncFromServer(thread) {
   const data = await api('/sync?thread=' + encodeURIComponent(th));
   if (data.threadModels && typeof data.threadModels === 'object') {
     state.threadModels = data.threadModels;
+  }
+  if (Array.isArray(data.archivedThreads)) {
+    state.archivedThreads = new Set(data.archivedThreads);
+    for (const a of data.archivedThreads) state.threads.add(a);
   }
   const srvMsgs = data.messages || [];
   const prevMsgs = state.messagesByThread[th] || [];
@@ -1743,6 +1828,14 @@ function connectEvents() {
         if (msg.model) state.threadModels[th] = msg.model;
         else delete state.threadModels[th];
         updateTopbarByView();
+      } else if (msg.type === 'session_archived') {
+        const th = msg.threadId;
+        if (th) {
+          state.threads.add(th);
+          if (msg.archived) state.archivedThreads.add(th);
+          else state.archivedThreads.delete(th);
+          renderThreads();
+        }
       } else if (msg.type === 'task' && msg.task) {
         const idx = state.tasks.findIndex((t) => t.id === msg.task.id);
         if (idx >= 0) state.tasks[idx] = msg.task;
@@ -1775,6 +1868,12 @@ async function bootLoad() {
       api('/persona').catch(() => ({ stats: { persona: 0, episodic: 0, semantic: 0 } })),
     ]);
     for (const s of (sess.sessions || [])) state.threads.add(s.threadId);
+    state.archivedThreads = new Set(sess.archivedThreads || []);
+    for (const a of state.archivedThreads) state.threads.add(a);
+    if (state.archivedThreads.has(state.activeThread)) {
+      state.activeThread = 'default';
+      localStorage.setItem('pa_thread', 'default');
+    }
     state.threadModels = models.threadModels || sess.threadModels || {};
     state.tasks = tasks.tasks || [];
     state.approvals = appr.pending || [];
