@@ -328,4 +328,88 @@ describe("P12 异步远程审批（ApprovalBroker）与双端共享 Client API",
     // 最终结论必须准确回到用户所在的 main-chat，而不是遗失在 isolated_worker_thread
     expect(finalSync.messages.at(-1)?.content).toBe("统计完毕：一共 12 个文件。");
   });
+
+  it("手机端切换会话模型后：桌面端通过 /sync 实时感知、磁盘持久化生效、且直接对话真正命中新模型", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-thmodel-"));
+    cleanups.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+    const modelFile = path.join(tmpDir, "thread-models.json");
+
+    const calledModels: string[] = [];
+    const fastLlm: LLM = {
+      modelName: "fast-default",
+      async complete() {
+        return "fast";
+      },
+      async chat() {
+        calledModels.push("fast-default");
+        return { content: "我是默认快模型", toolCalls: [] };
+      },
+    };
+    const proLlm: LLM = {
+      modelName: "pro-reasoning",
+      async complete() {
+        return "pro";
+      },
+      async chat() {
+        calledModels.push("pro-reasoning");
+        return { content: "我是切换后的深度推理模型", toolCalls: [] };
+      },
+    };
+    const fakeHub = {
+      forRole() {
+        return fastLlm;
+      },
+      resolve(spec?: string) {
+        return spec === "mock/pro-reasoning" ? proLlm : fastLlm;
+      },
+    } as unknown as ModelHub;
+
+    const router = new Router({
+      llm: fastLlm,
+      modelHub: fakeHub,
+      longTerm: new InMemoryLongTerm(),
+      working: new InMemoryWorking(),
+      workers: [new ReActWorker("w1")],
+      threadModelsFile: modelFile,
+      mode: "llm",
+    });
+    const srv = await startServer({ router, port: 0 });
+    cleanups.push(() => srv.close());
+
+    // 1. 手机端切换 default 会话模型
+    const switchRes = await fetch(`${srv.url}/model`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ thread: "default", model: "mock/pro-reasoning" }),
+    });
+    expect(switchRes.status).toBe(200);
+
+    // 2. 桌面端轮询 /sync 立刻拿到最新 threadModels
+    const syncData = (await (await fetch(`${srv.url}/sync?thread=default`)).json()) as {
+      threadModels: Record<string, string>;
+    };
+    expect(syncData.threadModels.default).toBe("mock/pro-reasoning");
+
+    // 3. 在 default 会话发一条简单消息，验证直接回复真正调用了 pro-reasoning 而非 fast-default
+    await fetch(`${srv.url}/ingest`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text: "你是谁", thread: "default" }),
+    });
+    const until = Date.now() + 3000;
+    while (router.isBusy() && Date.now() < until) await new Promise((r) => setTimeout(r, 15));
+    expect(calledModels).toEqual(["pro-reasoning"]);
+
+    // 4. 模拟服务重启，新 Router 实例自动从磁盘恢复会话模型绑定
+    const restarted = new Router({
+      llm: fastLlm,
+      modelHub: fakeHub,
+      longTerm: new InMemoryLongTerm(),
+      working: new InMemoryWorking(),
+      workers: [new ReActWorker("w1")],
+      threadModelsFile: modelFile,
+      mode: "llm",
+    });
+    expect(restarted.getThreadModel("default")).toBe("mock/pro-reasoning");
+  });
 });

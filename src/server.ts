@@ -379,6 +379,7 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
           threadId: th,
           busy: router.isThreadBusy(th),
           thinkingDetail: router.getThreadThinking(th) ?? null,
+          threadModels: router.listThreadModels(),
           messages: router.getConversation(th),
           tasks: router.listTasks().filter((t) => !t.hidden).map((t) => ({
             id: t.id,
