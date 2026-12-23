@@ -637,7 +637,7 @@ export class RouterSession {
     for (const thread of threads.slice(0, 3)) {
       const recent = this.deps
         .listTasks()
-        .filter((t) => t.threadId === thread && !t.hidden)
+        .filter((t) => (t.threadId === thread || t.originThreadId === thread) && !t.hidden)
         .sort((a, b) => b.updatedAt - a.updatedAt)
         .slice(0, 3);
       if (recent.length === 0) {

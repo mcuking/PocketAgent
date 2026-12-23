@@ -9,7 +9,7 @@ set -euo pipefail
 ROOT_DIR="$(node -e 'console.log(require("path").resolve(process.argv[1], "../../.."))' "${BASH_SOURCE[0]}")"
 APP_SRC="${ROOT_DIR}/apps/android/app/src/main"
 OUT_DIR="${ROOT_DIR}/dist"
-OUT_APK="${OUT_DIR}/PocketAgent-v0.5.3-android.apk"
+OUT_APK="${OUT_DIR}/PocketAgent-v0.5.4-android.apk"
 rm -f "${OUT_DIR}/PocketAgent-android-v0.5.0.apk" "${OUT_DIR}/PocketAgent-android-v0.5.1.apk" "${OUT_DIR}/PocketAgent-v0.5.1-android.apk" "${OUT_DIR}/PocketAgent-v0.5.2-android.apk"
 
 # 1. 探测 Android SDK 与 JDK
@@ -56,8 +56,8 @@ echo "▸ [1/4] 编译 Android 资源与自适应桌面图标…"
   --java "${WORK}/gen" \
   --min-sdk-version 26 \
   --target-sdk-version 35 \
-  --version-code 8 \
-  --version-name "0.5.3" \
+  --version-code 9 \
+  --version-name "0.5.4" \
   -o "${WORK}/unaligned.apk" \
   "${WORK}/compiled_res/res.zip"
 
