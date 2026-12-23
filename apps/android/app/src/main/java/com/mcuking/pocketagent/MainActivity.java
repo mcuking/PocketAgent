@@ -136,29 +136,7 @@ public class MainActivity extends Activity {
             )
         );
 
-        // 2. 右下角轻量悬浮连接切换按钮
-        TextView connBadge = new TextView(this);
-        connBadge.setText("⚙ 连接");
-        connBadge.setTextSize(12f);
-        connBadge.setTextColor(Color.parseColor("#E2E8F0"));
-        connBadge.setPadding(dp(11), dp(6), dp(11), dp(6));
-        GradientDrawable pillBg = new GradientDrawable();
-        pillBg.setColor(Color.parseColor("#CC1E293B"));
-        pillBg.setCornerRadius(dp(99));
-        pillBg.setStroke(dp(1), Color.parseColor("#334155"));
-        connBadge.setBackground(pillBg);
-        connBadge.setOnClickListener(v -> showSetupPanel("可随时修改服务地址或访问口令", false));
-
-        FrameLayout.LayoutParams badgeLp = new FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.WRAP_CONTENT,
-            FrameLayout.LayoutParams.WRAP_CONTENT
-        );
-        badgeLp.gravity = Gravity.BOTTOM | Gravity.END;
-        badgeLp.bottomMargin = dp(126);
-        badgeLp.rightMargin = dp(14);
-        root.addView(connBadge, badgeLp);
-
-        // 3. 原生全屏配置面板（彻底告别弹窗消失后旧网页残留的假死体验）
+        // 2. 原生全屏配置面板（已连接后可在底部「⚡ 设置」内点击按钮重新唤起，不常驻悬浮遮挡聊天内容）
         setupOverlay = buildNativeSetupOverlay();
         root.addView(
             setupOverlay,
