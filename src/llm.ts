@@ -34,6 +34,10 @@ export interface ChatMessage {
   tool_calls?: ToolCall[];
   /** role=tool 时对应的调用 id */
   tool_call_id?: string;
+  /** 推理模型的深度思考过程文本（供双端折叠展示与会话落盘恢复） */
+  reasoning?: string;
+  /** 消息时间戳（毫秒，可选） */
+  at?: number;
 }
 
 export interface OpenAITool {
@@ -289,7 +293,11 @@ export class OpenAICompletionsLLM implements LLM {
   async chat(messages: ChatMessage[], opts: ChatOptions = {}): Promise<ChatResponse> {
     const body = this.buildBody(messages, opts, false);
     const res = await this.post(body, opts.signal);
-    const data = (await res.json()) as {
+    return this.parseChatJson(await res.json(), opts);
+  }
+
+  private parseChatJson(rawData: unknown, opts: ChatOptions = {}): ChatResponse {
+    const data = (rawData ?? {}) as {
       model?: string;
       choices?: {
         message?: {
@@ -334,8 +342,32 @@ export class OpenAICompletionsLLM implements LLM {
   ): Promise<ChatResponse> {
     const body = this.buildBody(messages, opts, true);
     const res = await this.post(body, opts.signal);
+    const ct = (res.headers.get("content-type") ?? "").toLowerCase();
+    if (!ct.includes("text/event-stream")) {
+      const rawText = await res.text();
+      if (!rawText.includes("data:")) {
+        const parsed = this.parseChatJson(JSON.parse(rawText || "{}"), opts);
+        if (parsed.content) onDelta(parsed.content);
+        return parsed;
+      }
+      // 若虽未标 text/event-stream 但内容仍是 data: SSE 行，继续按流解析
+      const fallbackBody = new ReadableStream<Uint8Array>({
+        start(ctrl) {
+          ctrl.enqueue(new TextEncoder().encode(rawText));
+          ctrl.close();
+        },
+      });
+      return this.consumeCompletionsSse(fallbackBody, opts, onDelta);
+    }
     if (!res.body) throw new Error("响应没有 body，无法流式读取");
+    return this.consumeCompletionsSse(res.body, opts, onDelta);
+  }
 
+  private async consumeCompletionsSse(
+    streamBody: ReadableStream<Uint8Array>,
+    opts: ChatOptions,
+    onDelta: (delta: string) => void,
+  ): Promise<ChatResponse> {
     let content = "";
     let reasoning = "";
     let usage: TokenUsage | undefined;
@@ -343,7 +375,7 @@ export class OpenAICompletionsLLM implements LLM {
     /** 按 index 累积 tool_calls 分片 */
     const pending = new Map<number, { id?: string; name?: string; args: string }>();
 
-    for await (const payload of readSseDataLines(res.body)) {
+    for await (const payload of readSseDataLines(streamBody)) {
       let json: {
         model?: string;
         choices?: {
@@ -643,8 +675,32 @@ export class OpenAIResponsesLLM implements LLM {
   ): Promise<ChatResponse> {
     const body = this.buildBody(messages, opts, true);
     const res = await this.post(body, opts.signal);
+    const ct = (res.headers.get("content-type") ?? "").toLowerCase();
+    if (!ct.includes("text/event-stream")) {
+      const rawText = await res.text();
+      if (!rawText.includes("data:")) {
+        const parsed = this.parseOutputPayload(JSON.parse(rawText || "{}"));
+        if (parsed.reasoning) opts.onReasoningDelta?.(parsed.reasoning);
+        if (parsed.content) onDelta(parsed.content);
+        return parsed;
+      }
+      const fallbackBody = new ReadableStream<Uint8Array>({
+        start(ctrl) {
+          ctrl.enqueue(new TextEncoder().encode(rawText));
+          ctrl.close();
+        },
+      });
+      return this.consumeResponsesSse(fallbackBody, opts, onDelta);
+    }
     if (!res.body) throw new Error("响应没有 body，无法流式读取");
+    return this.consumeResponsesSse(res.body, opts, onDelta);
+  }
 
+  private async consumeResponsesSse(
+    streamBody: ReadableStream<Uint8Array>,
+    opts: ChatOptions,
+    onDelta: (delta: string) => void,
+  ): Promise<ChatResponse> {
     let content = "";
     let reasoning = "";
     let usage: TokenUsage | undefined;
@@ -652,7 +708,7 @@ export class OpenAIResponsesLLM implements LLM {
     const calls = new Map<number, { id?: string; name?: string; args: string; finalized?: boolean }>();
     let completedFallback: ChatResponse | undefined;
 
-    for await (const payload of readSseDataLines(res.body)) {
+    for await (const payload of readSseDataLines(streamBody)) {
       let ev: Record<string, unknown>;
       try {
         ev = JSON.parse(payload) as Record<string, unknown>;

@@ -134,13 +134,24 @@ export interface CompactInfo {
 
 /** 任务状态变化通知（供 CLI/UI 呈现） */
 export type TaskListener = (task: Task) => void;
-export type ReplyListener = (event: { threadId: string; text: string; at: number }) => void;
+export type ReplyListener = (event: {
+  threadId: string;
+  text: string;
+  reasoning?: string;
+  at: number;
+}) => void;
 export type ActivityEvent =
   | {
       type: "thinking";
       threadId: string;
       busy: boolean;
       detail?: string;
+    }
+  | {
+      type: "stream_delta";
+      threadId: string;
+      content: string;
+      reasoning: string;
     }
   | {
       type: "thread_model";
@@ -151,6 +162,15 @@ export type ActivityEvent =
       type: "session_archived";
       threadId: string;
       archived: boolean;
+    }
+  | {
+      type: "session_renamed";
+      oldThreadId: string;
+      newThreadId: string;
+    }
+  | {
+      type: "session_deleted";
+      threadId: string;
     };
 export type ActivityListener = (event: ActivityEvent) => void;
 
@@ -266,6 +286,7 @@ export class Router {
   private activityListeners = new Set<ActivityListener>();
   private thinkingThreads = new Set<string>();
   private thinkingDetails = new Map<string, string>();
+  private streamingDrafts = new Map<string, { content: string; reasoning: string }>();
   /** 每个前端会话的完整对话记录（兼顾 llm 常驻回复与 Worker 任务结果，供桌面/移动端切换查看） */
   private transcripts = new Map<string, ChatMessage[]>();
   private groups = new Map<string, TaskGroup>();
@@ -531,10 +552,24 @@ export class Router {
     } else {
       this.thinkingThreads.delete(threadId);
       this.thinkingDetails.delete(threadId);
+      this.streamingDrafts.delete(threadId);
     }
     for (const fn of this.activityListeners) {
       fn({ type: "thinking", threadId, busy, detail });
     }
+  }
+
+  private emitStreamDelta(threadId: string, content: string, reasoning: string): void {
+    if (!threadId || threadId === "router") return;
+    this.streamingDrafts.set(threadId, { content, reasoning });
+    for (const fn of this.activityListeners) {
+      fn({ type: "stream_delta", threadId, content, reasoning });
+    }
+  }
+
+  /** 获取指定会话正在流式吐字中的实时草稿与思考流（供 /sync 轮询与切页恢复） */
+  getThreadStreaming(threadId: string): { content: string; reasoning: string } | null {
+    return this.streamingDrafts.get(threadId) ?? null;
   }
 
   /** 指定会话当前是否有尚在处理中的推理或后台任务 */
@@ -569,10 +604,16 @@ export class Router {
     return this.thinkingDetails.get(threadId) ?? "正在思考…";
   }
 
-  private emitReply(threadId: string, text: string): void {
+  private emitReply(threadId: string, text: string, reasoning?: string): void {
     const at = Date.now();
-    this.appendTranscript(threadId, { role: "assistant", content: text });
-    for (const fn of this.replyListeners) fn({ threadId, text, at });
+    this.streamingDrafts.delete(threadId);
+    this.appendTranscript(threadId, {
+      role: "assistant",
+      content: text,
+      ...(reasoning ? { reasoning } : {}),
+      at,
+    });
+    for (const fn of this.replyListeners) fn({ threadId, text, reasoning, at });
   }
 
   private transcriptKey(threadId: string): string {
@@ -630,6 +671,89 @@ export class Router {
       });
     }
     return [...map.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+
+  /** 重命名会话（同步迁移聊天记录、Worker 历史、模型绑定与归档标记） */
+  renameSession(
+    oldThreadId: string,
+    newThreadId: string,
+  ): { ok: true } | { ok: false; error: string } {
+    const from = oldThreadId.trim();
+    const to = newThreadId.trim().replace(/^#+\s*/, "");
+    if (!from || from === "default" || from === "router") {
+      return { ok: false, error: "默认主会话不能重命名" };
+    }
+    if (!to || to === "router" || to.startsWith("th_") || to.startsWith("ui__")) {
+      return { ok: false, error: "新会话名称不合法" };
+    }
+    if (from === to) return { ok: true };
+    const existing = this.listSessionSummaries().some((s) => s.threadId === to);
+    if (existing || this.transcripts.has(to)) {
+      return { ok: false, error: `会话 #${to} 已存在` };
+    }
+
+    const uiMsgs = this.loadTranscript(from);
+    this.transcripts.delete(from);
+    this.transcripts.set(to, uiMsgs);
+    this.sessions?.save(this.transcriptKey(to), uiMsgs);
+    this.sessions?.remove(this.transcriptKey(from));
+
+    const workerHist = this.historyFor(from);
+    if (workerHist.length > 0) {
+      this.histories.set(to, workerHist);
+      this.sessions?.save(to, workerHist);
+    }
+    this.histories.delete(from);
+    this.sessions?.remove(from);
+
+    const boundModel = this.threadModels.get(from);
+    if (boundModel) {
+      this.threadModels.delete(from);
+      this.threadModels.set(to, boundModel);
+      this.saveThreadModelsToDisk();
+    }
+    if (this.archivedThreads.has(from)) {
+      this.archivedThreads.delete(from);
+      this.archivedThreads.add(to);
+      this.saveArchivedSessionsToDisk();
+    }
+    for (const t of this.tasks.values()) {
+      if (t.threadId === from) t.threadId = to;
+      if (t.originThreadId === from) t.originThreadId = to;
+    }
+    for (const fn of this.activityListeners) {
+      fn({ type: "session_renamed", oldThreadId: from, newThreadId: to });
+    }
+    return { ok: true };
+  }
+
+  /** 彻底删除会话（中止该会话在跑任务并物理清除磁盘聊天记录） */
+  deleteSession(threadId: string): { ok: true } | { ok: false; error: string } {
+    const clean = threadId.trim();
+    if (!clean || clean === "default" || clean === "router") {
+      return { ok: false, error: "默认主会话不能删除" };
+    }
+    for (const t of this.tasks.values()) {
+      if (
+        (t.threadId === clean || t.originThreadId === clean) &&
+        (t.status === "running" || t.status === "queued")
+      ) {
+        this.abortTask(t.id, "会话已删除");
+      }
+    }
+    this.transcripts.delete(clean);
+    this.histories.delete(clean);
+    this.sessions?.remove(this.transcriptKey(clean));
+    this.sessions?.remove(clean);
+    if (this.threadModels.delete(clean)) this.saveThreadModelsToDisk();
+    if (this.archivedThreads.delete(clean)) this.saveArchivedSessionsToDisk();
+    this.thinkingThreads.delete(clean);
+    this.thinkingDetails.delete(clean);
+    this.streamingDrafts.delete(clean);
+    for (const fn of this.activityListeners) {
+      fn({ type: "session_deleted", threadId: clean });
+    }
+    return { ok: true };
   }
 
   /** 供客户端拉取指定会话的完整展示消息 */
@@ -1074,7 +1198,10 @@ export class Router {
             scope: threadId ? this.scopeFor(threadId) : undefined,
           });
         },
-        reply: (text, threadId) => {
+        onStream: ({ threadId, content, reasoning }) => {
+          this.emitStreamDelta(threadId, content, reasoning);
+        },
+        reply: (text, threadId, reasoning) => {
           const targetThread = threadId ?? "default";
           // 自己说的话也进账本：别人回它的时候，"回复了谁"才指得回来
           const id = `agent_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
@@ -1086,7 +1213,7 @@ export class Router {
             at: Date.now(),
             outgoing: true,
           });
-          this.emitReply(targetThread, text);
+          this.emitReply(targetThread, text, reasoning);
           this.onReply?.(text, this.lastTurnInfo ?? { batch: 1, steps: 0, dispatched: [], replied: true });
         },
         inbox: this.inbox,

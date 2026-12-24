@@ -53,7 +53,9 @@ export interface RouterSessionDeps {
   steer(taskId: string, note: string): boolean;
   cancel(taskId: string): boolean;
   /** 对用户说话 */
-  reply(text: string, threadId?: string): void;
+  reply(text: string, threadId?: string, reasoning?: string): void;
+  /** 逐字流式增量与思考流回调（供双端实时展示吐字与折叠思考框） */
+  onStream?: (event: { threadId: string; content: string; reasoning: string }) => void;
   /** 消息账本：read_message 沿引用链翻历史用 */
   inbox?: import("./inbox.js").Inbox;
   /** 草稿区：投机执行的结果在这里等一个决定 */
@@ -554,7 +556,11 @@ export class RouterSession {
       // 有话说就说，调度轮里也可以先安抚一句
       if (response.content?.trim()) {
         const cleanReply = response.content.trim();
-        this.deps.reply(cleanReply, this.batchThreadIds[0]);
+        this.deps.reply(
+          cleanReply,
+          this.batchThreadIds[0],
+          response.reasoning?.trim() || undefined,
+        );
         spoken.push(cleanReply);
         replied = true;
       }
@@ -773,7 +779,53 @@ export class RouterSession {
       hasImages && this.deps.visionLlm && !bound
         ? this.deps.visionLlm
         : (bound ?? this.deps.llm);
-    const opts: ChatOptions = { tools: this.tools };
+    const targetTh = threadId ?? "default";
+    let liveContent = "";
+    let liveReasoning = "";
+    let lastEmit = 0;
+    let flushTimer: ReturnType<typeof setTimeout> | null = null;
+    const emitDraft = (force = false) => {
+      if (!this.deps.onStream) return;
+      if (flushTimer) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+      const now = Date.now();
+      if (!force && now - lastEmit < 35) {
+        flushTimer = setTimeout(() => emitDraft(true), 35);
+        flushTimer.unref?.();
+        return;
+      }
+      lastEmit = now;
+      this.deps.onStream({
+        threadId: targetTh,
+        content: liveContent,
+        reasoning: liveReasoning,
+      });
+    };
+
+    const opts: ChatOptions = {
+      tools: this.tools,
+      onReasoningDelta: this.deps.onStream
+        ? (delta) => {
+            liveReasoning += delta;
+            emitDraft(false);
+          }
+        : undefined,
+    };
+    // 当底层模型实现了 streamChat 且上层订阅了流式回调时，优先走流式对话以实现双端逐字吐字
+    if (llm.streamChat && this.deps.onStream) {
+      try {
+        const res = await llm.streamChat(messages, opts, (delta) => {
+          liveContent += delta;
+          emitDraft(false);
+        });
+        if (liveContent || liveReasoning) emitDraft(true);
+        return res;
+      } finally {
+        if (flushTimer) clearTimeout(flushTimer);
+      }
+    }
     if (llm.chat) return llm.chat(messages, opts);
     if (llm.streamChat) return llm.streamChat(messages, opts, () => {});
     const content = llm.stream

@@ -197,6 +197,7 @@ export async function runServe(argv: string[]): Promise<void> {
     token,
     approvals,
     tunnel,
+    stateDir,
     defaultThread: "default",
     runOptions: {
       registry: toolRegistry,

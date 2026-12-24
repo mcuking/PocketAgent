@@ -284,6 +284,47 @@ P0–P7 把「可靠的并发异步运行时内核」立住了，但此时的 Ag
 
 **状态：已完成**。`src/approvals.ts` 实现异步审批中心 `ApprovalBroker`（挂起 `ask` 工具并经 SSE 推送授权卡片，支持双端回填 `allow`/`always`/`deny`，超时安全拒绝）；`src/macos-tools.ts` 提供 macOS 原生系统日历与提醒事项安全桥接工具；`src/web-ui.ts` 与 `src/server.ts` 补齐响应式双端共享界面、多模态截图/拍照上传自动切 `vision` 模型、会话历史同步（`/sessions`）及任务实时操控（`/tasks/:id/steer`、`/cancel`）；`apps/macos` 基于原生 Swift（AppKit + WKWebView + Carbon `⌥Space` 全局热键 + 系统通知 + 守护进程托管）产出轻量独立应用 `PocketAgent.app` 并修复非 TTY 后台守护 stdin 秒退问题；`apps/android` 提供原生 Kotlin 客户端工程（相册/拍照上传、原生通知通道、局域网/Tailscale 连接配置）。`test/client-p12.test.ts` 与本机 `/Applications/PocketAgent.app` 实装冒烟验收全部通过。
 
-## 六、验收基线
+---
+
+### P13 双端逐字流式吐字、深度思考折叠与完整会话管理（对应「连续性」与「可解释性」）
+
+解决的问题：消除长回答生成期间的白屏等待焦虑，透出推理模型的思考脉络，并补齐多会话日常整理闭环。
+
+- **双通道实时流式输出（`SSE stream_delta` + `GET /sync` 流式草稿）**：
+  - `RouterSession` 优先启用 `streamChat` 与 `onReasoningDelta`（35ms 帧合并防抖），同时通过 SSE 零延迟推送与 `/sync` 450ms 轮询兜底（兼容 Cloudflare 临时隧道缓冲 SSE 的移动场景）；
+  - **推理思考折叠框（`💭 深度思考过程`）**：思考阶段自动展开实时滚动推理流，正文吐字后自动收起为精炼折叠栏，且将 `reasoning` 随会话 JSON 持久化落盘，刷新或跨端切换仍可随时展开查阅。
+- **完整会话生命周期管理（新建 / 重命名 / 归档与恢复 / 彻底删除）**：
+  - 支持一键归档闲置会话（`~/.pocketagent/archived-sessions.json` 落盘，底部可折叠归档抽屉，发新消息自动恢复）；
+  - 支持会话重命名（`POST /sessions/:thread/rename`，自动迁移聊天记录、模型绑定与归档状态）与带二次确认的物理删除（`DELETE /sessions/:thread`），全操作双端实时同步。
+
+**状态：已完成**。由 `src/router-session.ts`、`src/router.ts`、`src/server.ts`、`src/web-ui.ts` 落地，`test/client-p12.test.ts` 与真机浏览器端到端验收全部通过。
+
+---
+
+### P14 界面可视化模型提供商与个人 API Key 热配置中心（对应「零摩擦迁移」）
+
+解决的问题：切换大模型厂商或更换个人 API Key 时无需手改 JSON / `.env` 或重启服务，界面内一键完成配置、探活与热切换。
+
+- **安全分离开箱配置（`GET/POST/DELETE /providers`、`POST /providers/test`）**：
+  - 内置 **DeepSeek 官方、Anthropic Claude、OpenAI、硅基流动、本地 Ollama** 五大常用厂商一键预设模板；
+  - **密钥物理隔离**：前端输入的 API Key 以 `0600` 权限独立写入 `~/.pocketagent/.env` 并热注入内存，`~/.pocketagent/config.json` 仅保存 `apiKeyEnv` 变量名引用（零明文密钥），查询接口仅回显脱敏掩码（如 `sk-••••8899`）；
+  - 支持保存前点击「⚡ 测试连通性」实测延迟与响应，并支持勾选一键绑定 `smart` / `fast` / `reasoning` 主力槽位立即热生效。
+
+**状态：已完成**。由 `src/config.ts`、`src/models.ts`、`src/server.ts`、`src/web-ui.ts` 落地，`test/client-p12.test.ts` 覆盖脱敏与热生效单测。
+
+---
+
+## 六、后续待办与演进清单（TODO Backlog）
+
+以下功能已梳理入库，按后续迭代优先级排列：
+
+- [ ] **双端语音输入与播报**：接入移动端/桌面端按住说话（Web Speech / Whisper API）直投指令与早报语音播报；
+- [ ] **真实神经网络 Embedding 接入与一键重索引**：在 `ModelHub` 增加可选 `embedding` 槽位（如 `bge-m3` / `text-embedding-3-small` / Ollama Embedding），支持对 `memory.db` 一键重算语义向量，补齐零字面重合的深层语义召回；
+- [ ] **本地知识库（Vault）支持 PDF / Word / Excel 解析**：扩展 `src/vaults.ts` 支持解析个人目录中的 PDF、`.docx`、`.xlsx`/`.csv` 文档；
+- [ ] **可视化挂载知识库目录与 MCP 服务开关**：在设置页进一步支持免改 JSON 增删本地笔记库目录与外部 MCP Server；
+- [ ] **原生系统级增强**：macOS 端菜单栏一键开关开机自启（`LaunchAgent`）与 Spotlight 式极简悬浮输入条；Android 端锁屏后台提醒保活与系统「分享到 PocketAgent」面板；
+- [ ] **7×24h 云端常驻与端云节点分离**：支持配置 Cloudflare 固定域名 `TUNNEL_TOKEN`、一键 Docker Compose 云端常驻部署 + Mac 开机自动作为本地执行节点接入（彻底解决合盖休眠断联）。
+
+## 七、验收基线
 
 每期合并前必须：`pnpm typecheck` 通过、`pnpm test` 全绿、真实环境手工走一遍对应验收场景、README 与本文档状态同步更新。调度相关的改动另跑 `node scripts/batch-probe.mjs`，三个场景必须全绿（单会话不重叠且按序、并发峰值等于 Worker 数、突发零丢弃）；网关、记忆与客户端 API 改动须补齐离线可跑的契约单测（Mock Gateway / 内存或临时 SQLite），保证无外网 key 时测试套件依然 100% 可复现。

@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   ApprovalBroker,
+  FileSessionStore,
   InMemoryLongTerm,
   InMemoryWorking,
   ModelHub,
@@ -613,5 +614,202 @@ describe("P12 异步远程审批（ApprovalBroker）与双端共享 Client API",
       body: JSON.stringify({ text: "继续聊这个话题", thread: "topic-911" }),
     });
     expect(router.isSessionArchived("topic-911")).toBe(false);
+  });
+
+  it("P13：双端实时增量流式吐字与 reasoning 深度思考过程流转、归零及落盘", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-stream-"));
+    cleanups.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+    const sessions = new FileSessionStore(path.join(tmpDir, "sessions"));
+
+    let releaseStream!: () => void;
+    const streamGate = new Promise<void>((r) => {
+      releaseStream = r;
+    });
+
+    const streamingLlm: LLM = {
+      async complete() {
+        return "ok";
+      },
+      async streamChat(_messages, opts, onDelta) {
+        opts.onReasoningDelta?.("第一步：分析需求；");
+        opts.onReasoningDelta?.("第二步：核对边界。");
+        onDelta("这是前半句，");
+        await streamGate;
+        onDelta("这是后半句！");
+        return {
+          content: "这是前半句，这是后半句！",
+          reasoning: "第一步：分析需求；第二步：核对边界。",
+          toolCalls: [],
+        };
+      },
+    };
+
+    const router = new Router({
+      llm: streamingLlm,
+      longTerm: new InMemoryLongTerm(),
+      working: new InMemoryWorking(),
+      workers: [new ReActWorker("w1")],
+      sessions,
+      mode: "llm",
+    });
+    const srv = await startServer({ router, port: 0 });
+    cleanups.push(() => srv.close());
+
+    await fetch(`${srv.url}/ingest`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text: "流式推演一下", thread: "stream-room" }),
+    });
+
+    // 等待吐出前半句并挂在 streamGate
+    await new Promise((r) => setTimeout(r, 60));
+    const midSync = (await (await fetch(`${srv.url}/sync?thread=stream-room`)).json()) as {
+      busy: boolean;
+      streaming: { content: string; reasoning: string } | null;
+    };
+    expect(midSync.busy).toBe(true);
+    expect(midSync.streaming?.reasoning).toContain("第一步：分析需求");
+    expect(midSync.streaming?.content).toBe("这是前半句，");
+
+    // 放行流式收尾
+    releaseStream();
+    const until = Date.now() + 3000;
+    while (router.isBusy() && Date.now() < until) await new Promise((r) => setTimeout(r, 15));
+
+    const endSync = (await (await fetch(`${srv.url}/sync?thread=stream-room`)).json()) as {
+      busy: boolean;
+      streaming: unknown;
+      messages: ChatMessage[];
+    };
+    expect(endSync.busy).toBe(false);
+    expect(endSync.streaming).toBeNull();
+    expect(endSync.messages.at(-1)?.content).toBe("这是前半句，这是后半句！");
+    expect(endSync.messages.at(-1)?.reasoning).toBe("第一步：分析需求；第二步：核对边界。");
+
+    // 验证落盘后重新加载仍保留 reasoning 思考过程
+    const diskMsgs = sessions.load("ui__stream-room");
+    expect(diskMsgs.at(-1)?.reasoning).toBe("第一步：分析需求；第二步：核对边界。");
+  });
+
+  it("P13：支持会话重命名（迁移消息/绑定模型/归档态）与彻底物理删除", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-rename-del-"));
+    cleanups.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+    const sessions = new FileSessionStore(path.join(tmpDir, "sessions"));
+
+    const llm: LLM = {
+      async complete() {
+        return "ok";
+      },
+      async chat() {
+        return { content: "回答内容", toolCalls: [] };
+      },
+    };
+    const router = new Router({
+      llm,
+      longTerm: new InMemoryLongTerm(),
+      working: new InMemoryWorking(),
+      workers: [new ReActWorker("w1")],
+      sessions,
+      threadModelsFile: path.join(tmpDir, "thread-models.json"),
+      archivedSessionsFile: path.join(tmpDir, "archived.json"),
+      mode: "llm",
+    });
+    const srv = await startServer({ router, port: 0 });
+    cleanups.push(() => srv.close());
+
+    await fetch(`${srv.url}/ingest`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text: "记一件事", thread: "old-name" }),
+    });
+    const until = Date.now() + 2000;
+    while (router.isBusy() && Date.now() < until) await new Promise((r) => setTimeout(r, 15));
+
+    router.setThreadModel("old-name", "reasoning");
+    router.setSessionArchived("old-name", true);
+
+    // 1. 重命名 old-name -> new-name
+    const renRes = await fetch(`${srv.url}/sessions/old-name/rename`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ newThreadId: "new-name" }),
+    });
+    expect(renRes.status).toBe(200);
+    expect(router.getConversation("new-name")).toHaveLength(2);
+    expect(router.getThreadModel("new-name")).toBe("reasoning");
+    expect(router.isSessionArchived("new-name")).toBe(true);
+    expect(fs.existsSync(path.join(tmpDir, "sessions", "ui__old-name.json"))).toBe(false);
+    expect(fs.existsSync(path.join(tmpDir, "sessions", "ui__new-name.json"))).toBe(true);
+
+    // 2. 彻底删除 new-name（且校验 default 不可删）
+    const forbidDel = await fetch(`${srv.url}/sessions/default`, { method: "DELETE" });
+    expect(forbidDel.status).toBe(400);
+
+    const delRes = await fetch(`${srv.url}/sessions/new-name`, { method: "DELETE" });
+    expect(delRes.status).toBe(200);
+    expect(fs.existsSync(path.join(tmpDir, "sessions", "ui__new-name.json"))).toBe(false);
+    expect(router.getThreadModel("new-name")).toBeUndefined();
+    expect(router.isSessionArchived("new-name")).toBe(false);
+  });
+
+  it("P14：可视化配置提供商与 API Key：密钥写入 0600 .env、config.json 零明文、接口脱敏回显且立即热生效", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-providers-"));
+    cleanups.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+    const isolatedEnv: NodeJS.ProcessEnv = {};
+    const hub = new ModelHub({ env: isolatedEnv });
+    const router = new Router({
+      llm: hub.forRole("smart"),
+      modelHub: hub,
+      longTerm: new InMemoryLongTerm(),
+      working: new InMemoryWorking(),
+      workers: [new ReActWorker("w1")],
+      mode: "llm",
+    });
+    const srv = await startServer({ router, port: 0, stateDir: tmpDir });
+    cleanups.push(() => srv.close());
+
+    // 1. 新增个人 DeepSeek 提供商与 API Key
+    const saveRes = await fetch(`${srv.url}/providers`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        name: "deepseek",
+        protocol: "openai-completions",
+        baseUrl: "https://api.deepseek.com/v1",
+        apiKeyEnv: "DEEPSEEK_API_KEY",
+        apiKey: "sk-personal-secret-8899",
+        models: ["deepseek-chat", "deepseek-reasoner"],
+        setDefault: true,
+        applyToRoles: true,
+      }),
+    });
+    expect(saveRes.status).toBe(200);
+
+    // 2. GET /providers 只回显掩码，绝不暴露完整密钥
+    const listData = (await (await fetch(`${srv.url}/providers`)).json()) as {
+      defaultProvider: string;
+      providers: { name: string; hasKey: boolean; maskedKey: string; apiKeyEnv: string }[];
+      roles: Record<string, string[]>;
+    };
+    expect(listData.defaultProvider).toBe("deepseek");
+    expect(listData.providers[0].hasKey).toBe(true);
+    expect(listData.providers[0].maskedKey).toBe("sk-••••8899");
+    expect(listData.providers[0].maskedKey).not.toContain("personal-secret");
+    expect(listData.roles.smart).toEqual(["deepseek/deepseek-chat"]);
+    expect(listData.roles.reasoning).toEqual(["deepseek/deepseek-reasoner"]);
+
+    // 3. 核验磁盘：config.json 零明文密钥，密钥仅存于 .env
+    const cfgText = fs.readFileSync(path.join(tmpDir, "config.json"), "utf8");
+    expect(cfgText).not.toContain("sk-personal-secret-8899");
+    expect(cfgText).toContain("DEEPSEEK_API_KEY");
+
+    const envText = fs.readFileSync(path.join(tmpDir, ".env"), "utf8");
+    expect(envText).toContain("DEEPSEEK_API_KEY=sk-personal-secret-8899");
+
+    // 4. 删除提供商
+    const delRes = await fetch(`${srv.url}/providers/deepseek`, { method: "DELETE" });
+    expect(delRes.status).toBe(200);
+    expect(hub.listProviders()).toHaveLength(0);
   });
 });
