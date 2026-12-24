@@ -67,6 +67,10 @@ export class PermissionManager {
     this.approval = handler;
   }
 
+  setPolicy(tool: string, action: PermissionAction): void {
+    this.policies[tool] = action;
+  }
+
   /** 本会话已放行的工具，供 CLI 展示 */
   listSessionAllowed(): string[] {
     return [...this.sessionAllow];

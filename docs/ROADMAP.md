@@ -314,14 +314,32 @@ P0–P7 把「可靠的并发异步运行时内核」立住了，但此时的 Ag
 
 ---
 
+### P15–P17 可视化知识库/MCP 管理、零依赖 Office/PDF 文档解析与语音/导出增强
+
+解决的问题：彻底消除手动编辑 `config.json` 的配置门槛，打通本地非纯文本资料（简历、账单表、PDF 手册）直读检索，并补齐随身单手语音输入、朗读与会话导出。
+
+- **P15 可视化知识库挂载与 MCP 服务热插拔**（`GET/POST/DELETE /vaults`、`GET/POST/DELETE /mcp`）：
+  - 设置页新增「📂 本地知识库挂载」与「🔌 MCP 外部工具服务管理」卡片，在线挂载/解绑本地目录（支持 `readonly`/`readwrite`）与接入/启停 `stdio` 或 `Streamable HTTP` MCP 服务，动态同步 `ToolRegistry` 与 `PermissionManager` 并持久化落盘。
+- **P16 零外部依赖 Office / PDF 文档提取引擎**（`src/doc-reader.ts`）：
+  - 基于内置 `node:zlib` 纯 TS 解析 ZIP 中央目录提取 Word (`.docx`) 段落与表格、Excel (`.xlsx`) 多工作表 Markdown 表格、PowerPoint (`.pptx`) 幻灯片正文；
+  - PDF (`.pdf`) 双引擎提取：macOS 优先走系统原生 `Quartz.PDFDocument` 完美还原中英文字体，跨平台自动回退纯 TS `FlateDecode` + `ToUnicode` CMap 流解析，并内置 `(mtimeMs, size)` LRU 缓存供 `vault_search`、`vault_read` 与 `read_file` 共用。
+- **P17 双端语音输入、语音朗读与会话 Markdown 导出**：
+  - 输入框新增 `🎤` 语音转文字（Web Speech API + Android 原生 `RecognizerIntent` 双桥接）；
+  - 早晚简报与助理消息气泡新增 `🔊 朗读`（Web `speechSynthesis` + Android 原生 `TextToSpeech`）；
+  - 顶栏新增 `📥` 一键将会话（含折叠思考过程）导出为标准 `.md` 文件（`GET /sessions/:thread/export` + Android 系统分享面板桥接）。
+
+**状态：已完成**。`test/tier1-p15-p17.test.ts` 与真机浏览器端到端验收全部通过。
+
+---
+
 ## 六、后续待办与演进清单（TODO Backlog）
 
 以下功能已梳理入库，按后续迭代优先级排列：
 
-- [ ] **双端语音输入与播报**：接入移动端/桌面端按住说话（Web Speech / Whisper API）直投指令与早报语音播报；
+- [x] **双端语音输入、朗读与会话导出**（已于 P17 完成）；
+- [x] **本地知识库（Vault）支持 PDF / Word / Excel / PPT 解析**（已于 P16 完成）；
+- [x] **可视化挂载知识库目录与 MCP 服务开关**（已于 P15 完成）；
 - [ ] **真实神经网络 Embedding 接入与一键重索引**：在 `ModelHub` 增加可选 `embedding` 槽位（如 `bge-m3` / `text-embedding-3-small` / Ollama Embedding），支持对 `memory.db` 一键重算语义向量，补齐零字面重合的深层语义召回；
-- [ ] **本地知识库（Vault）支持 PDF / Word / Excel 解析**：扩展 `src/vaults.ts` 支持解析个人目录中的 PDF、`.docx`、`.xlsx`/`.csv` 文档；
-- [ ] **可视化挂载知识库目录与 MCP 服务开关**：在设置页进一步支持免改 JSON 增删本地笔记库目录与外部 MCP Server；
 - [ ] **原生系统级增强**：macOS 端菜单栏一键开关开机自启（`LaunchAgent`）与 Spotlight 式极简悬浮输入条；Android 端锁屏后台提醒保活与系统「分享到 PocketAgent」面板；
 - [ ] **7×24h 云端常驻与端云节点分离**：支持配置 Cloudflare 固定域名 `TUNNEL_TOKEN`、一键 Docker Compose 云端常驻部署 + Mac 开机自动作为本地执行节点接入（彻底解决合盖休眠断联）。
 

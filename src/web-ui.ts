@@ -144,6 +144,10 @@ export function renderCompanionHtml(): string {
     white-space: nowrap; flex-shrink: 0;
   }
   .icon-btn:hover { border-color: var(--accent); color: var(--accent); }
+  .icon-btn.recording {
+    background: rgba(239, 68, 68, 0.16); border-color: var(--danger); color: var(--danger);
+    animation: pulse 1.1s infinite ease-in-out;
+  }
   .thread-list { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 3px; }
   .thread-row {
     display: flex; align-items: center; gap: 4px; border-radius: 9px; padding-right: 4px;
@@ -346,6 +350,11 @@ export function renderCompanionHtml(): string {
   .bubble ul, .bubble ol { margin: 4px 0 8px; padding-left: 19px; }
   .bubble a { color: var(--accent); word-break: break-all; }
   .msg-meta { font-size: 11px; color: var(--muted); padding: 0 4px; }
+  .meta-btn {
+    border: none; background: transparent; color: var(--muted); cursor: pointer;
+    font-size: 11px; padding: 0 4px; margin-left: 4px;
+  }
+  .meta-btn:hover { color: var(--accent); }
   .msg-imgs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 4px; max-width: 100%; }
   .msg-imgs img { max-height: 140px; max-width: 100%; border-radius: 10px; border: 1px solid var(--border); }
 
@@ -596,6 +605,7 @@ export function renderCompanionHtml(): string {
         </span>
       </div>
       <div class="topbar-right" id="topbarChatControls">
+        <button class="icon-btn" onclick="exportSessionMarkdownUI()" title="导出当前会话为 Markdown 文档">📥</button>
         <div class="model-dropdown" id="modelDropdown">
           <button class="pill-btn" id="modelPillBtn" onclick="toggleModelMenu(event)" title="切换当前会话模型">
             <span id="modelPillLabel">✨ 默认</span>
@@ -616,6 +626,7 @@ export function renderCompanionHtml(): string {
         <div class="composer">
           <input type="file" id="imgInput" accept="image/*" multiple style="display:none" onchange="handleFiles(this.files)" />
           <button class="icon-btn" onclick="document.getElementById('imgInput').click()" title="上传截图或拍照识图">📷</button>
+          <button class="icon-btn" id="voiceBtn" onclick="toggleVoiceInput()" title="语音输入转文字">🎤</button>
           <textarea id="chatInput" rows="1" placeholder="输入问题或交代事务…"></textarea>
           <button class="btn primary" id="sendBtn" onclick="sendMessage()">发送</button>
         </div>
@@ -632,6 +643,7 @@ export function renderCompanionHtml(): string {
               <div style="display:flex;gap:6px;flex-wrap:wrap">
                 <button class="btn primary" onclick="loadBriefing('morning')">生成早报</button>
                 <button class="btn" onclick="loadBriefing('evening')">晚间复盘</button>
+                <button class="btn" id="speakBriefBtn" onclick="toggleSpeakBriefing()" style="display:none">🔊 朗读</button>
               </div>
             </div>
             <div id="briefingBox" style="font-size:13.5px;line-height:1.65;color:var(--muted)">
@@ -794,6 +806,61 @@ export function renderCompanionHtml(): string {
               <div id="provTestStatus" style="font-size:12px;margin-top:6px"></div>
             </div>
             <div id="providersListBox">加载中…</div>
+          </div>
+
+          <div class="card full">
+            <div class="card-head">
+              <h3 class="card-title">📂 本地知识库挂载（支持 .md / Word / Excel / PPT / PDF）</h3>
+              <button class="btn primary" onclick="toggleVaultForm()">+ 挂载目录</button>
+            </div>
+            <div id="vaultFormWrap" style="display:none;margin-bottom:14px;padding:13px;border-radius:12px;border:1px solid var(--border);background:var(--panel-subtle)">
+              <div class="row">
+                <input class="input" id="vaultName" placeholder="短名（如 notes / interview）" />
+                <select class="select-sm" id="vaultMode">
+                  <option value="readonly">🔒 只读安全模式 (readonly)</option>
+                  <option value="readwrite">✏️ 允许助理写入归档 (readwrite)</option>
+                </select>
+              </div>
+              <div class="row">
+                <input class="input" id="vaultPath" placeholder="本地文件夹路径（支持 ~/Documents/Obsidian 等）" />
+              </div>
+              <div class="row" style="margin-bottom:0">
+                <input class="input" id="vaultDesc" placeholder="用途说明（可选，如：个人面试笔记与简历库）" />
+                <button class="btn primary" onclick="saveVaultUI()">保存挂载</button>
+              </div>
+            </div>
+            <div id="vaultsListBox">加载中…</div>
+          </div>
+
+          <div class="card full">
+            <div class="card-head">
+              <h3 class="card-title">🔌 MCP 外部工具服务管理</h3>
+              <button class="btn primary" onclick="toggleMcpForm()">+ 添加 MCP</button>
+            </div>
+            <div id="mcpFormWrap" style="display:none;margin-bottom:14px;padding:13px;border-radius:12px;border:1px solid var(--border);background:var(--panel-subtle)">
+              <div class="row">
+                <input class="input" id="mcpName" placeholder="服务名（如 github / filesystem）" />
+                <select class="select-sm" id="mcpTransport" onchange="onChangeMcpTransport()">
+                  <option value="stdio">本地命令 (stdio)</option>
+                  <option value="http">远端地址 (Streamable HTTP)</option>
+                </select>
+                <select class="select-sm" id="mcpTrust">
+                  <option value="ask">🔒 每次询问授权 (ask)</option>
+                  <option value="allow">✅ 自动放行 (allow)</option>
+                </select>
+              </div>
+              <div class="row" id="mcpStdioRow">
+                <input class="input" id="mcpCommand" placeholder="启动命令（如 npx）" style="flex:0 1 130px" />
+                <input class="input" id="mcpArgs" placeholder="参数（空格分隔，如 -y @modelcontextprotocol/server-memory）" />
+              </div>
+              <div class="row" id="mcpHttpRow" style="display:none">
+                <input class="input" id="mcpUrl" placeholder="HTTP MCP 地址（如 http://127.0.0.1:8080/mcp）" />
+              </div>
+              <div class="row" style="justify-content:flex-end;margin-bottom:0">
+                <button class="btn primary" onclick="saveMcpUI()">连接并保存</button>
+              </div>
+            </div>
+            <div id="mcpListBox">加载中…</div>
           </div>
 
           <div class="card">
@@ -1100,7 +1167,14 @@ function switchView(v) {
   updateTopbarByView();
   if (v === 'butler') refreshButlerData();
   if (v === 'persona') loadMemoriesUI();
-  if (v === 'settings') { refreshConnInfoUI(); refreshProvidersUI(); refreshModelsUI(false); refreshUsageUI(); }
+  if (v === 'settings') {
+    refreshConnInfoUI();
+    refreshProvidersUI();
+    refreshVaultsUI();
+    refreshMcpUI();
+    refreshModelsUI(false);
+    refreshUsageUI();
+  }
 }
 
 function renderThreads() {
@@ -1345,7 +1419,7 @@ function renderMessages() {
       '</div></div>';
     return;
   }
-  let html = list.map((m) => {
+  let html = list.map((m, idx) => {
     const role = m.role === 'user' ? 'user' : 'assistant';
     const imgs = (m.images || []).map((im) => {
       const src = im.url || ('data:' + (im.mediaType || 'image/png') + ';base64,' + im.base64);
@@ -1354,6 +1428,9 @@ function renderMessages() {
     const metaText = m.sending
       ? '发送中…'
       : (m.at ? new Date(m.at).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false }) : '');
+    const speakBtn = role === 'assistant' && m.content
+      ? '<button class="meta-btn" onclick="speakMessageAt(' + idx + ')" title="语音朗读此条回复">🔊 朗读</button>'
+      : '';
     const thinkHtml = m.reasoning
       ? '<details class="think-box">' +
           '<summary>💭 深度思考过程（' + m.reasoning.length + ' 字 · 点击展开）</summary>' +
@@ -1363,7 +1440,7 @@ function renderMessages() {
     return '<div class="msg ' + role + '">' +
       (imgs ? '<div class="msg-imgs">' + imgs + '</div>' : '') +
       '<div class="bubble">' + thinkHtml + renderMarkdown(m.content || '') + '</div>' +
-      (metaText ? '<div class="msg-meta">' + escapeHtml(metaText) + '</div>' : '') +
+      ((metaText || speakBtn) ? '<div class="msg-meta">' + escapeHtml(metaText) + speakBtn + '</div>' : '') +
       '</div>';
   }).join('');
 
@@ -1624,12 +1701,16 @@ async function cancelTaskUI(id) {
 }
 
 /* Butler View */
+let lastBriefingPlainText = '';
 async function loadBriefing(kind) {
   const box = document.getElementById('briefingBox');
+  const speakBtn = document.getElementById('speakBriefBtn');
   box.innerHTML = '正在生成…';
   try {
     const res = await api('/briefing?kind=' + kind + '&polish=1');
+    lastBriefingPlainText = stripMarkdownForSpeech(res.briefing.body || '');
     box.innerHTML = renderMarkdown(res.briefing.body);
+    if (speakBtn) speakBtn.style.display = lastBriefingPlainText ? 'inline-block' : 'none';
   } catch (e) {
     box.textContent = '生成失败：' + e.message;
   }
@@ -2350,6 +2431,357 @@ async function applyLocalDelete(thread) {
     await selectThread(fallback);
   } else {
     renderThreads();
+  }
+}
+
+/* P15: Visual Vaults & MCP Servers Management */
+let cachedVaults = [];
+function toggleVaultForm(force) {
+  const el = document.getElementById('vaultFormWrap');
+  el.style.display = (force !== undefined ? force : el.style.display === 'none') ? 'block' : 'none';
+}
+
+async function refreshVaultsUI() {
+  const box = document.getElementById('vaultsListBox');
+  try {
+    const data = await api('/vaults');
+    cachedVaults = data.vaults || [];
+    if (cachedVaults.length === 0) {
+      box.innerHTML = '<div style="color:var(--muted);font-size:13px">尚未挂载外部文件夹。点击右上角「+ 挂载目录」即可让助理直接检索并阅读你的笔记、Word 简历、Excel 表格与 PDF 资料。</div>';
+      return;
+    }
+    box.innerHTML = cachedVaults.map((v, idx) =>
+      '<div class="list-item">' +
+        '<div>' +
+          '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
+            '<strong>' + escapeHtml(v.name) + '</strong>' +
+            '<span class="tag">' + (v.mode === 'readwrite' ? '✏️ 读写' : '🔒 只读') + '</span>' +
+            (v.exists
+              ? '<span class="tag" style="color:var(--accent)">✓ 路径可用</span>'
+              : '<span class="tag" style="color:var(--danger)">⚠ 路径不存在</span>') +
+          '</div>' +
+          '<div style="font-size:12px;color:var(--muted);margin-top:3px">' + escapeHtml(v.path) + '</div>' +
+          (v.description ? '<div style="font-size:12px;margin-top:2px">' + escapeHtml(v.description) + '</div>' : '') +
+        '</div>' +
+        '<div style="display:flex;gap:6px;flex-shrink:0">' +
+          '<button class="icon-btn" onclick="editVaultUI(' + idx + ')">编辑</button>' +
+          '<button class="icon-btn" style="color:var(--danger)" onclick="deleteVaultUI(\\'' + escapeHtml(v.name) + '\\')">解绑</button>' +
+        '</div>' +
+      '</div>'
+    ).join('');
+  } catch (e) {
+    box.textContent = '读取知识库失败：' + e.message;
+  }
+}
+
+function editVaultUI(idx) {
+  const v = cachedVaults[idx];
+  if (!v) return;
+  toggleVaultForm(true);
+  document.getElementById('vaultName').value = v.name;
+  document.getElementById('vaultMode').value = v.mode;
+  document.getElementById('vaultPath').value = v.path;
+  document.getElementById('vaultDesc').value = v.description || '';
+}
+
+async function saveVaultUI() {
+  const name = document.getElementById('vaultName').value.trim();
+  const mode = document.getElementById('vaultMode').value;
+  const pathVal = document.getElementById('vaultPath').value.trim();
+  const description = document.getElementById('vaultDesc').value.trim();
+  if (!name || !pathVal) {
+    await uiAlert('请补全信息', '请填写知识库短名与本地文件夹路径。');
+    return;
+  }
+  try {
+    await api('/vaults', {
+      method: 'POST',
+      body: JSON.stringify({ name, mode, path: pathVal, description: description || undefined }),
+    });
+    document.getElementById('vaultName').value = '';
+    document.getElementById('vaultPath').value = '';
+    document.getElementById('vaultDesc').value = '';
+    toggleVaultForm(false);
+    await refreshVaultsUI();
+    uiToast('已挂载知识库 [' + name + '] ✓');
+  } catch (e) {
+    await uiAlert('挂载失败', e.message);
+  }
+}
+
+async function deleteVaultUI(name) {
+  const ok = await uiConfirm('解绑知识库 [' + name + ']？', '仅解除 PocketAgent 的挂载引用，绝不会删除你电脑上的原始文件夹与文档。');
+  if (!ok) return;
+  try {
+    await api('/vaults/' + encodeURIComponent(name), { method: 'DELETE' });
+    await refreshVaultsUI();
+    uiToast('已解绑知识库 [' + name + ']');
+  } catch (e) {
+    await uiAlert('解绑失败', e.message);
+  }
+}
+
+let cachedMcpServers = [];
+function toggleMcpForm(force) {
+  const el = document.getElementById('mcpFormWrap');
+  el.style.display = (force !== undefined ? force : el.style.display === 'none') ? 'block' : 'none';
+}
+function onChangeMcpTransport() {
+  const isHttp = document.getElementById('mcpTransport').value === 'http';
+  document.getElementById('mcpStdioRow').style.display = isHttp ? 'none' : 'flex';
+  document.getElementById('mcpHttpRow').style.display = isHttp ? 'flex' : 'none';
+}
+
+async function refreshMcpUI() {
+  const box = document.getElementById('mcpListBox');
+  try {
+    const data = await api('/mcp');
+    cachedMcpServers = data.servers || [];
+    if (cachedMcpServers.length === 0) {
+      box.innerHTML = '<div style="color:var(--muted);font-size:13px">尚未接入外部 MCP 服务。支持标准 stdio 本地命令与 Streamable HTTP 协议服务。</div>';
+      return;
+    }
+    box.innerHTML = cachedMcpServers.map((s, idx) =>
+      '<div class="list-item">' +
+        '<div>' +
+          '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
+            '<strong>' + escapeHtml(s.name) + '</strong>' +
+            '<span class="tag">' + escapeHtml(s.transport) + '</span>' +
+            '<span class="tag">策略:' + escapeHtml(s.trust) + '</span>' +
+            (s.enabled
+              ? (s.error
+                  ? '<span class="tag" style="color:var(--danger)">⚠ 连接异常</span>'
+                  : '<span class="tag" style="color:var(--accent)">✓ ' + s.tools.length + ' 个工具就绪</span>')
+              : '<span class="tag">已停用</span>') +
+          '</div>' +
+          '<div style="font-size:12px;color:var(--muted);margin-top:3px">' +
+            escapeHtml(s.target + (s.args && s.args.length ? (' ' + s.args.join(' ')) : '')) +
+          '</div>' +
+          (s.error ? '<div style="font-size:12px;color:var(--danger);margin-top:2px">' + escapeHtml(s.error) + '</div>' : '') +
+        '</div>' +
+        '<div style="display:flex;gap:6px;flex-shrink:0">' +
+          '<button class="icon-btn" onclick="toggleMcpEnabledUI(' + idx + ')">' + (s.enabled ? '停用' : '启用') + '</button>' +
+          '<button class="icon-btn" style="color:var(--danger)" onclick="deleteMcpUI(\\'' + escapeHtml(s.name) + '\\')">删除</button>' +
+        '</div>' +
+      '</div>'
+    ).join('');
+  } catch (e) {
+    box.textContent = '读取 MCP 服务失败：' + e.message;
+  }
+}
+
+async function saveMcpUI() {
+  const name = document.getElementById('mcpName').value.trim();
+  const transport = document.getElementById('mcpTransport').value;
+  const trust = document.getElementById('mcpTrust').value;
+  const command = document.getElementById('mcpCommand').value.trim();
+  const args = document.getElementById('mcpArgs').value.trim();
+  const url = document.getElementById('mcpUrl').value.trim();
+  if (!name || (transport === 'http' ? !url : !command)) {
+    await uiAlert('请补全信息', '请填写服务名以及对应的启动命令或 HTTP 地址。');
+    return;
+  }
+  try {
+    const res = await api('/mcp', {
+      method: 'POST',
+      body: JSON.stringify({ name, transport, trust, command, args, url, enabled: true }),
+    });
+    toggleMcpForm(false);
+    await refreshMcpUI();
+    if (res.warning) {
+      await uiAlert('已保存配置，但连接时出现告警', res.warning);
+    } else {
+      uiToast('已接入 MCP [' + name + ']，发现 ' + (res.tools || []).length + ' 个工具 ✓');
+    }
+  } catch (e) {
+    await uiAlert('添加 MCP 失败', e.message);
+  }
+}
+
+async function toggleMcpEnabledUI(idx) {
+  const s = cachedMcpServers[idx];
+  if (!s) return;
+  try {
+    await api('/mcp', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: s.name,
+        transport: s.transport,
+        trust: s.trust,
+        url: s.transport === 'http' ? s.target : undefined,
+        command: s.transport === 'stdio' ? s.target : undefined,
+        args: s.args,
+        enabled: !s.enabled,
+      }),
+    });
+    await refreshMcpUI();
+    uiToast((!s.enabled ? '已启用 ' : '已停用 ') + s.name);
+  } catch (e) {
+    await uiAlert('操作失败', e.message);
+  }
+}
+
+async function deleteMcpUI(name) {
+  const ok = await uiConfirm('删除 MCP 服务 [' + name + ']？', '将断开该外部服务连接并卸载其发现的工具。');
+  if (!ok) return;
+  try {
+    await api('/mcp/' + encodeURIComponent(name), { method: 'DELETE' });
+    await refreshMcpUI();
+    uiToast('已删除 MCP [' + name + ']');
+  } catch (e) {
+    await uiAlert('删除失败', e.message);
+  }
+}
+
+/* P17: Voice Input (Speech-to-Text), TTS Read-Aloud & Markdown Session Export */
+function stripMarkdownForSpeech(md) {
+  return String(md ?? '')
+    .replace(/\`\`\`[\\s\\S]*?\`\`\`/g, '（代码段已略过）')
+    .replace(/\`([^\`]+)\`/g, '$1')
+    .replace(/\\[([^\\]]+)\\]\\([^)]+\\)/g, '$1')
+    .replace(/[#>*_~|-]+/g, ' ')
+    .replace(/\\s+/g, ' ')
+    .trim();
+}
+
+let speechRec = null;
+let isRecordingVoice = false;
+window.__onAndroidVoiceResult = (spoken) => {
+  const input = document.getElementById('chatInput');
+  input.value = (input.value ? (input.value + ' ') : '') + spoken;
+  input.dispatchEvent(new Event('input'));
+  input.focus();
+};
+
+function toggleVoiceInput() {
+  const btn = document.getElementById('voiceBtn');
+  if (window.PocketAndroid && typeof window.PocketAndroid.startVoiceInput === 'function') {
+    const started = window.PocketAndroid.startVoiceInput();
+    if (!started) uiToast('当前设备未安装系统语音输入服务');
+    return;
+  }
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) {
+    uiAlert('当前环境不支持网页语音识别', '在手机上请使用键盘自带语音键或更新版 Android 客户端；在电脑上可使用 Chrome / Edge 或系统听写快捷键。');
+    return;
+  }
+  if (isRecordingVoice && speechRec) {
+    speechRec.stop();
+    return;
+  }
+  const input = document.getElementById('chatInput');
+  const baseText = input.value ? (input.value + ' ') : '';
+  speechRec = new SR();
+  speechRec.lang = 'zh-CN';
+  speechRec.continuous = false;
+  speechRec.interimResults = true;
+  speechRec.onstart = () => {
+    isRecordingVoice = true;
+    btn.classList.add('recording');
+    btn.textContent = '🎙';
+    uiToast('请说话…');
+  };
+  speechRec.onresult = (ev) => {
+    let transcript = '';
+    for (let i = 0; i < ev.results.length; i++) {
+      transcript += ev.results[i][0].transcript;
+    }
+    input.value = baseText + transcript;
+    input.dispatchEvent(new Event('input'));
+  };
+  speechRec.onerror = () => {
+    isRecordingVoice = false;
+    btn.classList.remove('recording');
+    btn.textContent = '🎤';
+  };
+  speechRec.onend = () => {
+    isRecordingVoice = false;
+    btn.classList.remove('recording');
+    btn.textContent = '🎤';
+    input.focus();
+  };
+  speechRec.start();
+}
+
+let isSpeakingNow = false;
+function speakPlainText(text, onDone) {
+  const clean = stripMarkdownForSpeech(text);
+  if (!clean) return;
+  if (window.PocketAndroid && typeof window.PocketAndroid.speakText === 'function') {
+    if (isSpeakingNow) {
+      window.PocketAndroid.stopSpeak();
+      isSpeakingNow = false;
+      if (onDone) onDone();
+      return;
+    }
+    isSpeakingNow = true;
+    window.PocketAndroid.speakText(clean);
+    uiToast('正在朗读（再次点击停止）');
+    return;
+  }
+  if (!('speechSynthesis' in window)) {
+    uiToast('当前环境不支持语音朗读');
+    return;
+  }
+  if (window.speechSynthesis.speaking || isSpeakingNow) {
+    window.speechSynthesis.cancel();
+    isSpeakingNow = false;
+    if (onDone) onDone();
+    return;
+  }
+  const utter = new SpeechSynthesisUtterance(clean);
+  utter.lang = 'zh-CN';
+  utter.rate = 1.05;
+  isSpeakingNow = true;
+  utter.onend = () => { isSpeakingNow = false; if (onDone) onDone(); };
+  utter.onerror = () => { isSpeakingNow = false; if (onDone) onDone(); };
+  window.speechSynthesis.speak(utter);
+  uiToast('正在语音播报（再次点击停止）');
+}
+
+function speakMessageAt(idx) {
+  const list = state.messagesByThread[state.activeThread] || [];
+  const msg = list[idx];
+  if (!msg || !msg.content) return;
+  speakPlainText(msg.content);
+}
+
+function toggleSpeakBriefing() {
+  const btn = document.getElementById('speakBriefBtn');
+  if (!lastBriefingPlainText) return;
+  if (isSpeakingNow) {
+    speakPlainText(lastBriefingPlainText, () => { btn.textContent = '🔊 朗读'; });
+    btn.textContent = '🔊 朗读';
+  } else {
+    btn.textContent = '⏹ 停止';
+    speakPlainText(lastBriefingPlainText, () => { btn.textContent = '🔊 朗读'; });
+  }
+}
+
+async function exportSessionMarkdownUI() {
+  const th = state.activeThread;
+  try {
+    const res = await fetch('/sessions/' + encodeURIComponent(th) + '/export', {
+      headers: authHeaders(),
+    });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const md = await res.text();
+    if (window.PocketAndroid && typeof window.PocketAndroid.shareText === 'function') {
+      window.PocketAndroid.shareText('PocketAgent-' + th + '.md', md);
+      return;
+    }
+    const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'PocketAgent-' + th + '.md';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+    uiToast('已导出 PocketAgent-' + th + '.md ✓');
+  } catch (e) {
+    await uiAlert('导出失败', e.message);
   }
 }
 

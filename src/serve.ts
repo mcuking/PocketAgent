@@ -197,6 +197,10 @@ export async function runServe(argv: string[]): Promise<void> {
     token,
     approvals,
     tunnel,
+    vaults,
+    mcpHub,
+    toolRegistry,
+    permissions,
     stateDir,
     defaultThread: "default",
     runOptions: {

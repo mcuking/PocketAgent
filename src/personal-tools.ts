@@ -385,7 +385,8 @@ export const vaultListTool: ToolSpec = {
 
 export const vaultSearchTool: ToolSpec = {
   name: "vault_search",
-  description: "在已挂载的个人本地知识库（Obsidian/文档夹等）中按关键词检索文件名与正文。",
+  description:
+    "在已挂载的个人本地知识库中按关键词检索文件名与正文（原生支持 Markdown/TXT/CSV、Word .docx、Excel .xlsx、PPT .pptx 与 PDF .pdf）。",
   parameters: {
     type: "object",
     properties: {
@@ -409,7 +410,8 @@ export const vaultSearchTool: ToolSpec = {
 
 export const vaultReadTool: ToolSpec = {
   name: "vault_read",
-  description: "读取已挂载个人知识库中的指定文档内容。",
+  description:
+    "读取已挂载个人知识库中的指定文档内容（支持 .md/.txt/.csv、Word .docx、Excel .xlsx、PPT .pptx 与 PDF .pdf）。",
   parameters: {
     type: "object",
     properties: {

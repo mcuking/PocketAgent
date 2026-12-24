@@ -19,12 +19,15 @@ import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.speech.RecognizerIntent;
+import android.speech.tts.TextToSpeech;
 import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
 import android.view.Window;
 import android.view.inputmethod.InputMethodManager;
 import android.webkit.JavascriptInterface;
+import android.webkit.PermissionRequest;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
@@ -40,6 +43,8 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.util.ArrayList;
+import java.util.Locale;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class MainActivity extends Activity {
@@ -47,6 +52,7 @@ public class MainActivity extends Activity {
     private static final String CHANNEL_ID = "pocketagent_alerts";
     private static final int REQ_PICK_IMAGE = 1001;
     private static final int REQ_POST_NOTIF = 1002;
+    private static final int REQ_VOICE_INPUT = 1003;
 
     private WebView webView;
     private View setupOverlay;
@@ -57,6 +63,8 @@ public class MainActivity extends Activity {
     private Button closeOverlayBtn;
 
     private ValueCallback<Uri[]> fileUploadCallback;
+    private TextToSpeech tts;
+    private boolean ttsReady = false;
     private final AtomicInteger notifyIdSeq = new AtomicInteger(1000);
     private boolean hasConnectedOnce = false;
 
@@ -109,6 +117,11 @@ public class MainActivity extends Activity {
         });
 
         webView.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public void onPermissionRequest(final PermissionRequest request) {
+                runOnUiThread(() -> request.grant(request.getResources()));
+            }
+
             @Override
             public boolean onShowFileChooser(
                 WebView view,
@@ -490,6 +503,18 @@ public class MainActivity extends Activity {
             } else {
                 cb.onReceiveValue(null);
             }
+        } else if (requestCode == REQ_VOICE_INPUT && resultCode == RESULT_OK && data != null) {
+            ArrayList<String> results = data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
+            if (results != null && !results.isEmpty() && webView != null) {
+                String spoken = results.get(0)
+                    .replace("\\", "\\\\")
+                    .replace("'", "\\'")
+                    .replace("\n", " ");
+                webView.evaluateJavascript(
+                    "window.__onAndroidVoiceResult && window.__onAndroidVoiceResult('" + spoken + "');",
+                    null
+                );
+            }
         }
     }
 
@@ -557,5 +582,64 @@ public class MainActivity extends Activity {
         public void openConfig() {
             runOnUiThread(() -> showSetupPanel("修改服务连接地址或口令", false));
         }
+
+        @JavascriptInterface
+        public boolean startVoiceInput() {
+            try {
+                Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+                intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+                intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "zh-CN");
+                intent.putExtra(RecognizerIntent.EXTRA_PROMPT, "请说出你的指令或待办…");
+                startActivityForResult(intent, REQ_VOICE_INPUT);
+                return true;
+            } catch (Exception e) {
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public void speakText(final String text) {
+            runOnUiThread(() -> {
+                if (tts == null) {
+                    tts = new TextToSpeech(MainActivity.this, status -> {
+                        if (status == TextToSpeech.SUCCESS) {
+                            tts.setLanguage(Locale.SIMPLIFIED_CHINESE);
+                            ttsReady = true;
+                            tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "pa_tts");
+                        }
+                    });
+                } else if (ttsReady) {
+                    tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "pa_tts");
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void stopSpeak() {
+            runOnUiThread(() -> {
+                if (tts != null) tts.stop();
+            });
+        }
+
+        @JavascriptInterface
+        public void shareText(final String title, final String content) {
+            runOnUiThread(() -> {
+                Intent send = new Intent(Intent.ACTION_SEND);
+                send.setType("text/markdown");
+                send.putExtra(Intent.EXTRA_SUBJECT, title != null ? title : "PocketAgent 会话导出");
+                send.putExtra(Intent.EXTRA_TEXT, content != null ? content : "");
+                startActivity(Intent.createChooser(send, "分享或保存会话记录"));
+            });
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (tts != null) {
+            tts.stop();
+            tts.shutdown();
+            tts = null;
+        }
+        super.onDestroy();
     }
 }

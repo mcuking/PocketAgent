@@ -338,6 +338,7 @@ const LOCAL_TOOL_NAMES = [
   "quick_log",
   "vault_list",
   "vault_search",
+  "vault_read",
 ];
 
 /** 单条回调结果内联进上下文时的上限：超出的部分留在窗口外，靠 read_task 取 */
