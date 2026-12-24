@@ -46,11 +46,12 @@ export interface DeferredNotice {
 }
 
 export interface ProactiveNotification {
-  kind: "morning_briefing" | "evening_review" | "goal_heartbeat";
+  kind: "morning_briefing" | "evening_review" | "goal_heartbeat" | "reminder";
   title: string;
   body: string;
   at: number;
   goalId?: string;
+  threadId?: string;
 }
 
 function parseClockMinutes(clock: string): number | null {

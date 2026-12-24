@@ -1982,8 +1982,17 @@ async function refreshConnInfoUI() {
   const box = document.getElementById('connInfoBox');
   const tag = document.getElementById('lanStatusTag');
   const isAndroidHost = Boolean(window.PocketAndroid && typeof window.PocketAndroid.openConfig === 'function');
+  const hasKeepAliveApi = Boolean(window.PocketAndroid && typeof window.PocketAndroid.isKeepAliveEnabled === 'function');
+  const keepOn = hasKeepAliveApi ? Boolean(window.PocketAndroid.isKeepAliveEnabled()) : false;
   const androidBtnHtml = isAndroidHost
-    ? '<div style="margin-bottom:12px"><button class="btn primary" style="width:100%" onclick="window.PocketAndroid.openConfig()">🔌 切换连接的服务器地址或口令</button></div>'
+    ? '<div style="display:flex;flex-direction:column;gap:8px;margin-bottom:12px">' +
+        '<button class="btn primary" style="width:100%" onclick="window.PocketAndroid.openConfig()">🔌 切换连接的服务器地址或口令</button>' +
+        (hasKeepAliveApi
+          ? '<button class="btn" style="width:100%" onclick="toggleAndroidKeepAliveUI()">' +
+              (keepOn ? '🔔 锁屏后台守护推送：已开启（点击关闭）' : '🔕 锁屏后台守护推送：已关闭（点击开启）') +
+            '</button>'
+          : '') +
+      '</div>'
     : '';
   try {
     const info = await api('/connection');
@@ -2734,6 +2743,24 @@ function stripMarkdownForSpeech(md) {
     .replace(/\\s+/g, ' ')
     .trim();
 }
+
+function toggleAndroidKeepAliveUI() {
+  if (!window.PocketAndroid || typeof window.PocketAndroid.isKeepAliveEnabled !== 'function') return;
+  const next = !window.PocketAndroid.isKeepAliveEnabled();
+  window.PocketAndroid.setKeepAliveEnabled(next);
+  refreshConnInfoUI();
+  uiToast(next ? '已开启锁屏后台守护推送 ✓' : '已关闭后台守护推送');
+}
+
+window.__onAndroidShareText = (shared) => {
+  if (!shared) return;
+  switchView('chat');
+  const input = document.getElementById('chatInput');
+  input.value = '请帮我总结或处理以下内容：\\n' + shared;
+  input.dispatchEvent(new Event('input'));
+  input.focus();
+  uiToast('已填入系统分享内容，按发送即可处理 ✓');
+};
 
 let speechRec = null;
 let isRecordingVoice = false;

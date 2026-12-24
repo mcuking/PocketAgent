@@ -67,6 +67,9 @@ public class MainActivity extends Activity {
     private boolean ttsReady = false;
     private final AtomicInteger notifyIdSeq = new AtomicInteger(1000);
     private boolean hasConnectedOnce = false;
+    private boolean pageReady = false;
+    private String pendingSharedText = null;
+    private String pendingTargetThread = null;
 
     private SharedPreferences prefs() {
         return getSharedPreferences("pocketagent_prefs", Context.MODE_PRIVATE);
@@ -101,6 +104,12 @@ public class MainActivity extends Activity {
         webView.addJavascriptInterface(new AndroidHostBridge(), "PocketAndroid");
 
         webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                pageReady = true;
+                flushPendingNativeDispatch();
+            }
+
             @Override
             public void onReceivedError(
                 WebView view,
@@ -160,6 +169,7 @@ public class MainActivity extends Activity {
         );
 
         setContentView(root);
+        captureIncomingIntent(getIntent(), false);
 
         String savedUrl = prefs().getString("server_url", "");
         String savedTok = prefs().getString("server_token", "");
@@ -444,10 +454,12 @@ public class MainActivity extends Activity {
                     final String target = !tok.isEmpty() ? base + "/?token=" + Uri.encode(tok) : base + "/";
                     runOnUiThread(() -> {
                         hasConnectedOnce = true;
+                        pageReady = false;
                         connectBtn.setEnabled(true);
                         connectBtn.setText("保存并连接");
                         setupOverlay.setVisibility(View.GONE);
                         webView.loadUrl(target);
+                        syncKeepAliveServiceState();
                     });
                     return;
                 }
@@ -555,6 +567,101 @@ public class MainActivity extends Activity {
         }
     }
 
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        captureIncomingIntent(intent, true);
+        if (pageReady) flushPendingNativeDispatch();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        PocketKeepAliveService.appInForeground = true;
+    }
+
+    @Override
+    protected void onPause() {
+        PocketKeepAliveService.appInForeground = false;
+        super.onPause();
+    }
+
+    private void captureIncomingIntent(Intent intent, boolean reconnectNow) {
+        if (intent == null) return;
+        String targetTh = intent.getStringExtra(PocketKeepAliveService.EXTRA_TARGET_THREAD);
+        if (targetTh != null && !targetTh.trim().isEmpty()) {
+            pendingTargetThread = targetTh.trim();
+        }
+        if (Intent.ACTION_SEND.equals(intent.getAction())) {
+            String txt = intent.getStringExtra(Intent.EXTRA_TEXT);
+            String subj = intent.getStringExtra(Intent.EXTRA_SUBJECT);
+            if (txt != null && !txt.trim().isEmpty()) {
+                pendingSharedText = (subj != null && !subj.trim().isEmpty() && !txt.contains(subj))
+                    ? (subj.trim() + "\n" + txt.trim())
+                    : txt.trim();
+            }
+        } else if (Intent.ACTION_VIEW.equals(intent.getAction()) && intent.getData() != null) {
+            Uri data = intent.getData();
+            if ("pocketagent".equals(data.getScheme()) && "connect".equals(data.getHost())) {
+                String qUrl = data.getQueryParameter("url");
+                String qTok = data.getQueryParameter("token");
+                if (qUrl != null && !qUrl.trim().isEmpty()) {
+                    String cleanUrl = qUrl.trim();
+                    String cleanTok = qTok != null ? qTok.trim() : "";
+                    prefs().edit()
+                        .putString("server_url", cleanUrl)
+                        .putString("server_token", cleanTok)
+                        .apply();
+                    if (urlInput != null) urlInput.setText(cleanUrl);
+                    if (tokInput != null) tokInput.setText(cleanTok);
+                    if (reconnectNow) attemptConnect(cleanUrl, cleanTok);
+                }
+            }
+        }
+    }
+
+    private void flushPendingNativeDispatch() {
+        if (webView == null || !pageReady) return;
+        if (pendingTargetThread != null) {
+            String escTh = pendingTargetThread.replace("\\", "\\\\").replace("'", "\\'");
+            pendingTargetThread = null;
+            webView.evaluateJavascript(
+                "window.PocketApp && window.PocketApp.selectThread('" + escTh + "');",
+                null
+            );
+        }
+        if (pendingSharedText != null) {
+            String esc = pendingSharedText
+                .replace("\\", "\\\\")
+                .replace("'", "\\'")
+                .replace("\r", "")
+                .replace("\n", "\\n");
+            pendingSharedText = null;
+            webView.evaluateJavascript(
+                "window.__onAndroidShareText && window.__onAndroidShareText('" + esc + "');",
+                null
+            );
+        }
+    }
+
+    private void syncKeepAliveServiceState() {
+        boolean enabled = prefs().getBoolean("keep_alive", true);
+        String base = prefs().getString("server_url", "");
+        Intent svc = new Intent(this, PocketKeepAliveService.class);
+        if (enabled && base != null && !base.trim().isEmpty()) {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    startForegroundService(svc);
+                } else {
+                    startService(svc);
+                }
+            } catch (Exception ignored) {}
+        } else {
+            stopService(svc);
+        }
+    }
+
     public final class AndroidHostBridge {
         @JavascriptInterface
         public void postNotification(String title, String body) {
@@ -581,6 +688,17 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void openConfig() {
             runOnUiThread(() -> showSetupPanel("修改服务连接地址或口令", false));
+        }
+
+        @JavascriptInterface
+        public boolean isKeepAliveEnabled() {
+            return prefs().getBoolean("keep_alive", true);
+        }
+
+        @JavascriptInterface
+        public void setKeepAliveEnabled(final boolean enabled) {
+            prefs().edit().putBoolean("keep_alive", enabled).apply();
+            runOnUiThread(() -> syncKeepAliveServiceState());
         }
 
         @JavascriptInterface

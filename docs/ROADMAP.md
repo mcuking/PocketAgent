@@ -332,6 +332,21 @@ P0–P7 把「可靠的并发异步运行时内核」立住了，但此时的 Ag
 
 ---
 
+### P18 原生双端体验打磨：macOS Spotlight 悬浮条 / 开机自启 & Android 锁屏后台守护 / 系统分享
+
+解决的问题：消除桌面端频繁切大窗口的打断感与开机手动拉起服务的繁琐，解决手机锁屏切后台后收不到定时提醒与远程审批的断连问题。
+
+- **macOS 原生桌面端进阶**（`apps/macos/Sources/main.swift`）：
+  - **`⌥Space` Spotlight 式极简毛玻璃悬浮条（`QuickLauncherPanel`）**：跨全屏空间一键浮出，按 `Enter` 发送并展开主窗看流式回答、按 `⇧Enter` 零打断静默转入后台执行并由系统通知回报、内置 `📸` 框选屏幕任意区域一键附带截图提问；同时保留 `⌘⇧Space` 直接呼出完整主窗口；
+  - **菜单栏一键开关「开机自动启动」**：自动写入/移除 `~/Library/LaunchAgents/com.mcuking.pocketagent.plist` 并支持 `--hidden` 静默驻留菜单栏启动，开机不弹窗扰人。
+- **Android 原生移动端进阶**（`PocketKeepAliveService.java` + `MainActivity.java` + `GET /notifications`）：
+  - **锁屏后台常驻守护服务（`PocketKeepAliveService`）**：基于 `IMPORTANCE_LOW` 静默常驻通道防系统杀后台，每 12 秒百字节增量轮询 `GET /notifications?since=...`，手机锁屏或切微信时一旦产生定时提醒、早晚简报、远程审批或后台回复，立即走 `IMPORTANCE_HIGH`（`VISIBILITY_PUBLIC`）震动唤醒锁屏通知栏，设置页与下拉栏均支持一键开关；
+  - **系统级「发给 PocketAgent」分享面板（`ACTION_SEND`）**：在浏览器、微信或备忘录选中任意文章链接或文字点系统「分享」即可一键投进 PocketAgent 对话框总结归档。
+
+**状态：已完成**。macOS 真机进程与 Android 模拟器（`Medium_Phone_API_37.0`）实机安装、系统分享与锁屏通知实测全部通过。
+
+---
+
 ## 六、后续待办与演进清单（TODO Backlog）
 
 以下功能已梳理入库，按后续迭代优先级排列：
@@ -339,8 +354,8 @@ P0–P7 把「可靠的并发异步运行时内核」立住了，但此时的 Ag
 - [x] **双端语音输入、朗读与会话导出**（已于 P17 完成）；
 - [x] **本地知识库（Vault）支持 PDF / Word / Excel / PPT 解析**（已于 P16 完成）；
 - [x] **可视化挂载知识库目录与 MCP 服务开关**（已于 P15 完成）；
+- [x] **原生系统级增强（macOS 快捷悬浮条/截屏提问/开机自启 & Android 锁屏守护推送/系统分享）**（已于 P18 完成）；
 - [ ] **真实神经网络 Embedding 接入与一键重索引**：在 `ModelHub` 增加可选 `embedding` 槽位（如 `bge-m3` / `text-embedding-3-small` / Ollama Embedding），支持对 `memory.db` 一键重算语义向量，补齐零字面重合的深层语义召回；
-- [ ] **原生系统级增强**：macOS 端菜单栏一键开关开机自启（`LaunchAgent`）与 Spotlight 式极简悬浮输入条；Android 端锁屏后台提醒保活与系统「分享到 PocketAgent」面板；
 - [ ] **7×24h 云端常驻与端云节点分离**：支持配置 Cloudflare 固定域名 `TUNNEL_TOKEN`、一键 Docker Compose 云端常驻部署 + Mac 开机自动作为本地执行节点接入（彻底解决合盖休眠断联）。
 
 ## 七、验收基线

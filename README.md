@@ -271,8 +271,8 @@ flowchart LR
 
 前往 **[GitHub Releases](https://github.com/mcuking/PocketAgent/releases)** 下载最新版本：
 
-- **macOS 桌面端（Apple Silicon, macOS 13+）**：下载 `PocketAgent-v0.7.1-macos-arm64.zip`，解压后将 `PocketAgent.app` 拖入 `/Applications`（需本机已安装 Node.js >= 22）。首次若提示未识别开发者，右键图标选择「打开」或在终端执行 `xattr -cr /Applications/PocketAgent.app`。
-- **Android 手机端（Android 8.0+）**：下载 `PocketAgent-v0.7.1-android.apk` 安装到手机。打开 Mac 端左侧 **「⚡ 模型与连接」**，点击开启公网 HTTPS 穿透并复制完整连接链接，在手机 App 点击 **「📋 从剪贴板智能粘贴地址与口令」** 即可跨 5G / 公司隔离 Wi-Fi 秒连。
+- **macOS 桌面端（Apple Silicon, macOS 13+）**：下载 `PocketAgent-v0.8.0-macos-arm64.zip`，解压后将 `PocketAgent.app` 拖入 `/Applications`（需本机已安装 Node.js >= 22）。首次若提示未识别开发者，右键图标选择「打开」或在终端执行 `xattr -cr /Applications/PocketAgent.app`。
+- **Android 手机端（Android 8.0+）**：下载 `PocketAgent-v0.8.0-android.apk` 安装到手机。打开 Mac 端左侧 **「⚡ 模型与连接」**，点击开启公网 HTTPS 穿透并复制完整连接链接，在手机 App 点击 **「📋 从剪贴板智能粘贴地址与口令」** 即可跨 5G / 公司隔离 Wi-Fi 秒连。
 
 ### 方式二：从源码构建运行
 
@@ -290,7 +290,7 @@ pnpm serve
 # 3. 一键编译并安装本机 macOS 桌面应用 (/Applications/PocketAgent.app)
 pnpm app:mac:install
 
-# 4. 一键编译并签名生成 Android 安装包 (dist/PocketAgent-v0.7.1-android.apk)
+# 4. 一键编译并签名生成 Android 安装包 (dist/PocketAgent-v0.8.0-android.apk)
 pnpm app:android
 ```
 
