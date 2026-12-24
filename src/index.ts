@@ -18,6 +18,7 @@ export * from "./permissions.js";
 export * from "./tools.js";
 export * from "./personal-tools.js";
 export * from "./todos.js";
+export * from "./doc-reader.js";
 export * from "./vaults.js";
 export * from "./skills.js";
 export * from "./web-tools.js";

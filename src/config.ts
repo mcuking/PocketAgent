@@ -174,6 +174,51 @@ export function saveModelsConfigToDisk(models: ModelsConfig, customStateDir?: st
   fs.renameSync(tmp, file);
 }
 
+/** 原子更新 `config.json` 中的 `vaults` 知识库挂载列表 */
+export function saveVaultsConfigToDisk(vaults: VaultMountConfig[], customStateDir?: string): void {
+  const dir = customStateDir ?? ensureStateDir();
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, "config.json");
+  let current: Record<string, unknown> = {};
+  if (fs.existsSync(file)) {
+    try {
+      current = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
+    } catch {
+      current = { ...DEFAULT_CONFIG };
+    }
+  } else {
+    current = { ...DEFAULT_CONFIG };
+  }
+  current.vaults = vaults;
+  const tmp = `${file}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(current, null, 2) + "\n", "utf8");
+  fs.renameSync(tmp, file);
+}
+
+/** 原子更新 `config.json` 中的 `mcpServers` 外部工具服务配置 */
+export function saveMcpConfigToDisk(
+  mcpServers: Record<string, McpServerConfig>,
+  customStateDir?: string,
+): void {
+  const dir = customStateDir ?? ensureStateDir();
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, "config.json");
+  let current: Record<string, unknown> = {};
+  if (fs.existsSync(file)) {
+    try {
+      current = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
+    } catch {
+      current = { ...DEFAULT_CONFIG };
+    }
+  } else {
+    current = { ...DEFAULT_CONFIG };
+  }
+  current.mcpServers = mcpServers;
+  const tmp = `${file}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(current, null, 2) + "\n", "utf8");
+  fs.renameSync(tmp, file);
+}
+
 export function historyPath(): string {
   return path.join(stateDir(), "history");
 }

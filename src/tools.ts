@@ -22,6 +22,7 @@ import type { SkillRegistry } from "./skills.js";
 import type { WebSearchConfig } from "./web-tools.js";
 import { PERSONAL_TOOLS } from "./personal-tools.js";
 import { MACOS_TOOLS } from "./macos-tools.js";
+import { isRichDocument, readDocumentAsText } from "./doc-reader.js";
 
 const execAsync = promisify(exec);
 
@@ -83,7 +84,8 @@ function str(args: Record<string, unknown>, key: string): string {
 
 export const readFileTool: ToolSpec = {
   name: "read_file",
-  description: "读取工作区内的一个文本文件。大文件请配合 offset/limit 分段读取。",
+  description:
+    "读取工作区内的文件内容（支持文本/代码以及 Word .docx、Excel .xlsx、PPT .pptx、PDF .pdf 文档提取）。大文件配合 offset/limit 分段读取。",
   parameters: {
     type: "object",
     properties: {
@@ -100,9 +102,10 @@ export const readFileTool: ToolSpec = {
     if (!fs.existsSync(abs)) throw new Error(`文件不存在：${displayPath(ctx.workspace, abs)}`);
     const stat = fs.statSync(abs);
     if (stat.isDirectory()) throw new Error("这是一个目录，请用 list_dir");
-    if (stat.size > 2 * 1024 * 1024) throw new Error("文件超过 2MB，拒绝整读，请用 offset/limit");
+    const maxBytes = isRichDocument(abs) ? 20 * 1024 * 1024 : 2 * 1024 * 1024;
+    if (stat.size > maxBytes) throw new Error("文件体积超限，拒绝整读");
 
-    const content = fs.readFileSync(abs, "utf8");
+    const content = readDocumentAsText(abs);
     const lines = content.split("\n");
     const offset = Math.max(1, Number(args.offset ?? 1));
     const limit = Math.max(1, Math.min(2000, Number(args.limit ?? 400)));
@@ -443,6 +446,17 @@ export class ToolRegistry {
 
   registerAll(specs: ToolSpec[]): void {
     for (const s of specs) this.tools.set(s.name, s);
+  }
+
+  unregisterByPrefix(prefix: string): number {
+    let removed = 0;
+    for (const k of [...this.tools.keys()]) {
+      if (k.startsWith(prefix)) {
+        this.tools.delete(k);
+        removed++;
+      }
+    }
+    return removed;
   }
 
   get(name: string): ToolSpec | undefined {

@@ -93,9 +93,9 @@ cat > "${CONTENTS}/Info.plist" <<'EOF'
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.6.0</string>
+  <string>0.7.0</string>
   <key>CFBundleVersion</key>
-  <string>11</string>
+  <string>12</string>
   <key>LSMinimumSystemVersion</key>
   <string>13.0</string>
   <key>NSHighResolutionCapable</key>
@@ -109,6 +109,10 @@ cat > "${CONTENTS}/Info.plist" <<'EOF'
   <string>PocketAgent 需要按你的指令查询或创建系统日历日程。</string>
   <key>NSRemindersUsageDescription</key>
   <string>PocketAgent 需要按你的指令查询或添加系统提醒事项。</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>PocketAgent 需要使用麦克风进行语音提问输入。</string>
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>PocketAgent 需要将你的语音实时转换为对话文本。</string>
 </dict>
 </plist>
 EOF
@@ -134,7 +138,7 @@ if [[ "${1:-}" == "--install" ]]; then
   "${LSREGISTER}" -f "${TARGET_DIR}/${APP_NAME}.app" 2>/dev/null || true
   echo "✓ 已唯一安装至：${TARGET_DIR}/${APP_NAME}.app"
 else
-  OUT_ZIP="${ROOT_DIR}/dist/${APP_NAME}-v0.6.0-macos-arm64.zip"
+  OUT_ZIP="${ROOT_DIR}/dist/${APP_NAME}-v0.7.0-macos-arm64.zip"
   rm -f "${ROOT_DIR}/dist/${APP_NAME}-"*macos*.zip
   ditto -c -k --sequesterRsrc --keepParent "${OUT_APP}" "${OUT_ZIP}"
   echo "✓ 已生成桌面应用安装包：${OUT_ZIP}"

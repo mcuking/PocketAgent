@@ -18,13 +18,23 @@ import os from "node:os";
 import type { AddressInfo } from "node:net";
 import type { Router } from "./router.js";
 import { isModelRole, type ProviderModelMeta } from "./models.js";
-import { saveModelsConfigToDisk, upsertEnvSecret } from "./config.js";
+import {
+  saveMcpConfigToDisk,
+  saveModelsConfigToDisk,
+  saveVaultsConfigToDisk,
+  upsertEnvSecret,
+  type PermissionAction,
+} from "./config.js";
 import type { MemoryLayer } from "./memory-store.js";
 import type { LifeDomain, TodoPriority, TodoStatus } from "./todos.js";
 import type { ApprovalAnswer, ApprovalBroker } from "./approvals.js";
 import type { ImageAttachment, ProviderProtocol } from "./llm.js";
 import type { ProactiveNotification } from "./proactive.js";
 import type { QuickTunnelManager } from "./tunnel.js";
+import type { VaultAccessMode, VaultManager } from "./vaults.js";
+import type { McpHub, McpServerConfig } from "./mcp.js";
+import type { ToolRegistry } from "./tools.js";
+import type { PermissionManager } from "./permissions.js";
 import type { Task } from "./types.js";
 import { createEvent } from "./events.js";
 import { APP_ICON_SVG, WEB_MANIFEST_JSON, renderCompanionHtml } from "./web-ui.js";
@@ -40,6 +50,14 @@ export interface ServerOptions {
   approvals?: ApprovalBroker;
   /** 可选公网安全穿透管理器（解决公司 Wi-Fi 隔离与 5G 外网连接） */
   tunnel?: QuickTunnelManager;
+  /** 本地多知识库挂载管理器（供设置页可视化挂载/解绑目录） */
+  vaults?: VaultManager;
+  /** 标准 MCP 客户端中心（供设置页可视化增删/启停外部服务） */
+  mcpHub?: McpHub;
+  /** 全局工具注册表（新增或移除 MCP 服务时动态同步可用工具） */
+  toolRegistry?: ToolRegistry;
+  /** 全局权限管理器（新增 MCP 工具时同步写入默认信任策略） */
+  permissions?: PermissionManager;
   /** 配置持久化目录（传入后界面修改模型槽位与提供商 Key 会自动落盘；单测不传则仅改内存不污染真机） */
   stateDir?: string;
   /** 投递任务时附带的执行参数（工具、权限、步数等） */
@@ -403,6 +421,47 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
           oldThreadId: oldTh,
           newThreadId: (body.newThreadId ?? "").trim().replace(/^#+\s*/, ""),
         });
+        return;
+      }
+
+      // P17：一键将会话完整对话（含折叠思考过程）导出为 Markdown 文档
+      const sessionExport = path.match(/^\/sessions\/([^/]+)\/export$/);
+      if (sessionExport && req.method === "GET") {
+        const th = decodeURIComponent(sessionExport[1]);
+        const msgs = router.getConversation(th);
+        const exportTime = new Date().toLocaleString("zh-CN", { hour12: false });
+        const blocks = [
+          `# PocketAgent 会话记录 · #${th}`,
+          "",
+          `> 导出时间：${exportTime} · 共 ${msgs.length} 条消息`,
+          "",
+          "---",
+          "",
+        ];
+        for (const m of msgs) {
+          const who = m.role === "user" ? "🧑 用户" : "🤖 PocketAgent";
+          const ts = m.at ? ` (${new Date(m.at).toLocaleString("zh-CN", { hour12: false })})` : "";
+          blocks.push(`### ${who}${ts}`, "");
+          if (m.reasoning?.trim()) {
+            blocks.push(
+              "<details><summary>💭 深度思考过程</summary>",
+              "",
+              m.reasoning.trim(),
+              "",
+              "</details>",
+              "",
+            );
+          }
+          blocks.push((m.content ?? "").trim(), "");
+        }
+        const md = blocks.join("\n");
+        const safeFile = th.replace(/[^\w\u4e00-\u9fa5.-]/g, "_");
+        res.writeHead(200, {
+          "content-type": "text/markdown; charset=utf-8",
+          "content-disposition": `attachment; filename*=UTF-8''${encodeURIComponent(`PocketAgent-${safeFile}.md`)}`,
+          "access-control-allow-origin": "*",
+        });
+        res.end(md);
         return;
       }
 
@@ -830,6 +889,133 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
         }
         const removed = store.forget(idOrKey.trim());
         json(res, 200, { ok: true, removed });
+        return;
+      }
+
+      // ======================================================================
+      // P15：可视化本地知识库挂载（/vaults）与 MCP 外部工具管理（/mcp）
+      // ======================================================================
+
+      if (path === "/vaults" && req.method === "GET") {
+        json(res, 200, { vaults: opts.vaults ? opts.vaults.listMounts() : [] });
+        return;
+      }
+
+      if (path === "/vaults" && req.method === "POST") {
+        if (!opts.vaults) {
+          json(res, 400, { error: "当前实例未启用 VaultManager" });
+          return;
+        }
+        const body = JSON.parse((await readBody(req)) || "{}") as {
+          name?: string;
+          path?: string;
+          mode?: VaultAccessMode;
+          description?: string;
+        };
+        try {
+          const mount = opts.vaults.upsertMount({
+            name: body.name ?? "",
+            path: body.path ?? "",
+            mode: body.mode === "readwrite" ? "readwrite" : "readonly",
+            description: body.description,
+          });
+          if (opts.stateDir) saveVaultsConfigToDisk(opts.vaults.exportConfig(), opts.stateDir);
+          json(res, 200, { ok: true, mount, vaults: opts.vaults.listMounts() });
+        } catch (err) {
+          json(res, 400, { error: err instanceof Error ? err.message : String(err) });
+        }
+        return;
+      }
+
+      const vaultDelete = path.match(/^\/vaults\/([^/]+)$/);
+      if (vaultDelete && req.method === "DELETE") {
+        if (!opts.vaults) {
+          json(res, 400, { error: "当前实例未启用 VaultManager" });
+          return;
+        }
+        const name = decodeURIComponent(vaultDelete[1]);
+        const removed = opts.vaults.removeMount(name);
+        if (!removed) {
+          json(res, 404, { error: `未找到知识库 ${name}` });
+          return;
+        }
+        if (opts.stateDir) saveVaultsConfigToDisk(opts.vaults.exportConfig(), opts.stateDir);
+        json(res, 200, { ok: true, vaults: opts.vaults.listMounts() });
+        return;
+      }
+
+      if (path === "/mcp" && req.method === "GET") {
+        json(res, 200, { servers: opts.mcpHub ? opts.mcpHub.getServerDetails() : [] });
+        return;
+      }
+
+      if (path === "/mcp" && req.method === "POST") {
+        if (!opts.mcpHub) {
+          json(res, 400, { error: "当前实例未启用 McpHub" });
+          return;
+        }
+        const body = JSON.parse((await readBody(req)) || "{}") as {
+          name?: string;
+          transport?: "http" | "stdio";
+          url?: string;
+          command?: string;
+          args?: string[] | string;
+          trust?: PermissionAction;
+          enabled?: boolean;
+        };
+        const name = (body.name ?? "").trim();
+        const parsedArgs = Array.isArray(body.args)
+          ? body.args.map(String).filter(Boolean)
+          : typeof body.args === "string"
+            ? body.args.split(/\s+/).map((s) => s.trim()).filter(Boolean)
+            : undefined;
+        const cfg: McpServerConfig =
+          body.transport === "http" || body.url?.trim()
+            ? {
+                url: (body.url ?? "").trim(),
+                trust: body.trust ?? "ask",
+                enabled: body.enabled !== false,
+              }
+            : {
+                command: (body.command ?? "").trim(),
+                ...(parsedArgs?.length ? { args: parsedArgs } : {}),
+                trust: body.trust ?? "ask",
+                enabled: body.enabled !== false,
+              };
+        try {
+          const resMcp = await opts.mcpHub.upsertServer(
+            name,
+            cfg,
+            opts.toolRegistry,
+            opts.permissions,
+          );
+          if (opts.stateDir) saveMcpConfigToDisk(opts.mcpHub.exportConfig(), opts.stateDir);
+          json(res, 200, {
+            ok: true,
+            tools: resMcp.tools,
+            warning: resMcp.error ?? null,
+            servers: opts.mcpHub.getServerDetails(),
+          });
+        } catch (err) {
+          json(res, 400, { error: err instanceof Error ? err.message : String(err) });
+        }
+        return;
+      }
+
+      const mcpDelete = path.match(/^\/mcp\/([^/]+)$/);
+      if (mcpDelete && req.method === "DELETE") {
+        if (!opts.mcpHub) {
+          json(res, 400, { error: "当前实例未启用 McpHub" });
+          return;
+        }
+        const name = decodeURIComponent(mcpDelete[1]);
+        const removed = await opts.mcpHub.removeServer(name, opts.toolRegistry);
+        if (!removed) {
+          json(res, 404, { error: `未找到 MCP 服务 ${name}` });
+          return;
+        }
+        if (opts.stateDir) saveMcpConfigToDisk(opts.mcpHub.exportConfig(), opts.stateDir);
+        json(res, 200, { ok: true, servers: opts.mcpHub.getServerDetails() });
         return;
       }
 

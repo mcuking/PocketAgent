@@ -13,7 +13,8 @@
 
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import type { PermissionAction } from "./config.js";
-import type { ToolSpec } from "./tools.js";
+import type { PermissionManager } from "./permissions.js";
+import type { ToolRegistry, ToolSpec } from "./tools.js";
 
 export interface McpServerConfig {
   /** stdio 模式：可执行程序，如 npx / node / uvx */
@@ -313,50 +314,173 @@ function sanitizeName(s: string): string {
 }
 
 export class McpHub {
+  private readonly configs = new Map<string, McpServerConfig>();
   private readonly connections = new Map<string, { conn: McpConnection; trust: PermissionAction }>();
   private readonly loadedSpecs: { spec: ToolSpec; trust: PermissionAction; server: string }[] = [];
+  private readonly lastErrors = new Map<string, string>();
 
   constructor(configs: Record<string, McpServerConfig> = {}) {
     for (const [name, cfg] of Object.entries(configs)) {
-      if (!cfg || cfg.enabled === false) continue;
-      const conn = cfg.url
-        ? new HttpMcpConnection(name, cfg)
-        : cfg.command
-          ? new StdioMcpConnection(name, cfg)
-          : null;
-      if (conn) {
-        this.connections.set(name, { conn, trust: cfg.trust ?? "ask" });
-      }
+      if (!cfg) continue;
+      this.configs.set(name, cfg);
+      if (cfg.enabled === false) continue;
+      const conn = this.buildConn(name, cfg);
+      if (conn) this.connections.set(name, { conn, trust: cfg.trust ?? "ask" });
     }
+  }
+
+  private buildConn(name: string, cfg: McpServerConfig): McpConnection | null {
+    if (cfg.url?.trim()) return new HttpMcpConnection(name, cfg);
+    if (cfg.command?.trim()) return new StdioMcpConnection(name, cfg);
+    return null;
+  }
+
+  private buildToolSpec(
+    serverName: string,
+    conn: McpConnection,
+    d: McpToolDescriptor,
+  ): ToolSpec {
+    const qualifiedName = `mcp__${sanitizeName(serverName)}__${sanitizeName(d.name)}`;
+    return {
+      name: qualifiedName,
+      description: `[MCP:${serverName}] ${d.description ?? d.name}`,
+      parameters:
+        d.inputSchema && typeof d.inputSchema === "object"
+          ? d.inputSchema
+          : { type: "object", properties: {} },
+      summarize: (args) =>
+        `调用外部服务 ${serverName}.${d.name}(${JSON.stringify(args).slice(0, 80)})`,
+      run: async (args) => conn.callTool(d.name, args),
+    };
   }
 
   /** 连接所有配置的 MCP 服务并发现工具；单个服务连不上只记录告警，绝不拖垮整个启动 */
   async connectAll(onWarn?: (server: string, err: Error) => void): Promise<ToolSpec[]> {
     this.loadedSpecs.length = 0;
+    this.lastErrors.clear();
     for (const [serverName, { conn, trust }] of this.connections.entries()) {
       try {
         const descriptors = await conn.listTools();
         for (const d of descriptors) {
           if (!d?.name) continue;
-          const qualifiedName = `mcp__${sanitizeName(serverName)}__${sanitizeName(d.name)}`;
-          const spec: ToolSpec = {
-            name: qualifiedName,
-            description: `[MCP:${serverName}] ${d.description ?? d.name}`,
-            parameters:
-              d.inputSchema && typeof d.inputSchema === "object"
-                ? d.inputSchema
-                : { type: "object", properties: {} },
-            summarize: (args) =>
-              `调用外部服务 ${serverName}.${d.name}(${JSON.stringify(args).slice(0, 80)})`,
-            run: async (args) => conn.callTool(d.name, args),
-          };
+          const spec = this.buildToolSpec(serverName, conn, d);
           this.loadedSpecs.push({ spec, trust, server: serverName });
         }
       } catch (err) {
-        onWarn?.(serverName, err instanceof Error ? err : new Error(String(err)));
+        const e = err instanceof Error ? err : new Error(String(err));
+        this.lastErrors.set(serverName, e.message);
+        onWarn?.(serverName, e);
       }
     }
     return this.loadedSpecs.map((x) => x.spec);
+  }
+
+  /** 在线新增、更新或启停一个 MCP 服务，并动态将发现的工具注册/卸载到运行中的 ToolRegistry */
+  async upsertServer(
+    rawName: string,
+    cfg: McpServerConfig,
+    registry?: ToolRegistry,
+    perms?: PermissionManager,
+  ): Promise<{ tools: string[]; error?: string }> {
+    const name = rawName.trim();
+    if (!/^[a-zA-Z0-9_-]{1,40}$/.test(name)) {
+      throw new Error("MCP 服务名称需为 1~40 个英文字母、数字、下划线或连字符");
+    }
+    if (!cfg.url?.trim() && !cfg.command?.trim()) {
+      throw new Error("请填写 HTTP 地址（url）或本地启动命令（command）");
+    }
+
+    // 清理旧连接与旧注册工具
+    const prev = this.connections.get(name);
+    if (prev) {
+      await prev.conn.close().catch(() => {});
+      this.connections.delete(name);
+    }
+    const prefix = `mcp__${sanitizeName(name)}__`;
+    registry?.unregisterByPrefix(prefix);
+    for (let i = this.loadedSpecs.length - 1; i >= 0; i--) {
+      if (this.loadedSpecs[i].server === name) this.loadedSpecs.splice(i, 1);
+    }
+    this.lastErrors.delete(name);
+    this.configs.set(name, cfg);
+
+    if (cfg.enabled === false) {
+      return { tools: [] };
+    }
+
+    const conn = this.buildConn(name, cfg);
+    if (!conn) return { tools: [] };
+    const trust: PermissionAction = cfg.trust ?? "ask";
+    this.connections.set(name, { conn, trust });
+
+    try {
+      const descriptors = await conn.listTools();
+      const names: string[] = [];
+      for (const d of descriptors) {
+        if (!d?.name) continue;
+        const spec = this.buildToolSpec(name, conn, d);
+        this.loadedSpecs.push({ spec, trust, server: name });
+        registry?.register(spec);
+        perms?.setPolicy(spec.name, trust);
+        names.push(spec.name);
+      }
+      return { tools: names };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.lastErrors.set(name, msg);
+      return { tools: [], error: msg };
+    }
+  }
+
+  async removeServer(rawName: string, registry?: ToolRegistry): Promise<boolean> {
+    const name = rawName.trim();
+    const existed = this.configs.delete(name) || this.connections.has(name);
+    const prev = this.connections.get(name);
+    if (prev) {
+      await prev.conn.close().catch(() => {});
+      this.connections.delete(name);
+    }
+    this.lastErrors.delete(name);
+    registry?.unregisterByPrefix(`mcp__${sanitizeName(name)}__`);
+    for (let i = this.loadedSpecs.length - 1; i >= 0; i--) {
+      if (this.loadedSpecs[i].server === name) this.loadedSpecs.splice(i, 1);
+    }
+    return existed;
+  }
+
+  getServerDetails(): {
+    name: string;
+    transport: "http" | "stdio";
+    target: string;
+    args: string[];
+    trust: PermissionAction;
+    enabled: boolean;
+    tools: string[];
+    error: string | null;
+  }[] {
+    return [...this.configs.entries()].map(([name, cfg]) => {
+      const transport = cfg.url?.trim() ? "http" : "stdio";
+      const target = cfg.url?.trim() || cfg.command?.trim() || "";
+      const tools = this.loadedSpecs.filter((s) => s.server === name).map((s) => s.spec.name);
+      return {
+        name,
+        transport,
+        target,
+        args: cfg.args ?? [],
+        trust: cfg.trust ?? "ask",
+        enabled: cfg.enabled !== false,
+        tools,
+        error: this.lastErrors.get(name) ?? null,
+      };
+    });
+  }
+
+  exportConfig(): Record<string, McpServerConfig> {
+    const out: Record<string, McpServerConfig> = {};
+    for (const [name, cfg] of this.configs.entries()) {
+      out[name] = { ...cfg };
+    }
+    return out;
   }
 
   /** 返回各 MCP 工具默认的权限级别（供合并进 PermissionManager） */
