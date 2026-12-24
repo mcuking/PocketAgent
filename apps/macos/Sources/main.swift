@@ -329,6 +329,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
             if !window.isKeyWindow || !NSApp.isActive {
                 postNativeNotification(title: title, body: body)
             }
+        } else if type == "pickDirectory" {
+            let panel = NSOpenPanel()
+            panel.canChooseFiles = false
+            panel.canChooseDirectories = true
+            panel.allowsMultipleSelection = false
+            panel.canCreateDirectories = true
+            panel.message = "选择要挂载到 PocketAgent 的本地知识库文件夹"
+            panel.prompt = "选择此文件夹"
+            panel.beginSheetModal(for: window) { [weak self] resp in
+                guard resp == .OK, let url = panel.url else { return }
+                let escaped = url.path
+                    .replacingOccurrences(of: "\\", with: "\\\\")
+                    .replacingOccurrences(of: "'", with: "\\'")
+                self?.webView.evaluateJavaScript(
+                    "window.__onNativeDirPicked && window.__onNativeDirPicked('\(escaped)');",
+                    completionHandler: nil
+                )
+            }
         }
     }
 

@@ -13,8 +13,10 @@
  * 真需要双向时再加，不必现在为了“看起来完整”手写握手和分帧。
  */
 
+import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
+import nodePath from "node:path";
 import type { AddressInfo } from "node:net";
 import type { Router } from "./router.js";
 import { isModelRole, type ProviderModelMeta } from "./models.js";
@@ -31,7 +33,7 @@ import type { ApprovalAnswer, ApprovalBroker } from "./approvals.js";
 import type { ImageAttachment, ProviderProtocol } from "./llm.js";
 import type { ProactiveNotification } from "./proactive.js";
 import type { QuickTunnelManager } from "./tunnel.js";
-import type { VaultAccessMode, VaultManager } from "./vaults.js";
+import { expandHome, type VaultAccessMode, type VaultManager } from "./vaults.js";
 import type { McpHub, McpServerConfig } from "./mcp.js";
 import type { ToolRegistry } from "./tools.js";
 import type { PermissionManager } from "./permissions.js";
@@ -895,6 +897,68 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
       // ======================================================================
       // P15：可视化本地知识库挂载（/vaults）与 MCP 外部工具管理（/mcp）
       // ======================================================================
+
+      // 受口令鉴权保护的本地目录浏览接口（供桌面端与手机端可视化选择要挂载的知识库文件夹）
+      if (path === "/fs/dirs" && req.method === "GET") {
+        const home = os.homedir();
+        const rawTarget = url.searchParams.get("path")?.trim() || home;
+        const showHidden = url.searchParams.get("hidden") === "1";
+        const resolved = expandHome(rawTarget);
+        const parentDir = nodePath.dirname(resolved);
+        const shortcuts = [
+          { label: "🏠 主目录", path: home },
+          { label: "📄 文稿", path: nodePath.join(home, "Documents") },
+          ...(process.platform === "darwin"
+            ? [
+                {
+                  label: "☁️ iCloud 文稿",
+                  path: nodePath.join(
+                    home,
+                    "Library/Mobile Documents/com~apple~CloudDocs/Documents",
+                  ),
+                },
+              ]
+            : []),
+          { label: "🖥 桌面", path: nodePath.join(home, "Desktop") },
+          { label: "⬇️ 下载", path: nodePath.join(home, "Downloads") },
+        ];
+        try {
+          const entries = fs.readdirSync(resolved, { withFileTypes: true });
+          const dirs = entries
+            .filter((e) => {
+              if (!showHidden && e.name.startsWith(".")) return false;
+              if (e.isDirectory()) return true;
+              if (e.isSymbolicLink()) {
+                try {
+                  return fs.statSync(nodePath.join(resolved, e.name)).isDirectory();
+                } catch {
+                  return false;
+                }
+              }
+              return false;
+            })
+            .map((e) => ({
+              name: e.name,
+              path: nodePath.join(resolved, e.name),
+            }))
+            .sort((a, b) => a.name.localeCompare(b.name, "zh-CN"));
+          json(res, 200, {
+            current: resolved,
+            parent: parentDir !== resolved ? parentDir : null,
+            dirs,
+            shortcuts,
+          });
+        } catch (err) {
+          json(res, 400, {
+            error: `无法读取该目录：${err instanceof Error ? err.message : String(err)}`,
+            current: resolved,
+            parent: parentDir !== resolved ? parentDir : null,
+            dirs: [],
+            shortcuts,
+          });
+        }
+        return;
+      }
 
       if (path === "/vaults" && req.method === "GET") {
         json(res, 200, { vaults: opts.vaults ? opts.vaults.listMounts() : [] });
