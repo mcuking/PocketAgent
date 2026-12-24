@@ -300,5 +300,21 @@ describe("P15–P17：零依赖 Office/PDF 文档解析、可视化 Vault/MCP �
     expect(md).toContain("💭 深度思考过程");
     expect(md).toContain("先整理对话结构。");
     expect(md).toContain("这是导出的正式答复。");
+
+    // 4. P18：增量推送通知流接口 GET /notifications?since=... 供 Android 锁屏后台守护服务拉取
+    const beforeTs = Date.now() - 5;
+    srv.broadcastProactive({
+      kind: "reminder",
+      title: "⏰ 定时提醒",
+      body: "15:00 参加架构评审会",
+      at: Date.now() + 2,
+      threadId: "export-demo",
+    });
+    const notifRes = (await (
+      await fetch(`${srv.url}/notifications?since=${beforeTs}&kinds=reminder`)
+    ).json()) as { serverTime: number; items: { kind: string; title: string; body: string }[] };
+    expect(notifRes.items.some((i) => i.kind === "reminder" && i.body.includes("架构评审会"))).toBe(
+      true,
+    );
   });
 });

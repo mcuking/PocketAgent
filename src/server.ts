@@ -200,6 +200,22 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
   /** 2KB 注释垫片：冲破 Cloudflare / Nginx / 运营商反代的 4KB 小包缓冲，确保 SSE 帧 0 延迟送达手机 */
   const ssePad = `:${" ".repeat(2048)}\n`;
 
+  /** 最近推送事件环形缓冲区（供 Android 锁屏后台守护服务低功耗增量拉取提醒、审批与后台任务完成通知） */
+  interface PushFeedItem {
+    id: number;
+    kind: "reminder" | "proactive" | "approval" | "reply";
+    title: string;
+    body: string;
+    threadId?: string;
+    at: number;
+  }
+  let pushSeq = 1;
+  const pushFeed: PushFeedItem[] = [];
+  const recordPushItem = (item: Omit<PushFeedItem, "id">) => {
+    pushFeed.push({ ...item, id: pushSeq++ });
+    if (pushFeed.length > 100) pushFeed.splice(0, pushFeed.length - 100);
+  };
+
   const broadcast = (payload: unknown) => {
     const frame = `data: ${JSON.stringify(payload)}\n${ssePad}\n`;
     for (const client of sseClients) client.write(frame);
@@ -209,6 +225,13 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
     broadcast({ type: "task", task });
   });
   const unsubReply = router.onReplyMessage((ev) => {
+    recordPushItem({
+      kind: "reply",
+      title: `PocketAgent · #${ev.threadId}`,
+      body: ev.text.slice(0, 140),
+      threadId: ev.threadId,
+      at: ev.at,
+    });
     broadcast({
       type: "reply",
       threadId: ev.threadId,
@@ -221,6 +244,15 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
     broadcast(ev);
   });
   const unsubApprovals = opts.approvals?.onEvent((ev) => {
+    if (ev.type === "requested") {
+      recordPushItem({
+        kind: "approval",
+        title: `🔒 待你授权：${ev.ticket.tool}`,
+        body: ev.ticket.summary.slice(0, 140),
+        threadId: "default",
+        at: Date.now(),
+      });
+    }
     broadcast({
       type: ev.type === "requested" ? "approval_requested" : "approval_resolved",
       ticket: ev.ticket,
@@ -512,6 +544,23 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
             updatedAt: t.updatedAt,
           })),
           pendingApprovals: opts.approvals?.listPending() ?? [],
+        });
+        return;
+      }
+
+      // 增量通知流接口：供 Android 前台保活服务在手机锁屏/切后台期间轻量轮询并弹出震动通知
+      if (path === "/notifications" && req.method === "GET") {
+        const since = Number(url.searchParams.get("since") ?? 0);
+        const kindsRaw = url.searchParams.get("kinds")?.trim();
+        const allowedKinds = kindsRaw
+          ? new Set(kindsRaw.split(",").map((s) => s.trim()))
+          : null;
+        const items = pushFeed.filter(
+          (it) => it.at > since && (!allowedKinds || allowedKinds.has(it.kind)),
+        );
+        json(res, 200, {
+          serverTime: Date.now(),
+          items,
         });
         return;
       }
@@ -1478,6 +1527,13 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
     url: `http://${opts.host ?? "127.0.0.1"}:${address.port}`,
     port: address.port,
     broadcastProactive: (notice: ProactiveNotification) => {
+      recordPushItem({
+        kind: notice.kind === "reminder" ? "reminder" : "proactive",
+        title: notice.title,
+        body: notice.body.slice(0, 160),
+        threadId: notice.threadId ?? "default",
+        at: notice.at || Date.now(),
+      });
       broadcast({ type: "proactive", notice });
     },
     close: () =>

@@ -177,6 +177,13 @@ export async function runServe(argv: string[]): Promise<void> {
     );
     if (!gateVerdict.allowed) return;
     line(`⏰ [${rm.threadId}] 定时触发：${rm.text}`);
+    serverHandleRef?.broadcastProactive({
+      kind: "reminder",
+      title: rm.rule ? `⏰ 周期提醒 (${rm.spec})` : "⏰ 定时提醒",
+      body: rm.text,
+      at: Date.now(),
+      threadId: rm.threadId,
+    });
     router.post(
       createEvent("timer", rm.text, {
         threadId: rm.threadId,

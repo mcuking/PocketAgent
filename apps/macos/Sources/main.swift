@@ -13,20 +13,38 @@ struct RuntimeManifest: Decodable {
 }
 
 final class HotKeyBridge {
-    static var onTrigger: (() -> Void)?
-    private var hotKeyRef: EventHotKeyRef?
+    static var onQuickBarTrigger: (() -> Void)?
+    static var onMainWindowTrigger: (() -> Void)?
+    private var quickHotKeyRef: EventHotKeyRef?
+    private var mainHotKeyRef: EventHotKeyRef?
     private var eventHandlerRef: EventHandlerRef?
 
-    func registerOptionSpace() {
+    func registerHotKeys() {
         var eventType = EventTypeSpec(
             eventClass: OSType(kEventClassKeyboard),
             eventKind: UInt32(kEventHotKeyPressed)
         )
         let status = InstallEventHandler(
             GetApplicationEventTarget(),
-            { _, _, _ -> OSStatus in
+            { _, eventRef, _ -> OSStatus in
+                guard let eventRef = eventRef else { return noErr }
+                var hkID = EventHotKeyID()
+                let err = GetEventParameter(
+                    eventRef,
+                    EventParamName(kEventParamDirectObject),
+                    EventParamType(typeEventHotKeyID),
+                    nil,
+                    MemoryLayout<EventHotKeyID>.size,
+                    nil,
+                    &hkID
+                )
+                guard err == noErr else { return noErr }
                 DispatchQueue.main.async {
-                    HotKeyBridge.onTrigger?()
+                    if hkID.id == 1 {
+                        HotKeyBridge.onQuickBarTrigger?()
+                    } else if hkID.id == 2 {
+                        HotKeyBridge.onMainWindowTrigger?()
+                    }
                 }
                 return noErr
             },
@@ -37,35 +55,71 @@ final class HotKeyBridge {
         )
         guard status == noErr else { return }
 
-        let hotKeyID = EventHotKeyID(signature: OSType(0x504B4147), id: 1) // 'PKAG'
+        // 1. ⌥Space -> Spotlight 式极简悬浮输入条
+        let quickID = EventHotKeyID(signature: OSType(0x504B4147), id: 1)
         RegisterEventHotKey(
             UInt32(kVK_Space),
             UInt32(optionKey),
-            hotKeyID,
+            quickID,
             GetApplicationEventTarget(),
             0,
-            &hotKeyRef
+            &quickHotKeyRef
+        )
+
+        // 2. ⌘⇧Space -> 直接切换完整主窗口
+        let mainID = EventHotKeyID(signature: OSType(0x504B4147), id: 2)
+        RegisterEventHotKey(
+            UInt32(kVK_Space),
+            UInt32(cmdKey | shiftKey),
+            mainID,
+            GetApplicationEventTarget(),
+            0,
+            &mainHotKeyRef
         )
     }
 
     deinit {
-        if let ref = hotKeyRef { UnregisterEventHotKey(ref) }
+        if let ref = quickHotKeyRef { UnregisterEventHotKey(ref) }
+        if let ref = mainHotKeyRef { UnregisterEventHotKey(ref) }
         if let handler = eventHandlerRef { RemoveEventHandler(handler) }
     }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUIDelegate, WKNavigationDelegate, WKScriptMessageHandler, UNUserNotificationCenterDelegate {
+/** 无边框毛玻璃悬浮输入面板（支持成为 Key Window 接收键盘输入与 Esc 快速收起） */
+final class QuickLauncherPanel: NSPanel {
+    var onEscape: (() -> Void)?
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+
+    override func cancelOperation(_ sender: Any?) {
+        onEscape?()
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFieldDelegate, WKUIDelegate, WKNavigationDelegate, WKScriptMessageHandler, UNUserNotificationCenterDelegate {
     private var window: NSWindow!
     private var webView: WKWebView!
+    private var quickPanel: QuickLauncherPanel!
+    private var quickInputField: NSTextField!
+    private var quickImageTagButton: NSButton!
+    private var pendingQuickShotBase64: String?
+    private var isCapturingScreen = false
     private var statusItem: NSStatusItem!
+    private var launchAtLoginItem: NSMenuItem!
     private var daemonProcess: Process?
     private var daemonLogHandle: FileHandle?
     private let hotKey = HotKeyBridge()
     private var serverPort: Int = 4318
     private var isQuitting = false
+    private let launchAgentLabel = "com.mcuking.pocketagent"
 
     private var pocketHome: URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".pocketagent")
+    }
+
+    private var launchAgentURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/LaunchAgents/\(launchAgentLabel).plist")
     }
 
     private var serverURL: URL {
@@ -83,16 +137,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let silentBoot = CommandLine.arguments.contains("--hidden")
         NSApp.setActivationPolicy(.regular)
         setupMainMenu()
         setupStatusBar()
-        setupMainWindow()
+        setupMainWindow(showImmediately: !silentBoot)
+        setupQuickLauncherPanel()
         setupNotifications()
 
-        HotKeyBridge.onTrigger = { [weak self] in
+        HotKeyBridge.onQuickBarTrigger = { [weak self] in
+            self?.toggleQuickBar()
+        }
+        HotKeyBridge.onMainWindowTrigger = { [weak self] in
             self?.toggleMainWindow()
         }
-        hotKey.registerOptionSpace()
+        hotKey.registerHotKeys()
 
         ensureDaemonAndLoadUI()
     }
@@ -165,11 +224,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
         }
 
         let menu = NSMenu()
-        menu.addItem(withTitle: "打开主窗口 (⌥Space)", action: #selector(showMainWindow), keyEquivalent: "")
+        menu.addItem(withTitle: "⚡️ 呼出快捷悬浮条 (⌥Space)", action: #selector(showQuickBar), keyEquivalent: "")
+        menu.addItem(withTitle: "📸 框选截屏并提问", action: #selector(captureScreenAndAsk), keyEquivalent: "")
+        menu.addItem(withTitle: "打开完整主窗口 (⌘⇧Space)", action: #selector(showMainWindow), keyEquivalent: "")
+        menu.addItem(.separator())
         menu.addItem(withTitle: "生成今日早间简报", action: #selector(openMorningBriefing), keyEquivalent: "")
         menu.addItem(withTitle: "查看待办与管家", action: #selector(openButlerView), keyEquivalent: "")
         menu.addItem(withTitle: "查看我的画像与记忆", action: #selector(openPersonaView), keyEquivalent: "")
         menu.addItem(.separator())
+        launchAtLoginItem = NSMenuItem(title: "开机自动启动", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
+        launchAtLoginItem.state = isLaunchAtLoginEnabled() ? .on : .off
+        menu.addItem(launchAtLoginItem)
         menu.addItem(withTitle: "📱 手机局域网连接（地址与口令）", action: #selector(enableLanForPhone), keyEquivalent: "")
         menu.addItem(withTitle: "打开数据与配置目录 (~/.pocketagent)", action: #selector(openPocketHome), keyEquivalent: "")
         menu.addItem(withTitle: "在浏览器中打开", action: #selector(openInBrowser), keyEquivalent: "")
@@ -182,7 +247,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
 
     // MARK: - Window & WebView
 
-    private func setupMainWindow() {
+    private func setupMainWindow(showImmediately: Bool = true) {
         let contentController = WKUserContentController()
         contentController.add(self, name: "pocketNative")
 
@@ -216,10 +281,289 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
         window.delegate = self
         window.contentView = webView
         window.isReleasedWhenClosed = false
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        if showImmediately {
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
 
         showBootSplash("正在连接本地常驻助理内核…")
+    }
+
+    // MARK: - Spotlight-Style Floating Quick Bar (⌥Space)
+
+    private func setupQuickLauncherPanel() {
+        let barRect = NSRect(x: 0, y: 0, width: 620, height: 60)
+        quickPanel = QuickLauncherPanel(
+            contentRect: barRect,
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        quickPanel.isOpaque = false
+        quickPanel.backgroundColor = .clear
+        quickPanel.hasShadow = true
+        quickPanel.level = .floating
+        quickPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+        quickPanel.isMovableByWindowBackground = true
+        quickPanel.delegate = self
+        quickPanel.onEscape = { [weak self] in
+            self?.hideQuickBar()
+        }
+
+        let effect = NSVisualEffectView(frame: barRect)
+        effect.autoresizingMask = [.width, .height]
+        effect.material = .hudWindow
+        effect.blendingMode = .behindWindow
+        effect.state = .active
+        effect.wantsLayer = true
+        effect.layer?.cornerRadius = 16
+        effect.layer?.masksToBounds = true
+        effect.layer?.borderWidth = 1
+        effect.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
+
+        let iconView = NSImageView()
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        if let sym = NSImage(systemSymbolName: "sparkles", accessibilityDescription: nil) {
+            let cfg = NSImage.SymbolConfiguration(pointSize: 18, weight: .semibold)
+            iconView.image = sym.withSymbolConfiguration(cfg)
+            iconView.contentTintColor = NSColor(calibratedRed: 0.18, green: 0.83, blue: 0.75, alpha: 1.0)
+        }
+
+        quickInputField = NSTextField()
+        quickInputField.translatesAutoresizingMaskIntoConstraints = false
+        quickInputField.isBordered = false
+        quickInputField.drawsBackground = false
+        quickInputField.focusRingType = .none
+        quickInputField.font = NSFont.systemFont(ofSize: 16.5, weight: .regular)
+        quickInputField.placeholderString = "问 PocketAgent，或记待办/提醒… (回车查看回复 · ⇧回车静默执行)"
+        quickInputField.delegate = self
+        quickInputField.cell?.wraps = false
+        quickInputField.cell?.isScrollable = true
+
+        quickImageTagButton = NSButton(title: "✓ 已附截图 ×", target: self, action: #selector(clearPendingQuickShot))
+        quickImageTagButton.translatesAutoresizingMaskIntoConstraints = false
+        quickImageTagButton.bezelStyle = .recessed
+        quickImageTagButton.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        quickImageTagButton.isHidden = true
+
+        let snapBtn = NSButton(title: "📸", target: self, action: #selector(captureScreenAndAsk))
+        snapBtn.translatesAutoresizingMaskIntoConstraints = false
+        snapBtn.bezelStyle = .inline
+        snapBtn.isBordered = false
+        snapBtn.font = NSFont.systemFont(ofSize: 15)
+        snapBtn.toolTip = "框选屏幕区域附带提问"
+
+        let expandBtn = NSButton(title: "↗", target: self, action: #selector(expandQuickBarToMain))
+        expandBtn.translatesAutoresizingMaskIntoConstraints = false
+        expandBtn.bezelStyle = .inline
+        expandBtn.isBordered = false
+        expandBtn.font = NSFont.systemFont(ofSize: 15, weight: .semibold)
+        expandBtn.toolTip = "展开完整主窗口 (⌘⇧Space)"
+
+        let stack = NSStackView(views: [iconView, quickInputField, quickImageTagButton, snapBtn, expandBtn])
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = 10
+        effect.addSubview(stack)
+
+        NSLayoutConstraint.activate([
+            iconView.widthAnchor.constraint(equalToConstant: 24),
+            snapBtn.widthAnchor.constraint(equalToConstant: 28),
+            expandBtn.widthAnchor.constraint(equalToConstant: 26),
+            stack.leadingAnchor.constraint(equalTo: effect.leadingAnchor, constant: 16),
+            stack.trailingAnchor.constraint(equalTo: effect.trailingAnchor, constant: -14),
+            stack.centerYAnchor.constraint(equalTo: effect.centerYAnchor),
+        ])
+
+        quickPanel.contentView = effect
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        if let w = notification.object as? NSWindow, w === quickPanel, !isCapturingScreen {
+            hideQuickBar()
+        }
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        guard control === quickInputField else { return false }
+        if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+            let silent = NSEvent.modifierFlags.contains(.shift)
+            submitQuickBarInput(silentBackground: silent)
+            return true
+        }
+        if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+            hideQuickBar()
+            return true
+        }
+        return false
+    }
+
+    @objc private func toggleQuickBar() {
+        if quickPanel.isVisible && quickPanel.isKeyWindow {
+            hideQuickBar()
+        } else {
+            showQuickBar()
+        }
+    }
+
+    @objc private func showQuickBar() {
+        let mouseLoc = NSEvent.mouseLocation
+        let activeScreen = NSScreen.screens.first(where: { NSMouseInRect(mouseLoc, $0.frame, false) }) ?? NSScreen.main
+        let vf = activeScreen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 820)
+        let x = vf.midX - 310
+        let y = vf.minY + vf.height * 0.68
+        quickPanel.setFrame(NSRect(x: x, y: y, width: 620, height: 60), display: true)
+        quickPanel.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        quickPanel.makeFirstResponder(quickInputField)
+    }
+
+    private func hideQuickBar() {
+        quickPanel?.orderOut(nil)
+    }
+
+    @objc private func clearPendingQuickShot() {
+        pendingQuickShotBase64 = nil
+        quickImageTagButton.isHidden = true
+    }
+
+    @objc private func expandQuickBarToMain() {
+        let draft = quickInputField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        hideQuickBar()
+        showMainWindow()
+        if !draft.isEmpty {
+            let esc = draft.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "'", with: "\\'")
+            quickInputField.stringValue = ""
+            webView.evaluateJavaScript(
+                "(() => { const el = document.getElementById('chatInput'); if (el) { el.value = '\(esc)'; el.focus(); } })()",
+                completionHandler: nil
+            )
+        }
+    }
+
+    @objc private func captureScreenAndAsk() {
+        isCapturingScreen = true
+        hideQuickBar()
+        let tmpFile = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("pa-snap-\(UUID().uuidString).png")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+            proc.arguments = ["-i", "-x", tmpFile.path]
+            try? proc.run()
+            proc.waitUntilExit()
+            let data = try? Data(contentsOf: tmpFile)
+            try? FileManager.default.removeItem(at: tmpFile)
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.isCapturingScreen = false
+                if let imgData = data, !imgData.isEmpty {
+                    self.pendingQuickShotBase64 = imgData.base64EncodedString()
+                    self.quickImageTagButton.isHidden = false
+                }
+                self.showQuickBar()
+            }
+        }
+    }
+
+    private func submitQuickBarInput(silentBackground: Bool) {
+        let rawText = quickInputField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let shotBase64 = pendingQuickShotBase64
+        if rawText.isEmpty && shotBase64 == nil {
+            hideQuickBar()
+            return
+        }
+        let finalPrompt = rawText.isEmpty ? "请识别并分析这张屏幕截图" : rawText
+        quickInputField.stringValue = ""
+        clearPendingQuickShot()
+        hideQuickBar()
+
+        guard let ingestURL = URL(string: "http://127.0.0.1:\(serverPort)/ingest") else { return }
+        var req = URLRequest(url: ingestURL)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let env = readPocketEnv()
+        if let tok = env["POCKETAGENT_TOKEN"], !tok.isEmpty {
+            req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization")
+        }
+
+        var payload: [String: Any] = [
+            "text": finalPrompt,
+            "thread": "default"
+        ]
+        if let b64 = shotBase64 {
+            payload["images"] = [["base64": b64, "mediaType": "image/png"]]
+        }
+        req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+
+        URLSession.shared.dataTask(with: req) { [weak self] _, _, _ in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if silentBackground {
+                    self.postNativeNotification(title: "⚡️ 已转入后台执行", body: finalPrompt)
+                } else {
+                    self.showMainWindow()
+                    self.webView.evaluateJavaScript(
+                        "window.PocketApp && window.PocketApp.selectThread('default');",
+                        completionHandler: nil
+                    )
+                }
+            }
+        }.resume()
+    }
+
+    // MARK: - Launch at Login (~/Library/LaunchAgents)
+
+    private func isLaunchAtLoginEnabled() -> Bool {
+        FileManager.default.fileExists(atPath: launchAgentURL.path)
+    }
+
+    @objc private func toggleLaunchAtLogin() {
+        if isLaunchAtLoginEnabled() {
+            try? FileManager.default.removeItem(at: launchAgentURL)
+            launchAtLoginItem.state = .off
+            postNativeNotification(title: "已关闭开机自动启动", body: "下次开机将不再自动运行 PocketAgent")
+            return
+        }
+
+        let execPath = Bundle.main.executablePath ?? "/Applications/PocketAgent.app/Contents/MacOS/PocketAgent"
+        let plistContent = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0">
+        <dict>
+            <key>Label</key>
+            <string>\(launchAgentLabel)</string>
+            <key>ProgramArguments</key>
+            <array>
+                <string>\(execPath)</string>
+                <string>--hidden</string>
+            </array>
+            <key>RunAtLoad</key>
+            <true/>
+            <key>KeepAlive</key>
+            <false/>
+            <key>ProcessType</key>
+            <string>Interactive</string>
+        </dict>
+        </plist>
+        """
+
+        do {
+            try FileManager.default.createDirectory(
+                at: launchAgentURL.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try plistContent.write(to: launchAgentURL, atomically: true, encoding: .utf8)
+            launchAtLoginItem.state = .on
+            postNativeNotification(title: "✓ 已开启开机自动启动", body: "每次登录 Mac 时将静默驻留菜单栏并自动拉起助理服务")
+        } catch {
+            let alert = NSAlert()
+            alert.messageText = "写入开机启动项失败"
+            alert.informativeText = error.localizedDescription
+            alert.runModal()
+        }
     }
 
     private func showBootSplash(_ message: String) {
