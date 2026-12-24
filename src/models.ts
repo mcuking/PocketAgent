@@ -351,6 +351,193 @@ export class ModelHub {
     }));
   }
 
+  /** 返回供设置界面可视化编辑的脱敏详情（绝不暴露完整明文密钥） */
+  getProviderDetails(): {
+    name: string;
+    protocol: ProviderProtocol;
+    baseUrl: string;
+    apiKeyEnv: string;
+    hasKey: boolean;
+    maskedKey: string;
+    isDefault: boolean;
+    models: ProviderModelMeta[];
+  }[] {
+    return [...this.providers.entries()].map(([name, p]) => {
+      const rawKey = this.resolveApiKey(p);
+      let maskedKey = "";
+      if (rawKey) {
+        maskedKey =
+          rawKey.length <= 8
+            ? "••••"
+            : `${rawKey.slice(0, 3)}••••${rawKey.slice(-4)}`;
+      }
+      const defaultEnvName = `${name.replace(/[^a-zA-Z0-9]/g, "_").toUpperCase()}_API_KEY`;
+      return {
+        name,
+        protocol: p.protocol ?? "openai-completions",
+        baseUrl: p.baseUrl,
+        apiKeyEnv: p.apiKeyEnv?.trim() || defaultEnvName,
+        hasKey: Boolean(rawKey),
+        maskedKey,
+        isDefault: this.defaultProvider === name,
+        models: p.models ?? [],
+      };
+    });
+  }
+
+  getDefaultProvider(): string | undefined {
+    return this.defaultProvider;
+  }
+
+  /** 运行时注入或更新内存环境变量并清理实例缓存，使新 API Key 立即热生效 */
+  setSecretEnv(envKey: string, value: string): void {
+    const k = envKey.trim();
+    if (!k) return;
+    if (value.trim()) this.env[k] = value.trim();
+    else delete this.env[k];
+    this.instances.clear();
+    this.remoteCache.clear();
+  }
+
+  /** 新增或修改一个模型提供商（零重启在线热生效） */
+  upsertProvider(
+    name: string,
+    entry: ProviderEntryConfig,
+    opts?: { setDefault?: boolean; applyToRoles?: boolean },
+  ): void {
+    const cleanName = name.trim();
+    if (!/^[a-zA-Z0-9_-]{1,40}$/.test(cleanName)) {
+      throw new Error("提供商标识只能包含字母、数字、下划线或连字符（1~40 字符）");
+    }
+    const baseUrl = entry.baseUrl?.trim();
+    if (!baseUrl || !/^https?:\/\//i.test(baseUrl)) {
+      throw new Error("请填写以 http:// 或 https:// 开头的有效接口地址（baseUrl）");
+    }
+    const normalizedEntry: ProviderEntryConfig = {
+      protocol: entry.protocol ?? "openai-completions",
+      baseUrl: baseUrl.replace(/\/+$/, ""),
+      ...(entry.apiKeyEnv?.trim() ? { apiKeyEnv: entry.apiKeyEnv.trim() } : {}),
+      ...(entry.headers && Object.keys(entry.headers).length ? { headers: entry.headers } : {}),
+      ...(entry.timeoutMs ? { timeoutMs: entry.timeoutMs } : {}),
+      models: (entry.models ?? []).filter((m) => m?.id?.trim()).map((m) => ({
+        ...m,
+        id: m.id.trim(),
+      })),
+    };
+    this.providers.set(cleanName, normalizedEntry);
+    for (const k of [...this.instances.keys()]) {
+      if (k === cleanName || k.startsWith(`${cleanName}/`)) this.instances.delete(k);
+    }
+    this.remoteCache.delete(cleanName);
+
+    if (opts?.setDefault || !this.defaultProvider || !this.providers.has(this.defaultProvider)) {
+      this.defaultProvider = cleanName;
+    }
+
+    const models = normalizedEntry.models ?? [];
+    if (models.length > 0 && (opts?.applyToRoles || !this.roles.has("smart"))) {
+      const firstSpec = `${cleanName}/${models[0].id}`;
+      const reasonModel =
+        models.find((m) => /reason|r1|o1|o3|thinking|opus|astra|max/i.test(m.id)) ?? models[0];
+      const fastModel =
+        models.find((m) => /flash|haiku|mini|chat|turbo/i.test(m.id)) ?? models[0];
+      this.roles.set("smart", [firstSpec]);
+      this.roles.set("fast", [`${cleanName}/${fastModel.id}`]);
+      this.roles.set("reasoning", [`${cleanName}/${reasonModel.id}`]);
+    }
+  }
+
+  /** 删除指定提供商并清理关联缓存 */
+  removeProvider(name: string): boolean {
+    const cleanName = name.trim();
+    if (!this.providers.has(cleanName)) return false;
+    this.providers.delete(cleanName);
+    for (const k of [...this.instances.keys()]) {
+      if (k.startsWith(`${cleanName}/`)) this.instances.delete(k);
+    }
+    this.remoteCache.delete(cleanName);
+    if (this.defaultProvider === cleanName) {
+      this.defaultProvider = this.providers.keys().next().value as string | undefined;
+    }
+    for (const role of MODEL_ROLES) {
+      const cur = this.roles.get(role);
+      if (!cur) continue;
+      const filtered = cur.filter((s) => !s.startsWith(`${cleanName}/`));
+      if (filtered.length > 0) this.roles.set(role, filtered);
+      else this.roles.delete(role);
+    }
+    if (!this.roles.has("smart") && this.defaultProvider) {
+      const p = this.providers.get(this.defaultProvider);
+      if (p?.models?.[0]?.id) {
+        this.roles.set("smart", [`${this.defaultProvider}/${p.models[0].id}`]);
+      }
+    }
+    return true;
+  }
+
+  /** 导出脱敏后的持久化配置对象（不写入明文 apiKey，只保留 apiKeyEnv 引用） */
+  exportModelsConfig(): ModelsConfig {
+    const providers: Record<string, ProviderEntryConfig> = {};
+    for (const [name, p] of this.providers.entries()) {
+      const copy: ProviderEntryConfig = {
+        protocol: p.protocol ?? "openai-completions",
+        baseUrl: p.baseUrl,
+        ...(p.apiKeyEnv ? { apiKeyEnv: p.apiKeyEnv } : {}),
+        ...(p.headers ? { headers: p.headers } : {}),
+        ...(p.timeoutMs ? { timeoutMs: p.timeoutMs } : {}),
+        ...(p.models?.length ? { models: p.models } : {}),
+      };
+      providers[name] = copy;
+    }
+    const roles: Partial<Record<ModelRole, string | string[]>> = {};
+    for (const [role, chain] of this.roles.entries()) {
+      if (chain.length > 0) roles[role] = chain;
+    }
+    return {
+      defaultProvider: this.defaultProvider,
+      providers,
+      roles,
+    };
+  }
+
+  /** 在线测试某组提供商参数与 API Key 是否真实连通 */
+  async testProviderConnection(params: {
+    protocol?: ProviderProtocol;
+    baseUrl: string;
+    apiKey?: string;
+    apiKeyEnv?: string;
+    model: string;
+  }): Promise<{ ok: boolean; latencyMs: number; reply?: string; error?: string }> {
+    const resolvedKey =
+      params.apiKey?.trim() ||
+      (params.apiKeyEnv?.trim() ? (this.env[params.apiKeyEnv.trim()]?.trim() ?? "") : "");
+    const probeLlm = createProviderLLM({
+      protocol: params.protocol ?? "openai-completions",
+      baseUrl: params.baseUrl.trim(),
+      apiKey: resolvedKey,
+      model: params.model.trim(),
+      maxTokens: 24,
+      timeoutMs: 12_000,
+    });
+    const t0 = Date.now();
+    try {
+      const res = probeLlm.chat
+        ? await probeLlm.chat([{ role: "user", content: "Reply with exact word: OK" }], { maxTokens: 16 })
+        : { content: await probeLlm.complete([{ role: "user", content: "Reply with exact word: OK" }]), toolCalls: [] };
+      return {
+        ok: true,
+        latencyMs: Date.now() - t0,
+        reply: (res.content || "OK").trim().slice(0, 60),
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        latencyMs: Date.now() - t0,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
   getRoles(): Record<ModelRole, string[]> {
     const out = {} as Record<ModelRole, string[]>;
     for (const r of MODEL_ROLES) {

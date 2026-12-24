@@ -159,11 +159,12 @@ export function renderCompanionHtml(): string {
   .thread-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
   .thread-act {
     border: none; background: transparent; color: var(--muted); cursor: pointer;
-    font-size: 11.5px; padding: 4px 6px; border-radius: 6px; opacity: 0; flex-shrink: 0;
+    font-size: 11.5px; padding: 4px 5px; border-radius: 6px; opacity: 0; flex-shrink: 0;
     transition: opacity 0.15s ease;
   }
   .thread-row:hover .thread-act, .thread-row.active .thread-act { opacity: 0.85; }
   .thread-act:hover { background: var(--border); color: var(--text); opacity: 1 !important; }
+  .thread-act.danger:hover { color: var(--danger); }
   .archive-section { border-top: 1px solid var(--border); margin-top: 8px; padding-top: 6px; flex-shrink: 0; }
   .archive-toggle {
     width: 100%; border: none; background: transparent; color: var(--muted);
@@ -347,6 +348,29 @@ export function renderCompanionHtml(): string {
   .msg-meta { font-size: 11px; color: var(--muted); padding: 0 4px; }
   .msg-imgs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 4px; max-width: 100%; }
   .msg-imgs img { max-height: 140px; max-width: 100%; border-radius: 10px; border: 1px solid var(--border); }
+
+  /* Collapsible Reasoning / Thinking Block & Streaming Cursor (P13) */
+  .think-box {
+    margin: 0 0 8px; border-radius: 9px; border: 1px solid var(--border);
+    background: var(--panel-subtle); overflow: hidden; font-size: 12.5px;
+  }
+  .think-box summary {
+    padding: 6px 10px; cursor: pointer; color: var(--muted); font-weight: 600;
+    user-select: none; list-style: none; display: flex; align-items: center; gap: 6px;
+  }
+  .think-box summary::-webkit-details-marker { display: none; }
+  .think-box summary::before { content: "▸"; font-size: 11px; transition: transform 0.15s ease; }
+  .think-box[open] summary::before { transform: rotate(90deg); }
+  .think-body {
+    padding: 8px 10px; border-top: 1px solid var(--border); color: var(--muted);
+    white-space: pre-wrap; line-height: 1.55; max-height: 240px; overflow-y: auto;
+    font-size: 12px; overflow-wrap: anywhere;
+  }
+  .stream-cursor {
+    display: inline-block; color: var(--accent); font-weight: 700; margin-left: 2px;
+    animation: blinkCur 0.85s steps(1) infinite;
+  }
+  @keyframes blinkCur { 0%, 50% { opacity: 1; } 51%, 100% { opacity: 0; } }
 
   /* Animated Thinking / Sending Bubble */
   .thinking-bubble {
@@ -725,6 +749,53 @@ export function renderCompanionHtml(): string {
             <div id="connInfoBox" style="font-size:13.5px;line-height:1.65">加载中…</div>
           </div>
 
+          <div class="card full">
+            <div class="card-head">
+              <h3 class="card-title">🔑 模型提供商与个人 API Key 配置</h3>
+              <button class="btn primary" onclick="toggleProviderForm()">+ 新增 / 配置个人 Key</button>
+            </div>
+            <div id="providerFormWrap" style="display:none;margin-bottom:14px;padding:13px;border-radius:12px;border:1px solid var(--border);background:var(--panel-subtle)">
+              <div style="font-size:12px;color:var(--muted);margin-bottom:8px">一键填入常用厂商模板（密钥将加密权限写入本机 <code>~/.pocketagent/.env</code>，绝不进代码库）：</div>
+              <div class="filter-pills" style="margin-bottom:10px">
+                <button class="filter-pill" onclick="fillProviderPreset('deepseek')">DeepSeek 官方</button>
+                <button class="filter-pill" onclick="fillProviderPreset('claude')">Anthropic Claude</button>
+                <button class="filter-pill" onclick="fillProviderPreset('openai')">OpenAI 官方</button>
+                <button class="filter-pill" onclick="fillProviderPreset('siliconflow')">硅基流动 (含 bge/Qwen)</button>
+                <button class="filter-pill" onclick="fillProviderPreset('ollama')">本地 Ollama (免 Key)</button>
+              </div>
+              <div class="row">
+                <input class="input" id="provName" placeholder="提供商标识（如 deepseek / claude）" />
+                <select class="select-sm" id="provProto">
+                  <option value="openai-completions">OpenAI 兼容 (/chat/completions)</option>
+                  <option value="openai-responses">OpenAI Responses (/responses)</option>
+                  <option value="anthropic-messages">Anthropic 原生 (/messages)</option>
+                </select>
+              </div>
+              <div class="row">
+                <input class="input" id="provBaseUrl" placeholder="接口 Base URL（如 https://api.deepseek.com/v1）" />
+              </div>
+              <div class="row">
+                <input class="input" id="provKeyEnv" placeholder="环境变量名（如 DEEPSEEK_API_KEY）" />
+                <input class="input" id="provApiKey" type="password" placeholder="填入个人 API Key（留空保留原密钥）" />
+              </div>
+              <div class="row">
+                <input class="input" id="provModels" placeholder="可用模型 ID（逗号分隔，如 deepseek-chat, deepseek-reasoner）" />
+              </div>
+              <div class="row" style="justify-content:space-between;margin-bottom:4px">
+                <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;cursor:pointer">
+                  <input type="checkbox" id="provApplyRoles" checked />
+                  <span>同时设为默认主力模型（自动绑定 smart / fast / reasoning 槽位）</span>
+                </label>
+                <div style="display:flex;gap:8px;flex-wrap:wrap">
+                  <button class="btn" onclick="testProviderUI()">⚡ 测试连通性</button>
+                  <button class="btn primary" onclick="saveProviderUI()">保存并立即生效</button>
+                </div>
+              </div>
+              <div id="provTestStatus" style="font-size:12px;margin-top:6px"></div>
+            </div>
+            <div id="providersListBox">加载中…</div>
+          </div>
+
           <div class="card">
             <div class="card-head">
               <h3 class="card-title">⚡ 多模型角色分层路由</h3>
@@ -798,6 +869,7 @@ const state = {
   showArchived: false,
   runningThreads: new Set(),
   thinkingByThread: {},
+  streamingByThread: {},
   sendingThreads: new Set(),
   lastRenderSig: '',
   memLayerFilter: '',
@@ -893,6 +965,21 @@ function uiAlert(title, body = '') {
     descEl.style.display = body ? 'block' : 'none';
     document.getElementById('paModalInput').style.display = 'none';
     document.getElementById('paModalCancelBtn').style.display = 'none';
+    document.getElementById('paModalMask').classList.add('open');
+    setTimeout(() => document.getElementById('paModalOkBtn').focus(), 20);
+  });
+}
+
+function uiConfirm(title, body = '') {
+  return new Promise((resolve) => {
+    modalResolver = (v) => resolve(Boolean(v));
+    modalIsInput = false;
+    document.getElementById('paModalTitle').textContent = title;
+    const descEl = document.getElementById('paModalDesc');
+    descEl.textContent = body;
+    descEl.style.display = body ? 'block' : 'none';
+    document.getElementById('paModalInput').style.display = 'none';
+    document.getElementById('paModalCancelBtn').style.display = 'inline-block';
     document.getElementById('paModalMask').classList.add('open');
     setTimeout(() => document.getElementById('paModalOkBtn').focus(), 20);
   });
@@ -1013,7 +1100,7 @@ function switchView(v) {
   updateTopbarByView();
   if (v === 'butler') refreshButlerData();
   if (v === 'persona') loadMemoriesUI();
-  if (v === 'settings') { refreshConnInfoUI(); refreshModelsUI(false); refreshUsageUI(); }
+  if (v === 'settings') { refreshConnInfoUI(); refreshProvidersUI(); refreshModelsUI(false); refreshUsageUI(); }
 }
 
 function renderThreads() {
@@ -1024,13 +1111,17 @@ function renderThreads() {
 
   box.innerHTML = activeNames.map((t) => {
     const busy = state.runningThreads.has(t) || Boolean(state.thinkingByThread[t]);
-    const canArchive = t !== 'default';
+    const canManage = t !== 'default';
     return '<div class="thread-row ' + (t === state.activeThread ? 'active' : '') + '">' +
       '<button class="thread-item" onclick="selectThread(\\'' + escapeHtml(t) + '\\')">' +
         '<span class="thread-name"># ' + escapeHtml(t) + '</span>' +
         (busy ? '<span class="pulse"></span>' : '') +
       '</button>' +
-      (canArchive ? '<button class="thread-act" title="归档此会话" onclick="archiveThreadUI(event, \\'' + escapeHtml(t) + '\\', true)">归档</button>' : '') +
+      (canManage
+        ? '<button class="thread-act" title="重命名会话" onclick="renameThreadUI(event, \\'' + escapeHtml(t) + '\\')">改名</button>' +
+          '<button class="thread-act" title="归档此会话" onclick="archiveThreadUI(event, \\'' + escapeHtml(t) + '\\', true)">归档</button>' +
+          '<button class="thread-act danger" title="彻底删除会话" onclick="deleteThreadUI(event, \\'' + escapeHtml(t) + '\\')">×</button>'
+        : '') +
     '</div>';
   }).join('');
 
@@ -1047,6 +1138,7 @@ function renderThreads() {
           '<span class="thread-name"># ' + escapeHtml(t) + '</span>' +
         '</button>' +
         '<button class="thread-act" style="opacity:0.9;color:var(--accent)" title="恢复到活跃列表" onclick="archiveThreadUI(event, \\'' + escapeHtml(t) + '\\', false)">恢复</button>' +
+        '<button class="thread-act danger" style="opacity:0.85" title="彻底删除" onclick="deleteThreadUI(event, \\'' + escapeHtml(t) + '\\')">×</button>' +
       '</div>'
     ).join('');
   } else {
@@ -1194,6 +1286,11 @@ async function loadThreadHistory(t) {
   try {
     const data = await api('/sessions/' + encodeURIComponent(t));
     reconcileThreadMessages(t, data.messages || []);
+    if (data.streaming && (data.streaming.content || data.streaming.reasoning)) {
+      state.streamingByThread[t] = data.streaming;
+    } else {
+      delete state.streamingByThread[t];
+    }
     if (data.busy) {
       state.thinkingByThread[t] = data.thinkingDetail || state.thinkingByThread[t] || '正在思考…';
       ensureReplyPolling(t);
@@ -1220,18 +1317,21 @@ function reconcileThreadMessages(thread, serverMsgs) {
 function renderMessages() {
   const box = document.getElementById('messages');
   const list = state.messagesByThread[state.activeThread] || [];
+  const liveStream = state.streamingByThread[state.activeThread];
+  const hasLiveStream = Boolean(liveStream && (liveStream.content || liveStream.reasoning));
   const activeThinking = state.thinkingByThread[state.activeThread] || (state.runningThreads.has(state.activeThread) ? '后台执行任务中…' : '');
   const lastMsg = list[list.length - 1];
   const sig = [
     state.activeThread,
     list.length,
-    lastMsg ? (lastMsg.role + ':' + (lastMsg.sending ? '1' : '0') + ':' + String(lastMsg.content || '').length) : 'empty',
+    lastMsg ? (lastMsg.role + ':' + (lastMsg.sending ? '1' : '0') + ':' + String(lastMsg.content || '').length + ':' + String(lastMsg.reasoning || '').length) : 'empty',
+    hasLiveStream ? (String(liveStream.reasoning || '').length + ':' + String(liveStream.content || '').length) : 'nostream',
     activeThinking
   ].join('|');
   if (sig === state.lastRenderSig) return;
   state.lastRenderSig = sig;
 
-  if (list.length === 0 && !activeThinking) {
+  if (list.length === 0 && !activeThinking && !hasLiveStream) {
     box.innerHTML =
       '<div class="empty-hero">' +
       '<img src="/icon.svg" style="width:52px;height:52px;border-radius:14px" />' +
@@ -1254,14 +1354,36 @@ function renderMessages() {
     const metaText = m.sending
       ? '发送中…'
       : (m.at ? new Date(m.at).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false }) : '');
+    const thinkHtml = m.reasoning
+      ? '<details class="think-box">' +
+          '<summary>💭 深度思考过程（' + m.reasoning.length + ' 字 · 点击展开）</summary>' +
+          '<div class="think-body">' + escapeHtml(m.reasoning) + '</div>' +
+        '</details>'
+      : '';
     return '<div class="msg ' + role + '">' +
       (imgs ? '<div class="msg-imgs">' + imgs + '</div>' : '') +
-      '<div class="bubble">' + renderMarkdown(m.content || '') + '</div>' +
+      '<div class="bubble">' + thinkHtml + renderMarkdown(m.content || '') + '</div>' +
       (metaText ? '<div class="msg-meta">' + escapeHtml(metaText) + '</div>' : '') +
       '</div>';
   }).join('');
 
-  if (activeThinking) {
+  if (hasLiveStream) {
+    const rText = liveStream.reasoning || '';
+    const cText = liveStream.content || '';
+    const liveThinkHtml = rText
+      ? '<details class="think-box" ' + (cText ? '' : 'open') + '>' +
+          '<summary>💭 ' + (cText ? ('深度思考已完成（' + rText.length + ' 字）') : '正在深度思考…') + '</summary>' +
+          '<div class="think-body">' + escapeHtml(rText) + (cText ? '' : '▍') + '</div>' +
+        '</details>'
+      : '';
+    html +=
+      '<div class="msg assistant">' +
+        '<div class="bubble">' +
+          liveThinkHtml +
+          (cText ? (renderMarkdown(cText) + '<span class="stream-cursor">▍</span>') : '') +
+        '</div>' +
+      '</div>';
+  } else if (activeThinking) {
     html +=
       '<div class="msg assistant">' +
         '<div class="bubble thinking-bubble">' +
@@ -1362,6 +1484,7 @@ function ensureReplyPolling(thread, minMessages = 0) {
       const gotReply = srvMsgs.length >= minMessages && lastRole === 'assistant' && !(data && data.busy);
       if (gotReply || (!(data && data.busy) && Date.now() - startedAt > 2500)) {
         delete state.thinkingByThread[thread];
+        delete state.streamingByThread[thread];
         delete pollTimers[thread];
         renderThreads();
         if (thread === state.activeThread) renderMessages();
@@ -1369,15 +1492,16 @@ function ensureReplyPolling(thread, minMessages = 0) {
       }
     } catch {}
     if (Date.now() - startedAt < 120000) {
-      pollTimers[thread] = setTimeout(step, 1000);
+      pollTimers[thread] = setTimeout(step, 450);
     } else {
       delete state.thinkingByThread[thread];
+      delete state.streamingByThread[thread];
       delete pollTimers[thread];
       renderThreads();
       if (thread === state.activeThread) renderMessages();
     }
   };
-  pollTimers[thread] = setTimeout(step, 800);
+  pollTimers[thread] = setTimeout(step, 400);
 }
 
 async function syncFromServer(thread) {
@@ -1395,6 +1519,11 @@ async function syncFromServer(thread) {
   const prevLen = prevMsgs.length;
   if (!state.sendingThreads.has(th) && (srvMsgs.length >= prevLen || !state.thinkingByThread[th])) {
     state.messagesByThread[th] = srvMsgs;
+  }
+  if (data.streaming && (data.streaming.content || data.streaming.reasoning)) {
+    state.streamingByThread[th] = data.streaming;
+  } else {
+    delete state.streamingByThread[th];
   }
   if (data.busy) {
     state.thinkingByThread[th] = data.thinkingDetail || state.thinkingByThread[th] || '正在思考…';
@@ -1735,6 +1864,198 @@ async function toggleTunnelUI(enable) {
   }
 }
 
+/* Visual Provider & Personal API Key Manager (P14) */
+const PROVIDER_PRESETS = {
+  deepseek: {
+    name: 'deepseek',
+    protocol: 'openai-completions',
+    baseUrl: 'https://api.deepseek.com/v1',
+    apiKeyEnv: 'DEEPSEEK_API_KEY',
+    models: 'deepseek-chat, deepseek-reasoner',
+  },
+  claude: {
+    name: 'anthropic',
+    protocol: 'anthropic-messages',
+    baseUrl: 'https://api.anthropic.com/v1',
+    apiKeyEnv: 'ANTHROPIC_API_KEY',
+    models: 'claude-sonnet-4-5, claude-haiku-4-5',
+  },
+  openai: {
+    name: 'openai',
+    protocol: 'openai-responses',
+    baseUrl: 'https://api.openai.com/v1',
+    apiKeyEnv: 'OPENAI_API_KEY',
+    models: 'gpt-4o, o3-mini',
+  },
+  siliconflow: {
+    name: 'siliconflow',
+    protocol: 'openai-completions',
+    baseUrl: 'https://api.siliconflow.cn/v1',
+    apiKeyEnv: 'SILICONFLOW_API_KEY',
+    models: 'deepseek-ai/DeepSeek-V3, Qwen/Qwen2.5-72B-Instruct',
+  },
+  ollama: {
+    name: 'ollama',
+    protocol: 'openai-completions',
+    baseUrl: 'http://127.0.0.1:11434/v1',
+    apiKeyEnv: 'OLLAMA_API_KEY',
+    models: 'qwen2.5:7b, llama3.2',
+  },
+};
+
+function toggleProviderForm(forceOpen) {
+  const wrap = document.getElementById('providerFormWrap');
+  const open = forceOpen !== undefined ? forceOpen : (wrap.style.display === 'none');
+  wrap.style.display = open ? 'block' : 'none';
+  document.getElementById('provTestStatus').textContent = '';
+}
+
+function fillProviderPreset(key) {
+  const p = PROVIDER_PRESETS[key];
+  if (!p) return;
+  document.getElementById('provName').value = p.name;
+  document.getElementById('provProto').value = p.protocol;
+  document.getElementById('provBaseUrl').value = p.baseUrl;
+  document.getElementById('provKeyEnv').value = p.apiKeyEnv;
+  document.getElementById('provModels').value = p.models;
+  document.getElementById('provApiKey').value = '';
+  document.getElementById('provApiKey').focus();
+}
+
+let cachedProviders = [];
+async function refreshProvidersUI() {
+  const box = document.getElementById('providersListBox');
+  try {
+    const data = await api('/providers');
+    cachedProviders = data.providers || [];
+    if (cachedProviders.length === 0) {
+      box.innerHTML = '<div style="color:var(--muted);font-size:13px">尚未配置任何模型提供商，点击右上角「+ 新增 / 配置个人 Key」一键添加。</div>';
+      return;
+    }
+    box.innerHTML = cachedProviders.map((p, idx) => {
+      const modelTags = (p.models || []).map((m) => '<span class="tag">' + escapeHtml(m.id) + '</span>').join(' ');
+      const keyTag = p.hasKey
+        ? '<span class="tag" style="color:var(--accent)">🔑 已配密钥 (' + escapeHtml(p.maskedKey) + ')</span>'
+        : '<span class="tag" style="color:var(--warn)">⚠ 未配密钥 (' + escapeHtml(p.apiKeyEnv) + ')</span>';
+      return '<div class="list-item">' +
+        '<div>' +
+          '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
+            '<strong>' + escapeHtml(p.name) + '</strong>' +
+            (p.isDefault ? '<span class="tag" style="background:var(--accent-soft);color:var(--accent)">默认</span>' : '') +
+            '<span class="tag">' + escapeHtml(p.protocol) + '</span>' +
+            keyTag +
+          '</div>' +
+          '<div style="font-size:12px;color:var(--muted);margin:3px 0">' + escapeHtml(p.baseUrl) + '</div>' +
+          (modelTags ? '<div style="display:flex;gap:4px;flex-wrap:wrap;margin-top:4px">' + modelTags + '</div>' : '') +
+        '</div>' +
+        '<div style="display:flex;gap:6px;flex-shrink:0">' +
+          '<button class="icon-btn" onclick="editProviderUI(' + idx + ')">编辑</button>' +
+          '<button class="icon-btn" style="color:var(--danger)" onclick="deleteProviderUI(\\'' + escapeHtml(p.name) + '\\')">删除</button>' +
+        '</div>' +
+      '</div>';
+    }).join('');
+  } catch (e) {
+    box.textContent = '读取提供商失败：' + e.message;
+  }
+}
+
+function editProviderUI(idx) {
+  const p = cachedProviders[idx];
+  if (!p) return;
+  toggleProviderForm(true);
+  document.getElementById('provName').value = p.name;
+  document.getElementById('provProto').value = p.protocol;
+  document.getElementById('provBaseUrl').value = p.baseUrl;
+  document.getElementById('provKeyEnv').value = p.apiKeyEnv;
+  document.getElementById('provApiKey').value = '';
+  document.getElementById('provModels').value = (p.models || []).map((m) => m.id).join(', ');
+  document.getElementById('provApplyRoles').checked = false;
+  document.getElementById('provTestStatus').textContent = '正在编辑 [' + p.name + ']（密钥框留空代表继续沿用原密钥 ' + (p.maskedKey || '') + '）';
+}
+
+async function testProviderUI() {
+  const st = document.getElementById('provTestStatus');
+  const baseUrl = document.getElementById('provBaseUrl').value.trim();
+  const models = document.getElementById('provModels').value.split(',').map((s) => s.trim()).filter(Boolean);
+  if (!baseUrl || models.length === 0) {
+    st.style.color = 'var(--warn)';
+    st.textContent = '请先填写接口 Base URL 和至少一个模型 ID';
+    return;
+  }
+  st.style.color = 'var(--muted)';
+  st.textContent = '正在向 ' + models[0] + ' 发送探活请求…';
+  try {
+    const res = await api('/providers/test', {
+      method: 'POST',
+      body: JSON.stringify({
+        protocol: document.getElementById('provProto').value,
+        baseUrl,
+        apiKeyEnv: document.getElementById('provKeyEnv').value.trim(),
+        apiKey: document.getElementById('provApiKey').value.trim(),
+        model: models[0],
+      }),
+    });
+    if (res.ok) {
+      st.style.color = 'var(--accent)';
+      st.textContent = '✓ 连通成功（耗时 ' + res.latencyMs + 'ms，模型响应：' + (res.reply || 'OK') + '）';
+    } else {
+      st.style.color = 'var(--danger)';
+      st.textContent = '✗ 连通失败（' + res.latencyMs + 'ms）：' + (res.error || '未知错误');
+    }
+  } catch (e) {
+    st.style.color = 'var(--danger)';
+    st.textContent = '✗ 请求异常：' + e.message;
+  }
+}
+
+async function saveProviderUI() {
+  const name = document.getElementById('provName').value.trim();
+  const protocol = document.getElementById('provProto').value;
+  const baseUrl = document.getElementById('provBaseUrl').value.trim();
+  const apiKeyEnv = document.getElementById('provKeyEnv').value.trim();
+  const apiKey = document.getElementById('provApiKey').value.trim();
+  const models = document.getElementById('provModels').value.split(',').map((s) => s.trim()).filter(Boolean);
+  const applyToRoles = document.getElementById('provApplyRoles').checked;
+
+  if (!name || !baseUrl || models.length === 0) {
+    await uiAlert('请补全必填项', '提供商标识、接口 Base URL 以及至少一个模型 ID 不能为空。');
+    return;
+  }
+  try {
+    await api('/providers', {
+      method: 'POST',
+      body: JSON.stringify({
+        name,
+        protocol,
+        baseUrl,
+        apiKeyEnv: apiKeyEnv || undefined,
+        apiKey: apiKey || undefined,
+        models,
+        setDefault: applyToRoles,
+        applyToRoles,
+      }),
+    });
+    document.getElementById('provApiKey').value = '';
+    toggleProviderForm(false);
+    await Promise.all([refreshProvidersUI(), refreshModelsUI(false)]);
+    uiToast('已保存提供商 [' + name + '] 并立即热生效 ✓');
+  } catch (e) {
+    await uiAlert('保存失败', e.message);
+  }
+}
+
+async function deleteProviderUI(name) {
+  const ok = await uiConfirm('删除模型提供商 [' + name + ']？', '删除后将从 config.json 中移除该提供商配置。');
+  if (!ok) return;
+  try {
+    await api('/providers/' + encodeURIComponent(name), { method: 'DELETE' });
+    await Promise.all([refreshProvidersUI(), refreshModelsUI(false)]);
+    uiToast('已删除提供商 [' + name + ']');
+  } catch (e) {
+    await uiAlert('删除失败', e.message);
+  }
+}
+
 async function refreshModelsUI(refresh) {
   const data = await api('/models' + (refresh ? '?refresh=1' : ''));
   state.modelOptions = data.models || [];
@@ -1805,11 +2126,19 @@ function connectEvents() {
       if (msg.type === 'reply') {
         const th = msg.threadId || 'default';
         state.threads.add(th);
+        delete state.streamingByThread[th];
         const list = state.messagesByThread[th] || [];
         const last = list[list.length - 1];
         if (!last || last.role !== 'assistant' || last.content !== msg.text) {
-          list.push({ role: 'assistant', content: msg.text, at: msg.at || Date.now() });
+          list.push({
+            role: 'assistant',
+            content: msg.text,
+            ...(msg.reasoning ? { reasoning: msg.reasoning } : {}),
+            at: msg.at || Date.now(),
+          });
           state.messagesByThread[th] = list;
+        } else if (msg.reasoning && !last.reasoning) {
+          last.reasoning = msg.reasoning;
         }
         if (!state.runningThreads.has(th)) {
           delete state.thinkingByThread[th];
@@ -1817,10 +2146,18 @@ function connectEvents() {
         renderThreads();
         if (th === state.activeThread) renderMessages();
         notifyHost('PocketAgent · #' + th, msg.text.slice(0, 90));
+      } else if (msg.type === 'stream_delta') {
+        const th = msg.threadId || 'default';
+        state.streamingByThread[th] = { content: msg.content || '', reasoning: msg.reasoning || '' };
+        if (th === state.activeThread) renderMessages();
       } else if (msg.type === 'thinking') {
         const th = msg.threadId || 'default';
-        if (msg.busy) state.thinkingByThread[th] = msg.detail || '正在思考…';
-        else delete state.thinkingByThread[th];
+        if (msg.busy) {
+          state.thinkingByThread[th] = msg.detail || '正在思考…';
+        } else {
+          delete state.thinkingByThread[th];
+          delete state.streamingByThread[th];
+        }
         renderThreads();
         if (th === state.activeThread) renderMessages();
       } else if (msg.type === 'thread_model') {
@@ -1835,6 +2172,14 @@ function connectEvents() {
           if (msg.archived) state.archivedThreads.add(th);
           else state.archivedThreads.delete(th);
           renderThreads();
+        }
+      } else if (msg.type === 'session_renamed') {
+        if (msg.oldThreadId && msg.newThreadId) {
+          applyLocalRename(msg.oldThreadId, msg.newThreadId);
+        }
+      } else if (msg.type === 'session_deleted') {
+        if (msg.threadId) {
+          applyLocalDelete(msg.threadId).catch(() => {});
         }
       } else if (msg.type === 'task' && msg.task) {
         const idx = state.tasks.findIndex((t) => t.id === msg.task.id);
@@ -1933,6 +2278,80 @@ setInterval(() => {
     syncFromServer(state.activeThread).catch(() => {});
   }
 }, 3500);
+
+async function renameThreadUI(ev, oldName) {
+  ev.stopPropagation();
+  const next = await uiPrompt('重命名会话', oldName, '输入新的会话名称（聊天记录与绑定的模型会自动迁移）：');
+  if (!next || !next.trim()) return;
+  const clean = next.trim().replace(/^#+\\s*/, '');
+  if (!clean || clean === oldName) return;
+  try {
+    await api('/sessions/' + encodeURIComponent(oldName) + '/rename', {
+      method: 'POST',
+      body: JSON.stringify({ newThreadId: clean }),
+    });
+    applyLocalRename(oldName, clean);
+    uiToast('已重命名为 # ' + clean);
+  } catch (e) {
+    await uiAlert('重命名失败', e.message);
+  }
+}
+
+function applyLocalRename(from, to) {
+  const rebuilt = new Set();
+  for (const item of state.threads) rebuilt.add(item === from ? to : item);
+  rebuilt.add(to);
+  state.threads = rebuilt;
+  localStorage.setItem('pa_custom_threads', JSON.stringify([...state.threads]));
+  if (state.messagesByThread[from]) {
+    state.messagesByThread[to] = state.messagesByThread[from];
+    delete state.messagesByThread[from];
+  }
+  if (state.threadModels[from]) {
+    state.threadModels[to] = state.threadModels[from];
+    delete state.threadModels[from];
+  }
+  if (state.archivedThreads.has(from)) {
+    state.archivedThreads.delete(from);
+    state.archivedThreads.add(to);
+  }
+  if (state.activeThread === from) {
+    state.activeThread = to;
+    localStorage.setItem('pa_thread', to);
+  }
+  state.lastRenderSig = '';
+  renderThreads();
+  renderMessages();
+}
+
+async function deleteThreadUI(ev, thread) {
+  ev.stopPropagation();
+  const ok = await uiConfirm('彻底删除会话 # ' + thread + '？', '删除后该会话的本地聊天记录文件将被物理清除（如果只是暂时不用，建议点「归档」）。');
+  if (!ok) return;
+  try {
+    await api('/sessions/' + encodeURIComponent(thread), { method: 'DELETE' });
+    await applyLocalDelete(thread);
+    uiToast('已删除会话 # ' + thread);
+  } catch (e) {
+    await uiAlert('删除失败', e.message);
+  }
+}
+
+async function applyLocalDelete(thread) {
+  state.threads.delete(thread);
+  state.archivedThreads.delete(thread);
+  delete state.messagesByThread[thread];
+  delete state.threadModels[thread];
+  delete state.thinkingByThread[thread];
+  delete state.streamingByThread[thread];
+  localStorage.setItem('pa_custom_threads', JSON.stringify([...state.threads]));
+  if (state.activeThread === thread) {
+    const fallback = [...state.threads].find((x) => !state.archivedThreads.has(x)) || 'default';
+    await selectThread(fallback);
+  } else {
+    renderThreads();
+  }
+}
 
 window.PocketApp = { quickAsk, switchView, selectThread, loadBriefing };
 if ('Notification' in window && Notification.permission === 'default') {

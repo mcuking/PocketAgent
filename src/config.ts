@@ -111,6 +111,69 @@ export function configPath(): string {
   return path.join(stateDir(), "config.json");
 }
 
+export function envFilePath(): string {
+  return path.join(stateDir(), ".env");
+}
+
+/**
+ * 安全更新 `~/.pocketagent/.env` 中的指定环境变量（权限 0600，绝不把明文密钥写进 config.json 或仓库）。
+ * 同时同步更新当前进程的 `process.env`，无需重启服务即可生效。
+ */
+export function upsertEnvSecret(envKey: string, secretValue: string, customStateDir?: string): void {
+  const key = envKey.trim();
+  if (!/^[A-Z][A-Z0-9_]{1,63}$/.test(key)) {
+    throw new Error(`环境变量名不合法（需为大写字母/数字/下划线）：${envKey}`);
+  }
+  const dir = customStateDir ?? ensureStateDir();
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, ".env");
+  const cleanVal = secretValue.replace(/[\r\n]/g, "").trim();
+  const existing = fs.existsSync(file) ? fs.readFileSync(file, "utf8").split("\n") : [];
+  const kept: string[] = [];
+  let replaced = false;
+  for (const line of existing) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    if (trimmed.startsWith(`${key}=`)) {
+      if (cleanVal) kept.push(`${key}=${cleanVal}`);
+      replaced = true;
+    } else {
+      kept.push(line);
+    }
+  }
+  if (!replaced && cleanVal) {
+    kept.push(`${key}=${cleanVal}`);
+  }
+  const tmp = `${file}.tmp`;
+  fs.writeFileSync(tmp, kept.join("\n") + (kept.length > 0 ? "\n" : ""), { mode: 0o600 });
+  fs.renameSync(tmp, file);
+  if (!customStateDir) {
+    if (cleanVal) process.env[key] = cleanVal;
+    else delete process.env[key];
+  }
+}
+
+/** 原子更新 `~/.pocketagent/config.json` 中的 `models` 节点（保留其他全部用户配置） */
+export function saveModelsConfigToDisk(models: ModelsConfig, customStateDir?: string): void {
+  const dir = customStateDir ?? ensureStateDir();
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, "config.json");
+  let current: Record<string, unknown> = {};
+  if (fs.existsSync(file)) {
+    try {
+      current = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
+    } catch {
+      current = { ...DEFAULT_CONFIG };
+    }
+  } else {
+    current = { ...DEFAULT_CONFIG };
+  }
+  current.models = models;
+  const tmp = `${file}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(current, null, 2) + "\n", "utf8");
+  fs.renameSync(tmp, file);
+}
+
 export function historyPath(): string {
   return path.join(stateDir(), "history");
 }

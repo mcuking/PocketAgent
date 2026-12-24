@@ -17,11 +17,12 @@ import http from "node:http";
 import os from "node:os";
 import type { AddressInfo } from "node:net";
 import type { Router } from "./router.js";
-import { isModelRole } from "./models.js";
+import { isModelRole, type ProviderModelMeta } from "./models.js";
+import { saveModelsConfigToDisk, upsertEnvSecret } from "./config.js";
 import type { MemoryLayer } from "./memory-store.js";
 import type { LifeDomain, TodoPriority, TodoStatus } from "./todos.js";
 import type { ApprovalAnswer, ApprovalBroker } from "./approvals.js";
-import type { ImageAttachment } from "./llm.js";
+import type { ImageAttachment, ProviderProtocol } from "./llm.js";
 import type { ProactiveNotification } from "./proactive.js";
 import type { QuickTunnelManager } from "./tunnel.js";
 import type { Task } from "./types.js";
@@ -39,6 +40,8 @@ export interface ServerOptions {
   approvals?: ApprovalBroker;
   /** 可选公网安全穿透管理器（解决公司 Wi-Fi 隔离与 5G 外网连接） */
   tunnel?: QuickTunnelManager;
+  /** 配置持久化目录（传入后界面修改模型槽位与提供商 Key 会自动落盘；单测不传则仅改内存不污染真机） */
+  stateDir?: string;
   /** 投递任务时附带的执行参数（工具、权限、步数等） */
   runOptions?: Parameters<Router["planAndSubmit"]>[2];
   /** 是否把任务开始就返回的默认会话名写进响应 */
@@ -186,7 +189,13 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
     broadcast({ type: "task", task });
   });
   const unsubReply = router.onReplyMessage((ev) => {
-    broadcast({ type: "reply", threadId: ev.threadId, text: ev.text, at: ev.at });
+    broadcast({
+      type: "reply",
+      threadId: ev.threadId,
+      text: ev.text,
+      ...(ev.reasoning ? { reasoning: ev.reasoning } : {}),
+      at: ev.at,
+    });
   });
   const unsubActivity = router.onActivity((ev) => {
     broadcast(ev);
@@ -380,6 +389,23 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
         return;
       }
 
+      const sessionRename = path.match(/^\/sessions\/([^/]+)\/rename$/);
+      if (sessionRename && req.method === "POST") {
+        const oldTh = decodeURIComponent(sessionRename[1]);
+        const body = JSON.parse((await readBody(req)) || "{}") as { newThreadId?: string };
+        const resRename = router.renameSession(oldTh, body.newThreadId ?? "");
+        if (!resRename.ok) {
+          json(res, 400, { error: resRename.error });
+          return;
+        }
+        json(res, 200, {
+          ok: true,
+          oldThreadId: oldTh,
+          newThreadId: (body.newThreadId ?? "").trim().replace(/^#+\s*/, ""),
+        });
+        return;
+      }
+
       const sessionDetail = path.match(/^\/sessions\/([^/]+)$/);
       if (sessionDetail && req.method === "GET") {
         const th = decodeURIComponent(sessionDetail[1]);
@@ -387,9 +413,20 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
           threadId: th,
           busy: router.isThreadBusy(th),
           thinkingDetail: router.getThreadThinking(th) ?? null,
+          streaming: router.getThreadStreaming(th),
           archived: router.isSessionArchived(th),
           messages: router.getConversation(th),
         });
+        return;
+      }
+      if (sessionDetail && req.method === "DELETE") {
+        const th = decodeURIComponent(sessionDetail[1]);
+        const delRes = router.deleteSession(th);
+        if (!delRes.ok) {
+          json(res, 400, { error: delRes.error });
+          return;
+        }
+        json(res, 200, { ok: true, threadId: th });
         return;
       }
 
@@ -400,6 +437,7 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
           threadId: th,
           busy: router.isThreadBusy(th),
           thinkingDetail: router.getThreadThinking(th) ?? null,
+          streaming: router.getThreadStreaming(th),
           threadModels: router.listThreadModels(),
           archivedThreads: router.listArchivedSessions(),
           messages: router.getConversation(th),
@@ -532,10 +570,134 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
         }
         try {
           const chain = hub.setRole(roleName, body.model);
+          if (opts.stateDir) saveModelsConfigToDisk(hub.exportModelsConfig(), opts.stateDir);
           json(res, 200, { ok: true, scope: "role", role: roleName, chain });
         } catch (err) {
           json(res, 400, { error: err instanceof Error ? err.message : String(err) });
         }
+        return;
+      }
+
+      // ======================================================================
+      // P14：可视化模型提供商与 API Key 热配置中心（/providers）
+      // ======================================================================
+
+      if (path === "/providers" && req.method === "GET") {
+        const hub = router.getModelHub();
+        if (!hub) {
+          json(res, 200, { defaultProvider: null, providers: [], roles: {} });
+          return;
+        }
+        json(res, 200, {
+          defaultProvider: hub.getDefaultProvider() ?? null,
+          providers: hub.getProviderDetails(),
+          roles: hub.getRoles(),
+        });
+        return;
+      }
+
+      if (path === "/providers/test" && req.method === "POST") {
+        const hub = router.getModelHub();
+        if (!hub) {
+          json(res, 400, { error: "当前实例未启用 ModelHub" });
+          return;
+        }
+        const body = JSON.parse((await readBody(req)) || "{}") as {
+          protocol?: ProviderProtocol;
+          baseUrl?: string;
+          apiKey?: string;
+          apiKeyEnv?: string;
+          model?: string;
+        };
+        if (!body.baseUrl?.trim() || !body.model?.trim()) {
+          json(res, 400, { error: "请填写接口地址（baseUrl）与至少一个模型 ID" });
+          return;
+        }
+        const testRes = await hub.testProviderConnection({
+          protocol: body.protocol,
+          baseUrl: body.baseUrl,
+          apiKey: body.apiKey,
+          apiKeyEnv: body.apiKeyEnv,
+          model: body.model,
+        });
+        json(res, 200, testRes);
+        return;
+      }
+
+      if (path === "/providers" && req.method === "POST") {
+        const hub = router.getModelHub();
+        if (!hub) {
+          json(res, 400, { error: "当前实例未启用 ModelHub" });
+          return;
+        }
+        const body = JSON.parse((await readBody(req)) || "{}") as {
+          name?: string;
+          protocol?: ProviderProtocol;
+          baseUrl?: string;
+          apiKeyEnv?: string;
+          apiKey?: string;
+          models?: (string | ProviderModelMeta)[];
+          setDefault?: boolean;
+          applyToRoles?: boolean;
+        };
+        const name = (body.name ?? "").trim();
+        if (!name) {
+          json(res, 400, { error: "请填写提供商标识（如 deepseek、claude、openai）" });
+          return;
+        }
+        const envName =
+          body.apiKeyEnv?.trim() ||
+          `${name.replace(/[^a-zA-Z0-9]/g, "_").toUpperCase()}_API_KEY`;
+        try {
+          // 若前端传入了新密钥（非空），安全写入 ~/.pocketagent/.env（0600 权限）并热注入内存，绝不写进 config.json
+          if (typeof body.apiKey === "string" && body.apiKey.trim()) {
+            if (opts.stateDir) upsertEnvSecret(envName, body.apiKey.trim(), opts.stateDir);
+            hub.setSecretEnv(envName, body.apiKey.trim());
+          }
+          const parsedModels: ProviderModelMeta[] = (body.models ?? [])
+            .map((m) => (typeof m === "string" ? { id: m.trim() } : m))
+            .filter((m) => m?.id?.trim());
+          hub.upsertProvider(
+            name,
+            {
+              protocol: body.protocol ?? "openai-completions",
+              baseUrl: body.baseUrl ?? "",
+              apiKeyEnv: envName,
+              models: parsedModels,
+            },
+            { setDefault: body.setDefault, applyToRoles: body.applyToRoles },
+          );
+          if (opts.stateDir) saveModelsConfigToDisk(hub.exportModelsConfig(), opts.stateDir);
+          json(res, 200, {
+            ok: true,
+            providers: hub.getProviderDetails(),
+            roles: hub.getRoles(),
+          });
+        } catch (err) {
+          json(res, 400, { error: err instanceof Error ? err.message : String(err) });
+        }
+        return;
+      }
+
+      const providerDelete = path.match(/^\/providers\/([^/]+)$/);
+      if (providerDelete && req.method === "DELETE") {
+        const hub = router.getModelHub();
+        if (!hub) {
+          json(res, 400, { error: "当前实例未启用 ModelHub" });
+          return;
+        }
+        const name = decodeURIComponent(providerDelete[1]);
+        const removed = hub.removeProvider(name);
+        if (!removed) {
+          json(res, 404, { error: `未找到提供商 ${name}` });
+          return;
+        }
+        if (opts.stateDir) saveModelsConfigToDisk(hub.exportModelsConfig(), opts.stateDir);
+        json(res, 200, {
+          ok: true,
+          providers: hub.getProviderDetails(),
+          roles: hub.getRoles(),
+        });
         return;
       }
 
