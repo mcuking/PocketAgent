@@ -250,7 +250,14 @@ describe("P15–P17：零依赖 Office/PDF 文档解析、可视化 Vault/MCP �
     });
     cleanups.push(() => srv.close());
 
-    // 1. 在线挂载 Vault 并验证写入 config.json
+    // 1. 测试目录浏览接口 GET /fs/dirs 准确返回子目录并过滤普通文件
+    const dirsRes = (await (
+      await fetch(`${srv.url}/fs/dirs?path=${encodeURIComponent(tmpDir)}`)
+    ).json()) as { current: string; dirs: { name: string; path: string }[] };
+    expect(dirsRes.current).toBe(tmpDir);
+    expect(dirsRes.dirs.map((d) => d.name)).toContain("my-notes");
+
+    // 2. 在线挂载 Vault 并验证写入 config.json
     const vRes = await fetch(`${srv.url}/vaults`, {
       method: "POST",
       headers: { "content-type": "application/json" },

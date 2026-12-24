@@ -452,6 +452,64 @@ export function renderCompanionHtml(): string {
     background: var(--panel-subtle); border: 1px solid var(--border);
     border-radius: 9px; padding: 8px 10px; font-size: 13px; outline: none;
   }
+  /* Custom Unified Select Trigger & Popover/Sheet (彻底替代 Android/系统原生超大字号 <select> 弹窗) */
+  .ui-select-btn {
+    flex: 0 1 auto; min-width: 108px; max-width: 100%;
+    background: var(--panel-subtle); border: 1px solid var(--border);
+    border-radius: 9px; padding: 8px 10px; font-size: 13px; line-height: 1.3;
+    color: var(--text); cursor: pointer; display: inline-flex;
+    align-items: center; justify-content: space-between; gap: 8px;
+    text-align: left;
+  }
+  .ui-select-btn:hover, .ui-select-btn.active { border-color: var(--accent); }
+  .ui-select-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  .ui-select-caret { font-size: 10px; color: var(--muted); flex-shrink: 0; }
+  .ui-select-mask {
+    display: none; position: fixed; inset: 0; z-index: 135;
+    background: rgba(8, 15, 30, 0.36);
+  }
+  .ui-select-mask.open { display: block; }
+  .ui-select-pop {
+    position: fixed; z-index: 136; min-width: 180px; max-width: min(300px, calc(100vw - 24px));
+    background: var(--panel); border: 1px solid var(--border); border-radius: 13px;
+    padding: 5px; box-shadow: var(--shadow); max-height: min(300px, 65dvh); overflow-y: auto;
+  }
+  .ui-select-opt {
+    width: 100%; border: none; background: transparent; color: var(--text);
+    padding: 8px 10px; border-radius: 8px; font-size: 13px; line-height: 1.35;
+    text-align: left; cursor: pointer; display: flex; align-items: center;
+    justify-content: space-between; gap: 8px;
+  }
+  .ui-select-opt:hover { background: var(--panel-subtle); }
+  .ui-select-opt.selected { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+
+  /* Directory Picker Modal */
+  .dir-modal {
+    width: 100%; max-width: 440px; max-height: 82dvh;
+    display: flex; flex-direction: column;
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 16px; padding: 15px 16px; box-shadow: var(--shadow);
+  }
+  .dir-path-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 7px 10px; border-radius: 9px; background: var(--panel-subtle);
+    border: 1px solid var(--border); margin-bottom: 8px; font-size: 12px;
+  }
+  .dir-path-text {
+    font-family: "SF Mono", Menlo, monospace; font-size: 11.5px; color: var(--muted);
+    word-break: break-all; overflow-wrap: anywhere; min-width: 0; flex: 1;
+  }
+  .dir-list {
+    flex: 1; min-height: 150px; max-height: 260px; overflow-y: auto;
+    border: 1px solid var(--border); border-radius: 10px; padding: 4px;
+    background: var(--panel-subtle);
+  }
+  .dir-row {
+    width: 100%; border: none; background: transparent; color: var(--text);
+    padding: 8px 10px; border-radius: 8px; font-size: 13px; text-align: left;
+    cursor: pointer; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  .dir-row:hover { background: var(--accent-soft); color: var(--accent); }
 
   /* Filter Chips (替代全屏原生下拉框) */
   .filter-pills { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 12px; }
@@ -546,6 +604,14 @@ export function renderCompanionHtml(): string {
     .page { padding: 12px; }
     .grid { grid-template-columns: minmax(0, 1fr); gap: 12px; }
     .card { padding: 14px; }
+    .card-title { font-size: 14px; }
+    .btn { padding: 7px 12px; font-size: 12.5px; }
+    .input { font-size: 13px; padding: 8px 10px; }
+    .ui-select-btn { font-size: 12.5px; padding: 8px 10px; }
+    .pa-modal { padding: 16px; border-radius: 14px; }
+    .pa-modal-title { font-size: 14.5px; }
+    .pa-modal-desc { font-size: 12.5px; }
+    .ui-select-mask.open { background: rgba(8, 15, 30, 0.52); backdrop-filter: blur(3px); }
   }
 </style>
 </head>
@@ -763,8 +829,8 @@ export function renderCompanionHtml(): string {
 
           <div class="card full">
             <div class="card-head">
-              <h3 class="card-title">🔑 模型提供商与个人 API Key 配置</h3>
-              <button class="btn primary" onclick="toggleProviderForm()">+ 新增 / 配置个人 Key</button>
+              <h3 class="card-title">🔑 模型提供商与 API Key</h3>
+              <button class="btn primary" onclick="toggleProviderForm()">+ 配置 Key</button>
             </div>
             <div id="providerFormWrap" style="display:none;margin-bottom:14px;padding:13px;border-radius:12px;border:1px solid var(--border);background:var(--panel-subtle)">
               <div style="font-size:12px;color:var(--muted);margin-bottom:8px">一键填入常用厂商模板（密钥将加密权限写入本机 <code>~/.pocketagent/.env</code>，绝不进代码库）：</div>
@@ -778,9 +844,9 @@ export function renderCompanionHtml(): string {
               <div class="row">
                 <input class="input" id="provName" placeholder="提供商标识（如 deepseek / claude）" />
                 <select class="select-sm" id="provProto">
-                  <option value="openai-completions">OpenAI 兼容 (/chat/completions)</option>
-                  <option value="openai-responses">OpenAI Responses (/responses)</option>
-                  <option value="anthropic-messages">Anthropic 原生 (/messages)</option>
+                  <option value="openai-completions">OpenAI 兼容 (/chat)</option>
+                  <option value="openai-responses">OpenAI Responses</option>
+                  <option value="anthropic-messages">Anthropic 原生</option>
                 </select>
               </div>
               <div class="row">
@@ -810,19 +876,21 @@ export function renderCompanionHtml(): string {
 
           <div class="card full">
             <div class="card-head">
-              <h3 class="card-title">📂 本地知识库挂载（支持 .md / Word / Excel / PPT / PDF）</h3>
+              <h3 class="card-title">📂 本地知识库挂载</h3>
               <button class="btn primary" onclick="toggleVaultForm()">+ 挂载目录</button>
             </div>
+            <div style="font-size:12px;color:var(--muted);margin:-6px 0 10px">支持直接检索阅读 Markdown、Word (.docx)、Excel (.xlsx)、PPT 与 PDF</div>
             <div id="vaultFormWrap" style="display:none;margin-bottom:14px;padding:13px;border-radius:12px;border:1px solid var(--border);background:var(--panel-subtle)">
               <div class="row">
                 <input class="input" id="vaultName" placeholder="短名（如 notes / interview）" />
                 <select class="select-sm" id="vaultMode">
-                  <option value="readonly">🔒 只读安全模式 (readonly)</option>
-                  <option value="readwrite">✏️ 允许助理写入归档 (readwrite)</option>
+                  <option value="readonly">🔒 只读模式 (安全)</option>
+                  <option value="readwrite">✏️ 允许读写归档</option>
                 </select>
               </div>
               <div class="row">
-                <input class="input" id="vaultPath" placeholder="本地文件夹路径（支持 ~/Documents/Obsidian 等）" />
+                <input class="input" id="vaultPath" placeholder="本地目录路径（可点右侧直接浏览选择）" />
+                <button type="button" class="btn" onclick="openDirPickerUI()">📂 选择目录</button>
               </div>
               <div class="row" style="margin-bottom:0">
                 <input class="input" id="vaultDesc" placeholder="用途说明（可选，如：个人面试笔记与简历库）" />
@@ -842,11 +910,11 @@ export function renderCompanionHtml(): string {
                 <input class="input" id="mcpName" placeholder="服务名（如 github / filesystem）" />
                 <select class="select-sm" id="mcpTransport" onchange="onChangeMcpTransport()">
                   <option value="stdio">本地命令 (stdio)</option>
-                  <option value="http">远端地址 (Streamable HTTP)</option>
+                  <option value="http">远端 HTTP</option>
                 </select>
                 <select class="select-sm" id="mcpTrust">
-                  <option value="ask">🔒 每次询问授权 (ask)</option>
-                  <option value="allow">✅ 自动放行 (allow)</option>
+                  <option value="ask">🔒 每次询问</option>
+                  <option value="allow">✅ 自动放行</option>
                 </select>
               </div>
               <div class="row" id="mcpStdioRow">
@@ -913,6 +981,29 @@ export function renderCompanionHtml(): string {
     <div class="pa-modal-actions">
       <button class="btn" id="paModalCancelBtn" onclick="closePaModal(null)">取消</button>
       <button class="btn primary" id="paModalOkBtn" onclick="confirmPaModal()">确定</button>
+    </div>
+  </div>
+</div>
+
+<div class="ui-select-mask" id="uiSelectMask" onclick="if(event.target===this)closeUiSelect()">
+  <div class="ui-select-pop" id="uiSelectPop"></div>
+</div>
+
+<div class="pa-modal-mask" id="dirPickerMask" onclick="if(event.target===this)closeDirPickerUI()">
+  <div class="dir-modal">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px">
+      <div class="pa-modal-title" style="margin:0">📂 选择服务器文件夹</div>
+      <button type="button" class="icon-btn" id="macNativeDirBtn" style="display:none;color:var(--accent)" onclick="triggerMacFinderPicker()">🖥 用访达选…</button>
+    </div>
+    <div class="filter-pills" id="dirShortcutsBox" style="margin-bottom:8px"></div>
+    <div class="dir-path-bar">
+      <span class="dir-path-text" id="dirCurrentPath">~</span>
+      <button type="button" class="icon-btn" id="dirUpBtn" onclick="browseDirUp()">⬆️ 上级</button>
+    </div>
+    <div class="dir-list" id="dirListBox">加载目录中…</div>
+    <div class="pa-modal-actions" style="margin-top:12px">
+      <button type="button" class="btn" onclick="closeDirPickerUI()">取消</button>
+      <button type="button" class="btn primary" onclick="confirmDirPickerUI()">✓ 选择当前目录</button>
     </div>
   </div>
 </div>
@@ -2786,9 +2877,200 @@ async function exportSessionMarkdownUI() {
 }
 
 window.PocketApp = { quickAsk, switchView, selectThread, loadBriefing };
+
+/* Custom Unified Select System & Visual Directory Browser */
+let activeUiSelectTarget = null;
+let activeUiSelectBtn = null;
+const nativeSelectValueDesc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value');
+
+function upgradeAllSelects() {
+  document.querySelectorAll('select.select-sm').forEach((sel) => {
+    if (sel.dataset.uiUpgraded === '1') return;
+    sel.dataset.uiUpgraded = '1';
+    sel.style.display = 'none';
+
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'ui-select-btn';
+    const labelSpan = document.createElement('span');
+    labelSpan.className = 'ui-select-label';
+    const caretSpan = document.createElement('span');
+    caretSpan.className = 'ui-select-caret';
+    caretSpan.textContent = '▾';
+    btn.appendChild(labelSpan);
+    btn.appendChild(caretSpan);
+
+    const syncLabel = () => {
+      const opt = sel.options[sel.selectedIndex] || sel.options[0];
+      labelSpan.textContent = opt ? opt.textContent : '';
+    };
+    syncLabel();
+
+    if (nativeSelectValueDesc && nativeSelectValueDesc.get && nativeSelectValueDesc.set) {
+      Object.defineProperty(sel, 'value', {
+        get() { return nativeSelectValueDesc.get.call(this); },
+        set(v) {
+          nativeSelectValueDesc.set.call(this, v);
+          syncLabel();
+        },
+      });
+    }
+    sel.addEventListener('change', syncLabel);
+    btn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      openUiSelect(sel, btn, syncLabel);
+    });
+    sel.parentNode.insertBefore(btn, sel.nextSibling);
+  });
+}
+
+function openUiSelect(sel, btn, syncLabel) {
+  const mask = document.getElementById('uiSelectMask');
+  const pop = document.getElementById('uiSelectPop');
+  activeUiSelectTarget = sel;
+  activeUiSelectBtn = btn;
+  btn.classList.add('active');
+
+  const curVal = sel.value;
+  pop.innerHTML = [...sel.options].map((opt, idx) => {
+    const isSel = opt.value === curVal;
+    return '<button type="button" class="ui-select-opt ' + (isSel ? 'selected' : '') + '" data-idx="' + idx + '">' +
+      '<span>' + escapeHtml(opt.textContent) + '</span>' +
+      (isSel ? '<span>✓</span>' : '') +
+    '</button>';
+  }).join('');
+
+  pop.querySelectorAll('.ui-select-opt').forEach((optBtn) => {
+    optBtn.addEventListener('click', () => {
+      const i = Number(optBtn.dataset.idx);
+      const picked = sel.options[i];
+      if (picked) {
+        sel.value = picked.value;
+        syncLabel();
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+        if (typeof sel.onchange === 'function') sel.onchange(new Event('change'));
+      }
+      closeUiSelect();
+    });
+  });
+
+  mask.classList.add('open');
+  const isMobile = window.innerWidth <= 780;
+  if (isMobile) {
+    pop.style.left = '50%';
+    pop.style.top = '50%';
+    pop.style.transform = 'translate(-50%, -50%)';
+    pop.style.width = 'min(290px, calc(100vw - 36px))';
+  } else {
+    pop.style.transform = 'none';
+    const rect = btn.getBoundingClientRect();
+    pop.style.width = Math.max(180, rect.width) + 'px';
+    const popW = Math.max(180, rect.width);
+    const left = Math.min(rect.left, window.innerWidth - popW - 14);
+    const top = Math.min(rect.bottom + 5, window.innerHeight - 240);
+    pop.style.left = Math.max(10, left) + 'px';
+    pop.style.top = Math.max(10, top) + 'px';
+  }
+}
+
+function closeUiSelect() {
+  document.getElementById('uiSelectMask').classList.remove('open');
+  if (activeUiSelectBtn) activeUiSelectBtn.classList.remove('active');
+  activeUiSelectTarget = null;
+  activeUiSelectBtn = null;
+}
+
+let browsingDirCurrent = '';
+let browsingDirParent = null;
+
+window.__onNativeDirPicked = (pickedPath) => {
+  applyPickedVaultPath(pickedPath);
+  closeDirPickerUI();
+};
+
+function applyPickedVaultPath(pickedPath) {
+  if (!pickedPath) return;
+  document.getElementById('vaultPath').value = pickedPath;
+  const nameInput = document.getElementById('vaultName');
+  if (!nameInput.value.trim()) {
+    const parts = pickedPath.replace(/\\/+$/, '').split('/');
+    const base = parts[parts.length - 1] || 'notes';
+    nameInput.value = base.slice(0, 32);
+  }
+}
+
+function triggerMacFinderPicker() {
+  try {
+    if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.pocketNative) {
+      window.webkit.messageHandlers.pocketNative.postMessage({ type: 'pickDirectory' });
+    }
+  } catch {}
+}
+
+async function openDirPickerUI() {
+  const mask = document.getElementById('dirPickerMask');
+  const macBtn = document.getElementById('macNativeDirBtn');
+  const hasMacNative = Boolean(window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.pocketNative);
+  macBtn.style.display = hasMacNative ? 'inline-block' : 'none';
+  mask.classList.add('open');
+  const initial = document.getElementById('vaultPath').value.trim() || '';
+  await loadDirListUI(initial);
+}
+
+function closeDirPickerUI() {
+  document.getElementById('dirPickerMask').classList.remove('open');
+}
+
+function confirmDirPickerUI() {
+  if (browsingDirCurrent) applyPickedVaultPath(browsingDirCurrent);
+  closeDirPickerUI();
+}
+
+function browseDirUp() {
+  if (browsingDirParent) loadDirListUI(browsingDirParent);
+}
+
+async function loadDirListUI(targetPath) {
+  const listBox = document.getElementById('dirListBox');
+  const pathEl = document.getElementById('dirCurrentPath');
+  const upBtn = document.getElementById('dirUpBtn');
+  const scBox = document.getElementById('dirShortcutsBox');
+  listBox.innerHTML = '<div style="padding:12px;font-size:12.5px;color:var(--muted)">读取目录中…</div>';
+  try {
+    const q = targetPath ? ('?path=' + encodeURIComponent(targetPath)) : '';
+    const data = await api('/fs/dirs' + q);
+    browsingDirCurrent = data.current || '';
+    browsingDirParent = data.parent || null;
+    pathEl.textContent = browsingDirCurrent;
+    upBtn.disabled = !browsingDirParent;
+    upBtn.style.opacity = browsingDirParent ? '1' : '0.4';
+
+    scBox.innerHTML = (data.shortcuts || []).map((s) =>
+      '<button type="button" class="filter-pill ' + (s.path === browsingDirCurrent ? 'active' : '') + '" onclick="loadDirListUI(\\'' + escapeHtml(s.path) + '\\')">' +
+        escapeHtml(s.label) +
+      '</button>'
+    ).join('');
+
+    const dirs = data.dirs || [];
+    if (dirs.length === 0) {
+      listBox.innerHTML = '<div style="padding:16px 12px;font-size:12.5px;color:var(--muted);text-align:center">此文件夹下没有子文件夹，可直接点击右下角「✓ 选择当前目录」</div>';
+      return;
+    }
+    listBox.innerHTML = dirs.map((d) =>
+      '<button type="button" class="dir-row" onclick="loadDirListUI(\\'' + escapeHtml(d.path) + '\\')">' +
+        '<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">📁 ' + escapeHtml(d.name) + '</span>' +
+        '<span style="font-size:11px;color:var(--muted);flex-shrink:0">进入 ›</span>' +
+      '</button>'
+    ).join('');
+  } catch (e) {
+    listBox.innerHTML = '<div style="padding:12px;font-size:12.5px;color:var(--danger)">' + escapeHtml(e.message) + '（可点上方快捷按钮切回主目录）</div>';
+  }
+}
+
 if ('Notification' in window && Notification.permission === 'default') {
   Notification.requestPermission().catch(() => {});
 }
+upgradeAllSelects();
 connectEvents();
 bootLoad();
 </script>
