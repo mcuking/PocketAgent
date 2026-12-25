@@ -1,5 +1,5 @@
 import { Component, Show, createSignal, onMount } from 'solid-js';
-import { state, setState } from './lib/store';
+import { state, setState, syncSessionsFromServer } from './lib/store';
 import { modal, toasts, closeModal } from './lib/ui';
 import { api } from './lib/api';
 import Sidebar from './components/Sidebar';
@@ -15,16 +15,23 @@ const App: Component = () => {
   const [sidebarOpen, setSidebarOpen] = createSignal(true);
 
   onMount(async () => {
-    // 启动加载：拉一次基础数据（连接信息 + 模型选项 + 待办/目标/日程）
+    // 启动加载：拉一次基础数据（连接信息 + 模型选项 + 会话列表）
     try {
-      const [conn, models] = await Promise.all([
+      const [conn, models, sessions] = await Promise.all([
         api('/connection').catch(() => null),
         api('/models').catch(() => null),
+        api<{ sessions?: { threadId: string }[]; archivedThreads?: string[] }>('/sessions').catch(() => null),
       ]);
       if (models) {
         const opts = (models as { options?: { value: string; label: string }[] })
           .options;
         if (Array.isArray(opts)) setState('modelOptions', opts);
+      }
+      if (sessions) {
+        const serverThreads = Array.isArray(sessions.sessions)
+          ? sessions.sessions.map((s) => s.threadId).filter(Boolean)
+          : [];
+        syncSessionsFromServer(serverThreads, sessions.archivedThreads || []);
       }
     } catch {
       /* 后端未启动也允许 UI 先渲染 */

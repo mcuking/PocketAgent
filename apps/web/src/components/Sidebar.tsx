@@ -50,9 +50,9 @@ const Sidebar: Component<{ open: boolean; onToggle: () => void }> = (props) => {
       return;
     }
     try {
-      await api('/sessions/rename', {
+      await api(`/sessions/${encodeURIComponent(oldName)}/rename`, {
         method: 'POST',
-        body: JSON.stringify({ from: oldName, to: clean }),
+        body: JSON.stringify({ newThreadId: clean }),
       });
       setState('threads', (t) => t.map((x) => (x === oldName ? clean : x)));
       setState('archivedThreads', (t) => t.map((x) => (x === oldName ? clean : x)));
@@ -83,9 +83,9 @@ const Sidebar: Component<{ open: boolean; onToggle: () => void }> = (props) => {
   const toggleArchive = async (thread: string, archived: boolean, ev: MouseEvent) => {
     ev.stopPropagation();
     try {
-      await api('/sessions/archive', {
+      await api(`/sessions/${encodeURIComponent(thread)}/archive`, {
         method: 'POST',
-        body: JSON.stringify({ thread, archived }),
+        body: JSON.stringify({ archived }),
       });
       archiveThread(thread, archived);
       toast(archived ? '已归档' : '已恢复');
