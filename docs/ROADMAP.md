@@ -349,14 +349,19 @@ P0–P7 把「可靠的并发异步运行时内核」立住了，但此时的 Ag
 
 ## 六、后续待办与演进清单（TODO Backlog）
 
+> 面向后续开发者与接手 AI 的**文件级详细实施规格、工程红线与验收标准**已独立整理至仓库根目录 [`TODO.md`](../TODO.md)，接力开发前请先阅读 [`TODO.md`](../TODO.md)。
+
 以下功能已梳理入库，按后续迭代优先级排列：
 
 - [x] **双端语音输入、朗读与会话导出**（已于 P17 完成）；
 - [x] **本地知识库（Vault）支持 PDF / Word / Excel / PPT 解析**（已于 P16 完成）；
 - [x] **可视化挂载知识库目录与 MCP 服务开关**（已于 P15 完成）；
 - [x] **原生系统级增强（macOS 快捷悬浮条/截屏提问/开机自启 & Android 锁屏守护推送/系统分享）**（已于 P18 完成）；
-- [ ] **真实神经网络 Embedding 接入与一键重索引**：在 `ModelHub` 增加可选 `embedding` 槽位（如 `bge-m3` / `text-embedding-3-small` / Ollama Embedding），支持对 `memory.db` 一键重算语义向量，补齐零字面重合的深层语义召回；
-- [ ] **7×24h 云端常驻与端云节点分离**：支持配置 Cloudflare 固定域名 `TUNNEL_TOKEN`、一键 Docker Compose 云端常驻部署 + Mac 开机自动作为本地执行节点接入（彻底解决合盖休眠断联）。
+- [ ] **P19 真实神经网络 Embedding 接入与一键重索引**：在 `ModelHub` 增加可选 `embedding` 槽位（如 `bge-m3` / `text-embedding-3-small` / Ollama Embedding），支持对 `memory.db` 一键重算语义向量并防维度混算；
+- [ ] **P20 固定公网域名（Named Tunnel Token）与 Docker 7×24h 云端常驻部署**：支持配置 Cloudflare 固定域名 `CLOUDFLARE_TUNNEL_TOKEN` 与一键 `Dockerfile` / `docker-compose.yml` 持久化常驻部署；
+- [ ] **P21 端云协同执行节点协议（Cloud Brain + Local Mac Node）**：云端大脑 7×24h 在线，Mac 开盖自动通过出站连接挂载本机文件/日历/提醒事项工具；
+- [ ] **P22 Android 富媒体系统分享（图片/PDF/Word 直投）与弱网秒开壳缓存**；
+- [ ] **P23 主动式管家外部信息源订阅（RSS / ICS 日历只读同步）与多渠道 Webhook 推送（Bark / 飞书 / Telegram）**。
 
 ## 七、验收基线
 

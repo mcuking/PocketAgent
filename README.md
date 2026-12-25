@@ -401,24 +401,25 @@ src/
   memory-store.ts / memory-extractor.ts # SQLite 三层个人记忆库（FTS5+向量混合检索、演化链、无感提炼）
   scheduler.ts / todos.ts        # 持久化日程排程器（Cron/工作日/离线补报）与待办/目标/随手记存储
   proactive.ts                   # 主动式管家（早晚简报、长期目标心跳、免打扰时段与冷却配额）
-  web-tools.ts / vaults.ts / skills.ts / mcp.ts / macos-tools.ts # 联网、多知识库、技能包、MCP、macOS 桥接
+  doc-reader.ts / web-tools.ts / vaults.ts / skills.ts / mcp.ts / macos-tools.ts # Office/PDF 直读、联网、多知识库、技能包、MCP、macOS 桥接
   approvals.ts / tunnel.ts / server.ts / web-ui.ts # 远程审批票据、Cloudflare 隧道、HTTP/SSE/Sync 服务与双端共享 UI
   intake.ts / watchdog.ts / watchdog-judge.ts / permissions.ts   # 准入凭据、模型巡检判官与权限护栏
 apps/
-  macos/    # 原生 Swift 桌面端（菜单栏常驻、⌥Space 全局热键、守护托管、AppIcon 生成器与打包脚本）
-  android/  # 原生 Android 客户端（全屏连接面板、剪贴板智能配网、拍照上传、系统通知与一键 APK 签名脚本）
+  macos/    # 原生 Swift 桌面端（菜单栏常驻、⌥Space Spotlight 悬浮条、截屏提问、LaunchAgent 开机自启与打包脚本）
+  android/  # 原生 Android 客户端（配网面板、锁屏后台守护推送、系统级分享接收、语音/TTS 桥接与一键 APK 签名脚本）
+TODO.md              # 后续待开发规格（P19–P23）与 AI 开发交接必读指南
 docs/
-  ROADMAP.md         # 第一阶段（P0–P7 内核）与第二阶段（P8–P12 全场景个人助理）完整演进记录
+  ROADMAP.md         # 第一阶段（P0–P7 内核）与第二阶段（P8–P18 全场景个人助理）完整演进记录
   IMPLEMENTATION.md  # 核心机制逐章源码导读
   ALIGNMENT.md       # 与两篇公开 Super-agent 架构文章的逐条对照与工程取舍
   BATCH.md           # 并发与批处理分摊实测数据（可由 scripts/batch-probe.mjs 复算）
-test/                # 25 个测试文件 / 229 条自动化单测（离线 100% 可复现）
+test/                # 26 个测试文件 / 238 条自动化单测（离线 100% 可复现）
 ```
 
 ## 开发与验收基线
 
 ```bash
 pnpm typecheck                  # TypeScript 严格类型检查
-pnpm test                       # 运行全部 25 个测试文件（229 条单测）
+pnpm test                       # 运行全部 26 个测试文件（238 条单测）
 node scripts/batch-probe.mjs    # 验证单会话零重叠串行、Worker 池满载并发与批处理分摊曲线
 ```
