@@ -33,7 +33,7 @@
 
 ## 三、第一阶段分期计划：Super-agent 运行时内核（P0–P7）
 
-进度：第一阶段（P0–P7 运行时内核）与第二阶段（P8–P12 懂我的全场景个人助理及 macOS / Android 双端）均已完成。
+进度：第一阶段（P0–P7 运行时内核）与第二阶段（P8–P18 全场景个人助理、可视化配置及 macOS / Android 双端系统级体验）均已完成（`v0.8.0`，26 个测试文件 / 238 条单测全绿）；第三阶段（P19–P23 语义向量升级与 7×24h 端云协同）待开发。
 
 ### P0 工具系统与权限（阻塞项，最先做）
 
@@ -347,22 +347,105 @@ P0–P7 把「可靠的并发异步运行时内核」立住了，但此时的 Ag
 
 ---
 
-## 六、后续待办与演进清单（TODO Backlog）
+## 六、第三阶段分期计划：语义向量深化与 7×24h 端云协同（P19–P23，待开发）
 
-> 面向后续开发者与接手 AI 的**文件级详细实施规格、工程红线与验收标准**已独立整理至仓库根目录 [`TODO.md`](../TODO.md)，接力开发前请先阅读 [`TODO.md`](../TODO.md)。
+以下里程碑按推荐实施顺序编排，供后续接手开发的 AI 或开发者逐期推进：
 
-以下功能已梳理入库，按后续迭代优先级排列：
+### P19 真实神经网络 Embedding 语义向量接入与一键重索引（对应「连续性」）
 
-- [x] **双端语音输入、朗读与会话导出**（已于 P17 完成）；
-- [x] **本地知识库（Vault）支持 PDF / Word / Excel / PPT 解析**（已于 P16 完成）；
-- [x] **可视化挂载知识库目录与 MCP 服务开关**（已于 P15 完成）；
-- [x] **原生系统级增强（macOS 快捷悬浮条/截屏提问/开机自启 & Android 锁屏守护推送/系统分享）**（已于 P18 完成）；
-- [ ] **P19 真实神经网络 Embedding 接入与一键重索引**：在 `ModelHub` 增加可选 `embedding` 槽位（如 `bge-m3` / `text-embedding-3-small` / Ollama Embedding），支持对 `memory.db` 一键重算语义向量并防维度混算；
-- [ ] **P20 固定公网域名（Named Tunnel Token）与 Docker 7×24h 云端常驻部署**：支持配置 Cloudflare 固定域名 `CLOUDFLARE_TUNNEL_TOKEN` 与一键 `Dockerfile` / `docker-compose.yml` 持久化常驻部署；
-- [ ] **P21 端云协同执行节点协议（Cloud Brain + Local Mac Node）**：云端大脑 7×24h 在线，Mac 开盖自动通过出站连接挂载本机文件/日历/提醒事项工具；
-- [ ] **P22 Android 富媒体系统分享（图片/PDF/Word 直投）与弱网秒开壳缓存**；
-- [ ] **P23 主动式管家外部信息源订阅（RSS / ICS 日历只读同步）与多渠道 Webhook 推送（Bark / 飞书 / Telegram）**。
+解决的问题：当前 `src/memory-store.ts` 的 `computeLocalEmbedding()` 采用零依赖的 `128` 维本地字符 N-gram 特征哈希向量，擅长应对词序颠倒与拼写变形，但无法识别**零字面重合的跨词语义关联**（例如记忆存了 `"肠胃炎忌辛辣"`，提问 `"今晚能吃重庆红油火锅吗"` 时余弦相似度为 `0`）。
 
-## 七、验收基线
+- **协议适配层**（扩展 `src/llm.ts`）：
+  - 新增原生 `fetch` 实现的 `OpenAIEmbeddingsClient`（调用 `POST {baseUrl}/embeddings`，入参 `{ model, input: string[] }`），兼容 OpenAI `text-embedding-3-small`、硅基流动 `BAAI/bge-m3`、通义千问及本地 Ollama `/v1/embeddings`，输出统一做 L2 归一化转为 `Float32Array[]`。
+- **模型中枢槽位**（扩展 `src/models.ts`）：
+  - 在 `MODEL_ROLES` 中扩展可选角色 `"embedding"`（注意：未显式配置 `"embedding"` 槽位时**切勿回退到 `smart` 聊天模型**，应返回 `null` 代表走本地特征哈希兜底）；
+  - 暴露 `hub.embed(texts: string[]): Promise<{ vectors: Float32Array[]; model: string } | null>`。
+- **维度防混与一键重索引**（扩展 `src/memory-store.ts`、`src/server.ts`、`src/web-ui.ts`）：
+  - 在 `memory_meta` 表记录当前索引使用的向量标识 `embedding_spec`（默认 `"local-hash-128"`）与维度 `embedding_dims`；
+  - 检索时若某行存储的向量维度与当前查询向量长度不一致（`rowVec.length !== qVec.length`），或远端 Embedding 瞬时不可达，自动安全退化为现场调用 `computeLocalEmbedding()` 计算，绝不因切换向量模型导致报错或分值乱码；
+  - 新增 `reindexEmbeddings(embedBatch, specName)`（每批 32 条扫描 `memories` 表重算覆盖 `embedding` 列）与 `POST /memories/reindex` 接口，并在前端「🧠 懂我的画像」页顶部展示当前向量引擎标签与 **「🔄 重建语义索引」** 按钮。
 
-每期合并前必须：`pnpm typecheck` 通过、`pnpm test` 全绿、真实环境手工走一遍对应验收场景、README 与本文档状态同步更新。调度相关的改动另跑 `node scripts/batch-probe.mjs`，三个场景必须全绿（单会话不重叠且按序、并发峰值等于 Worker 数、突发零丢弃）；网关、记忆与客户端 API 改动须补齐离线可跑的契约单测（Mock Gateway / 内存或临时 SQLite），保证无外网 key 时测试套件依然 100% 可复现。
+验收：通过本地 Mock HTTP `/embeddings` 服务构造「忌辛辣」与「红油火锅」同向高维向量，单测验证零字面重合场景下 `search()` 精准召回，且切换向量模型前后 `reindex` 与维度不等降级 100% 正常。
+
+**状态：待开发**。
+
+---
+
+### P20 固定公网域名（Named Tunnel Token）与 Docker 7×24h 云端常驻部署（对应「机动性」与「连续性」）
+
+解决的问题：免费临时 Quick Tunnel（`*.trycloudflare.com`）在机器重启后会更换随机域名需手机重新配网；仅跑在个人笔记本上时合盖休眠会导致外网断联。
+
+- **固定域名隧道模式**（扩展 `src/tunnel.ts`、`src/server.ts`、`src/web-ui.ts`）：
+  - 检测 `~/.pocketagent/.env` 中的 `CLOUDFLARE_TUNNEL_TOKEN` 与配置中的 `publicDomain`（如 `https://pa.example.com`）；
+  - 配置存在时改为启动 `cloudflared tunnel --no-autoupdate --metrics 127.0.0.1:0 run --token <TOKEN>`，继续复用现有 `/ready` 边缘连接探针与 30s 自愈循环，`publicUrl` 固定返回 `publicDomain`；未配时完全保留现有零配置随机隧道逻辑；
+  - 「⚡ 模型与连接」页支持填入固定域名与 `CLOUDFLARE_TUNNEL_TOKEN`（`0600` 权限落入 `.env`，接口仅回显掩码）并在线热重启隧道。
+- **容器化一键常驻部署**（新增 `Dockerfile`、`docker-compose.yml`、`.dockerignore`）：
+  - 基于 `node:22-bookworm-slim` 构建轻量生产镜像，默认 `ENV POCKETAGENT_HOME=/data/.pocketagent`；
+  - `docker-compose.yml` 挂载持久化卷 `./pocketagent-data:/data/.pocketagent`、配置 `restart: unless-stopped` 与 `/health` 健康探针，确保云服务器重启或升级镜像后会话、`memory.db`、`todos.db` 零丢失。
+
+验收：单测覆盖固定 Token 启动参数、掩码脱敏与健康探针；容器重启后所有持久化状态完整保留。
+
+**状态：待开发**。
+
+---
+
+### P21 端云协同执行节点协议：Cloud Brain + Local Mac Node（对应「统一性」与「统筹性」）
+
+解决的问题：将核心大脑部署到 7×24h 云端（P20）后，手机随时秒连不断线；但当用户需要读取家里 Mac 本地文档或写入苹果系统日历/提醒事项时，云端容器无法直接触达本机。
+
+- **云端节点桥接中心**（新增 `src/node-bridge.ts`，扩展 `src/server.ts`、`src/tools.ts`）：
+  - 在 `server.ts` 增加受同一 `Bearer Token` 鉴权的节点通道：`POST /nodes/register`（上报端侧专有工具如 `macos_calendar`、`macos_reminders`、`mac_vault_search`、`mac_vault_read`）、`GET /nodes/stream?nodeId=...`（SSE 下行派发工具调用 `{ callId, tool, args }`）、`POST /nodes/result`（上行回传执行结果）。
+- **Mac 出站连接代理**（扩展 `src/cli.ts`）：
+  - 新增 `pocketagent node --connect https://pa.example.com --token ...` 命令：Mac 无需公网 IP，开盖后主动出站长连接挂载回云端大脑，断网指数退避重连，本机工具仍在本地 `PermissionManager` 与路径沙箱保护下执行。
+- **离线优雅降级**：
+  - Mac 合盖离线时，云端日常对话、长期记忆、待办日程、联网搜索 100% 正常工作；仅在触发本机专属工具时立即返回清晰提示（`"Mac 本地节点当前离线/合盖，请开盖后再读取本机文件"`），绝不挂起卡死。
+
+验收：单测在同一进程内拉起 Cloud Server 与 Node Client，验证跨节点远程工具调用闭环与断线毫秒级优雅降级。
+
+**状态：待开发**。
+
+---
+
+### P22 Android 富媒体系统分享（图片 / PDF / Word 直投）与弱网秒开缓存（对应「机动性」）
+
+解决的问题：目前 Android 系统分享（`ACTION_SEND`）仅接收 `text/*` 文本和链接；在微信或相册拿到发票截图、PDF 资料或 Word 简历点「分享 / 用其他应用打开」时，希望一键投进 PocketAgent 识图记账或解析总结。
+
+- **图片与文档分享直投**（扩展 `AndroidManifest.xml`、`MainActivity.java`、`src/server.ts`、`src/web-ui.ts`）：
+  - `AndroidManifest.xml` 增加 `ACTION_SEND` 的 `image/*` 与常用文档类型过滤；`MainActivity` 通过 `ContentResolver.openInputStream` 读取图片流（大图按长边 `1600px` 压缩防 OOM）转为 Base64 注入待发图片栏；
+  - `server.ts` 新增 `POST /upload-doc`（接收 Base64 文档字节流，落地临时文件调用 `src/doc-reader.ts` 提取全文后立即清理临时文件），同时让桌面端与手机端输入框支持直接上传 `.pdf`/`.docx`/`.xlsx` 附件提问。
+- **弱网本地壳缓存**：
+  - `MainActivity` 在首次成功加载后缓存首页 HTML 快照，弱网启动超 2.5s 未响应时先渲染本地缓存壳与重连状态条，消除弱网白屏等待。
+
+验收：单测验证 `POST /upload-doc` 解析 `.docx`/`.xlsx`/`.pdf` 准确且零临时文件残留；Android 模拟器通过 `adb` 发送 `image/png` 分享 Intent 验证自动进入输入框预览栏。
+
+**状态：待开发**。
+
+---
+
+### P23 主动式管家外部信息源订阅（ICS 日历 / RSS）与多渠道 Webhook 推送（对应「主动性」）
+
+解决的问题：让每日早间简报能够一并聚合用户的外部工作/个人日历（只读 ICS 链接）和关注的技术/行业资讯源（RSS/Atom），并支持将重要提醒同步推送到 iOS Bark、飞书、企微或 Telegram。
+
+- **零依赖 ICS 与 RSS 只读聚合**（扩展 `src/proactive.ts`、`src/config.ts`）：
+  - 解析标准 `.ics`（`VEVENT` 当日日程）与 RSS/Atom XML 最新条目，在生成早报时并发拉取（单源 4 秒超时，失败静默跳过不阻塞早报）。
+- **外部推送通道（Outbound Notifier）**（扩展 `src/proactive.ts`、`src/server.ts`、`src/web-ui.ts`）：
+  - 设置页支持配置可选推送 Webhook（内置 Bark、飞书/企微机器人、Telegram Bot 模板），当 `AttentionGate` 放行定时提醒或主动简报时同步触发外部通知。
+
+验收：使用本地 Mock ICS/RSS 与 Mock Webhook 服务单测验证早报合并外部日程，且夜间免打扰时段严格静默不误推外部通道。
+
+**状态：待开发**。
+
+---
+
+## 七、AI 接力开发规范与验收基线
+
+后续 AI 智能体或开发者接手推进 P19–P23 时，必须严格遵守以下工程约束：
+
+1. **极简依赖红线**：生产 `dependencies` 保持仅依赖 `zod`。优先使用 Node.js 22+ 原生模块（`node:sqlite`、`node:zlib`、`fetch`、`node:http`），禁止引入几十 MB 的重型原生/第三方包导致桌面端打包体积膨胀或编译失败。
+2. **密钥与个人隐私物理隔离**：任何 API Key、Bearer Token、隧道 Token 与个人本机路径只能存放在运行期 `~/.pocketagent/.env`（权限 `0600`）和 `~/.pocketagent/config.json` 中，**严禁提交进 Git 或打进 `dist/*.zip` / `dist/*.apk` 发布包**。切换个人环境时直接在界面「⚡ 模型与连接 → 🔑 模型提供商与 API Key」一键填入个人密钥即可。
+3. **双端 UI 组件规范**：在 `src/web-ui.ts` 中**严禁使用原生 `window.prompt()`、`window.alert()`、`window.confirm()` 及裸露的原生 `<select>`**（macOS `WKWebView` 默认拦截原生弹窗，Android `WebView` 原生 `<select>` 会弹出超大系统字体框），一律使用内置的 `uiPrompt()`、`uiAlert()`、`uiConfirm()` 与自动升级的 `.select-sm`（`upgradeAllSelects()`）；所有页面在 `375×812` 手机视口下必须满足 `document.documentElement.scrollWidth === 375` 零横向溢出。
+4. **公网穿透双轨同步**：考虑到免费 Cloudflare 隧道等反代会缓冲长连接 SSE，凡涉及流式输出或任务/会话状态变更，必须同时维护 **SSE 实时帧推送** 与 **`GET /sync` 轮询快照**。
+5. **合入与发版验收基线**：
+   - 每期完成必须跑通 `npm run typecheck` 与 `npm test`（单测使用临时目录隔离，不读写宿主机真实 `~/.pocketagent`，无外网 Key 亦可 100% 离线复现）；
+   - 调度相关改动须额外跑通 `node scripts/batch-probe.mjs`；
+   - 涉及客户端改动须重编双端产物（`bash apps/macos/build-macos-app.sh` 与 `bash apps/android/build-android-apk.sh`），完成真实浏览器/模拟器端到端验证并扫描发布包确认零敏感词残留，最后同步将本文档对应条目的状态更新为「已完成」。
