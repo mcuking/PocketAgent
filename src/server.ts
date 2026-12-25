@@ -34,6 +34,7 @@ import type { ImageAttachment, ProviderProtocol } from "./llm.js";
 import type { ProactiveNotification } from "./proactive.js";
 import type { QuickTunnelManager } from "./tunnel.js";
 import { expandHome, type VaultAccessMode, type VaultManager } from "./vaults.js";
+import { RICH_DOC_EXTS, readDocumentAsText } from "./doc-reader.js";
 import type { McpHub, McpServerConfig } from "./mcp.js";
 import type { ToolRegistry } from "./tools.js";
 import type { PermissionManager } from "./permissions.js";
@@ -91,17 +92,25 @@ function readBody(req: http.IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let size = 0;
+    let rejected = false;
     req.on("data", (c: Buffer) => {
+      if (rejected) return;
       size += c.length;
       if (size > 10_000_000) {
+        rejected = true;
         reject(new Error("请求体超过 10MB"));
-        req.destroy();
+        // 吞掉后续数据避免 EPIPE，让客户端能读到我们的 4xx 响应
+        req.resume();
         return;
       }
       chunks.push(c);
     });
-    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
-    req.on("error", reject);
+    req.on("end", () => {
+      if (!rejected) resolve(Buffer.concat(chunks).toString("utf8"));
+    });
+    req.on("error", (err) => {
+      if (!rejected) reject(err);
+    });
   });
 }
 
@@ -867,6 +876,8 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
         const category = url.searchParams.get("category")?.trim() || undefined;
         const includeSuperseded = url.searchParams.get("includeSuperseded") === "1";
         const limit = Math.max(1, Math.min(200, Number(url.searchParams.get("limit") ?? 50)));
+        // P19：异步预取远程查询向量（若已配置 embedding 槽位），失败自动降级本地哈希
+        if (q) await store.primeQueryVector(q);
         const memories = q
           ? store.search({ query: q, layer, category, includeSuperseded, limit })
           : store.list({ layer, category, includeSuperseded, limit });
@@ -911,6 +922,64 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
           confidence: 1.0,
         });
         json(res, 200, { ok: true, ...result });
+        return;
+      }
+
+      // P19：一键重建语义向量索引
+      if (path === "/memories/reindex" && req.method === "POST") {
+        const store = router.getMemoryStore();
+        if (!store) {
+          json(res, 400, { error: "当前实例未接入 PersonalMemoryStore" });
+          return;
+        }
+        const hub = router.getModelHub();
+        if (!hub) {
+          json(res, 400, { error: "当前实例未启用 ModelHub" });
+          return;
+        }
+        const embSpec = hub.getEmbeddingSpec();
+        if (!embSpec) {
+          json(res, 400, {
+            error:
+              "未配置 embedding 槽位模型。请在 config.json 的 models.roles.embedding 填入 provider/model（如 siliconflow/BAAI/bge-m3），或在设置页挂载含 embedding 模型的 provider 后重试。",
+          });
+          return;
+        }
+        const specName = embSpec.spec;
+        try {
+          const t0 = Date.now();
+          const updated = await store.reindexEmbeddings(
+            async (texts) => hub.embed(texts),
+            specName,
+          );
+          json(res, 200, {
+            ok: true,
+            spec: specName,
+            updated,
+            dims: store.getEmbeddingDims(),
+            elapsedMs: Date.now() - t0,
+          });
+        } catch (err) {
+          json(res, 500, {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+        return;
+      }
+
+      // P19：查询当前语义向量引擎状态（spec / dims / 是否已配置远端）
+      if (path === "/memories/embedding-status" && req.method === "GET") {
+        const store = router.getMemoryStore();
+        const hub = router.getModelHub();
+        const spec = store?.getEmbeddingSpec() ?? "local-hash-128";
+        const dims = store?.getEmbeddingDims() ?? 128;
+        const remote = hub?.getEmbeddingSpec() ?? null;
+        json(res, 200, {
+          spec,
+          dims,
+          remoteConfigured: Boolean(remote),
+          remoteSpec: remote?.spec ?? null,
+        });
         return;
       }
 
@@ -1444,6 +1513,83 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
           ok: true,
           task: { id: task.id, threadId: task.threadId, goal: task.goal },
         });
+        return;
+      }
+
+      // P22：富文档上传解析（.docx/.xlsx/.pptx/.pdf）。接收 base64 字节流与文件名，
+      // 调用 doc-reader 提取正文后立即返回文本，服务端绝不保留任何临时文件。
+      if (path === "/upload-doc" && req.method === "POST") {
+        let raw: string;
+        try {
+          raw = await readBody(req);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          json(res, msg.includes("10MB") ? 413 : 400, { error: msg });
+          return;
+        }
+        let body: Record<string, unknown>;
+        try {
+          body = JSON.parse(raw || "{}") as Record<string, unknown>;
+        } catch {
+          json(res, 400, { error: "请求体必须是合法 JSON" });
+          return;
+        }
+        const filename = typeof body.filename === "string" ? body.filename.trim() : "";
+        const base64 = typeof body.base64 === "string" ? body.base64.trim() : "";
+        if (!filename || !base64) {
+          json(res, 400, { error: "需要提供 filename 与 base64" });
+          return;
+        }
+        const ext = nodePath.extname(filename).toLowerCase();
+        if (!RICH_DOC_EXTS.has(ext)) {
+          json(res, 400, {
+            error: `不支持的文件类型 "${ext || "（无后缀）"}"，仅支持 ${[...RICH_DOC_EXTS].join("/")}`,
+          });
+          return;
+        }
+        // 防御：单文档限制 8MB，避免用户误传巨大文件拖住进程
+        let buf: Buffer;
+        try {
+          buf = Buffer.from(base64, "base64");
+        } catch {
+          json(res, 400, { error: "base64 解码失败" });
+          return;
+        }
+        if (buf.length === 0) {
+          json(res, 400, { error: "文件内容为空" });
+          return;
+        }
+        if (buf.length > 8 * 1024 * 1024) {
+          json(res, 400, { error: "单文档大小超过 8MB 上限" });
+          return;
+        }
+
+        // 为了不污染 vault 缓存键（readDocumentAsText 的缓存以 filePath 为键），
+        // 直接把字节流写入唯一临时文件后立刻读取并强删，避免冲突。
+        const tmpDir = fs.mkdtempSync(nodePath.join(os.tmpdir(), "pa-upload-"));
+        const tmpFile = nodePath.join(tmpDir, `doc${ext}`);
+        try {
+          fs.writeFileSync(tmpFile, buf);
+          const text = readDocumentAsText(tmpFile);
+          json(res, 200, {
+            ok: true,
+            filename,
+            ext,
+            size: buf.length,
+            text,
+            chars: text.length,
+          });
+        } catch (err) {
+          json(res, 500, {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        } finally {
+          try {
+            fs.rmSync(tmpDir, { recursive: true, force: true });
+          } catch {
+            // 清理失败不影响主流程
+          }
+        }
         return;
       }
 

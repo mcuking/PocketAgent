@@ -300,6 +300,11 @@ export class Router {
     this.longTerm = opts.longTerm;
     this.working = opts.working;
     this.memoryStore = opts.memoryStore;
+    // P19：把 ModelHub 的远程 embed 能力注入记忆库，作为查询向量来源（维度不匹配时自动回退本地哈希）
+    if (this.memoryStore && this.modelHub) {
+      const hub = this.modelHub;
+      this.memoryStore.setQueryEmbedder(async (texts) => hub.embed(texts));
+    }
     this.memoryExtractor = opts.memoryExtractor;
     this.todoStore = opts.todoStore;
     this.scheduler = opts.scheduler;
@@ -410,6 +415,10 @@ export class Router {
     const lines: string[] = [];
     if (this.memoryStore) {
       const scope = threadId ? this.scopeFor(threadId) : undefined;
+      // P19：异步预取远程查询向量；失败时静默降级为本地特征哈希
+      if (query.trim()) {
+        await this.memoryStore.primeQueryVector(query);
+      }
       lines.push(...this.memoryStore.buildContextNotes(query, scope));
     }
     if (this.skills) {

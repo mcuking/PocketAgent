@@ -296,6 +296,8 @@ export const memorySearchTool: ToolSpec = {
           ? (args.layer as MemoryLayer)
           : undefined;
       const limit = Math.max(1, Math.min(30, Number(args.limit ?? 8)));
+      // P19：异步预取远程查询向量（若已配置 embedding 槽位），失败自动降级本地哈希
+      await ctx.memoryStore.primeQueryVector(query);
       const hits = ctx.memoryStore.search({
         query,
         layer,

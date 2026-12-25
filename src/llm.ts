@@ -1111,3 +1111,121 @@ export function createProviderLLM(config: ProviderLLMConfig): LLM {
       return new OpenAICompletionsLLM(config);
   }
 }
+
+// ============================================================================
+// 4. OpenAI 兼容 Embeddings 协议（/embeddings）—— P19
+// ============================================================================
+
+export interface EmbeddingsClientConfig {
+  baseUrl: string;
+  model: string;
+  apiKey?: string;
+  /** 展示用名称 */
+  label?: string;
+  headers?: Record<string, string>;
+  /** 单次请求超时（毫秒），默认 20s */
+  timeoutMs?: number;
+  /** 单批最大输入条数，默认 32（防止个别网关对超长 input 数组报错） */
+  batchSize?: number;
+}
+
+export interface EmbeddingsResult {
+  vectors: Float32Array[];
+  model: string;
+}
+
+/**
+ * 原生 fetch 实现的 OpenAI 兼容 Embeddings 客户端。
+ * 覆盖 OpenAI `text-embedding-3-*`、硅基流动 `BAAI/bge-m3`、通义千问、
+ * OpenRouter 以及本地 Ollama `/v1/embeddings`。
+ * 输出统一做 L2 归一化转为 `Float32Array[]`，与本地特征向量余弦打分口径一致。
+ */
+export class OpenAIEmbeddingsClient {
+  private readonly baseUrl: string;
+  private readonly model: string;
+  private readonly apiKey: string;
+  private readonly label: string;
+  private readonly headers: Record<string, string>;
+  private readonly timeoutMs: number;
+  private readonly batchSize: number;
+
+  constructor(config: EmbeddingsClientConfig) {
+    this.baseUrl = config.baseUrl.replace(/\/+$/, "");
+    this.model = config.model;
+    this.apiKey = config.apiKey ?? "";
+    this.label = config.label ?? config.model;
+    this.headers = config.headers ?? {};
+    this.timeoutMs = config.timeoutMs ?? 20_000;
+    this.batchSize = Math.max(1, Math.min(96, config.batchSize ?? 32));
+  }
+
+  get specName(): string {
+    return this.label;
+  }
+
+  private async postBatch(input: string[], signal?: AbortSignal): Promise<EmbeddingsResult> {
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      ...this.headers,
+    };
+    if (this.apiKey) headers.Authorization = `Bearer ${this.apiKey}`;
+
+    const timed = combineSignal(signal, this.timeoutMs);
+    try {
+      const res = await fetch(`${this.baseUrl}/embeddings`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ model: this.model, input }),
+        signal: timed.signal,
+      });
+      if (!res.ok) {
+        const text = await res.text();
+        throw new LLMHttpError(this.label, res.status, text);
+      }
+      const json = (await res.json()) as {
+        model?: string;
+        data?: { index?: number; embedding?: number[] }[];
+      };
+      const list = Array.isArray(json.data) ? json.data : [];
+      // 按 index 归位；部分网关不返回 index 时按数组顺序兜底
+      const sorted = [...list].sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
+      const vectors = sorted.map((d) => {
+        const raw = Array.isArray(d.embedding) ? d.embedding : [];
+        const vec = new Float32Array(raw.length);
+        let norm = 0;
+        for (let i = 0; i < raw.length; i++) {
+          const v = Number(raw[i]) || 0;
+          vec[i] = v;
+          norm += v * v;
+        }
+        if (norm > 0) {
+          const inv = 1 / Math.sqrt(norm);
+          for (let i = 0; i < vec.length; i++) vec[i] *= inv;
+        }
+        return vec;
+      });
+      if (vectors.length !== input.length) {
+        throw new Error(
+          `Embeddings 接口返回条数（${vectors.length}）与请求条数（${input.length}）不一致`,
+        );
+      }
+      return { vectors, model: json.model ?? this.model };
+    } finally {
+      timed.cleanup();
+    }
+  }
+
+  /** 批量嵌入；自动按 batchSize 切段，返回与输入等长、L2 归一化后的向量组 */
+  async embed(texts: string[], signal?: AbortSignal): Promise<EmbeddingsResult> {
+    if (texts.length === 0) return { vectors: [], model: this.model };
+    const out: Float32Array[] = [];
+    let model = this.model;
+    for (let i = 0; i < texts.length; i += this.batchSize) {
+      const chunk = texts.slice(i, i + this.batchSize);
+      const r = await this.postBatch(chunk, signal);
+      out.push(...r.vectors);
+      model = r.model;
+    }
+    return { vectors: out, model };
+  }
+}

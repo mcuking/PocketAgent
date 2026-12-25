@@ -90,6 +90,18 @@ export interface MemoryContextBudget {
 
 const EMBED_DIMS = 128;
 
+/** 本地特征哈希向量的固定标识与维度（P19 前默认方案，始终作为降级兜底） */
+export const LOCAL_EMBEDDING_SPEC = "local-hash-128";
+export const LOCAL_EMBEDDING_DIMS = EMBED_DIMS;
+
+/** 一次远程嵌入调用的输出签名（由 ModelHub 提供） */
+export interface EmbeddingBatchResult {
+  vectors: Float32Array[];
+  model: string;
+}
+/** 供 reindex 注入的批量嵌入函数（可来自 ModelHub 或测试桩） */
+export type EmbedBatchFn = (texts: string[]) => Promise<EmbeddingBatchResult | null>;
+
 const CN_STOPWORDS = new Set([
   "的", "了", "在", "是", "我", "你", "他", "她", "它", "这", "那", "有", "和",
   "与", "就", "都", "而", "及", "着", "或", "把", "被", "让", "给", "到", "去",
@@ -279,6 +291,11 @@ interface RawRow {
 export class PersonalMemoryStore implements LongTermMemory {
   private readonly db: DatabaseSyncType;
   private seq = 0;
+  /**
+   * 可选：用于生成查询向量的远程嵌入函数（由 Router 注入 ModelHub.embed）。
+   * 返回 null 或抛错时自动安全降级为本地特征哈希，检索绝不因切换向量模型而报错。
+   */
+  private queryEmbedder?: EmbedBatchFn;
 
   constructor(dbPath = ":memory:") {
     if (dbPath !== ":memory:") {
@@ -286,6 +303,34 @@ export class PersonalMemoryStore implements LongTermMemory {
     }
     this.db = new DatabaseSync(dbPath);
     this.initSchema();
+  }
+
+  /** 由 Router / Server 注入查询向量来源（不传则始终走本地哈希） */
+  setQueryEmbedder(fn?: EmbedBatchFn): void {
+    this.queryEmbedder = fn;
+  }
+
+  private getMeta(k: string): string | null {
+    const row = this.db.prepare("SELECT v FROM memory_meta WHERE k = ?").get(k) as
+      | { v: string }
+      | undefined;
+    return row?.v ?? null;
+  }
+
+  private setMeta(k: string, v: string): void {
+    this.db.prepare("INSERT OR REPLACE INTO memory_meta(k, v) VALUES (?, ?)").run(k, v);
+  }
+
+  /** 当前索引使用的向量引擎标识（默认本地特征哈希） */
+  getEmbeddingSpec(): string {
+    return this.getMeta("embedding_spec") ?? LOCAL_EMBEDDING_SPEC;
+  }
+
+  /** 当前索引向量的维度（默认 128） */
+  getEmbeddingDims(): number {
+    const raw = this.getMeta("embedding_dims");
+    const n = raw ? Number(raw) : NaN;
+    return Number.isFinite(n) && n > 0 ? n : LOCAL_EMBEDDING_DIMS;
   }
 
   private initSchema(): void {
@@ -644,6 +689,105 @@ export class PersonalMemoryStore implements LongTermMemory {
   }
 
   /**
+   * 解析当前查询用的向量：优先尝试远端 embedding（已注入时），维度对不上或调用失败
+   * 都安全降级为本地特征哈希（128 维），保证检索永不报错、永不与存储向量维度冲突。
+   */
+  private resolveQueryVector(query: string): Float32Array {
+    // queryEmbedder 是异步接口，但 SQLite 的 search 是同步路径；
+    // 因此这里只接受「同步可用」的预取向量——远程向量由 ensureRemoteIndex 预取并缓存。
+    const cached = this.remoteQueryVector;
+    if (cached && cached.query === query) return cached.vector;
+    return computeLocalEmbedding(query);
+  }
+
+  /** 远程查询向量的一次性缓存（在同一次 search 调用前由调用方预取） */
+  private remoteQueryVector: { query: string; vector: Float32Array } | null = null;
+
+  /**
+   * 若配置了远程 embedder，预取当前查询的远程向量并暂存（供下一次 search() 使用）。
+   * 失败或返回维度与现有索引不一致时静默清空缓存，后续 search 自动用本地哈希。
+   */
+  async primeQueryVector(query: string): Promise<void> {
+    if (!this.queryEmbedder) {
+      this.remoteQueryVector = null;
+      return;
+    }
+    try {
+      const r = await this.queryEmbedder([query]);
+      if (r && r.vectors.length === 1) {
+        this.remoteQueryVector = { query, vector: r.vectors[0] };
+      } else {
+        this.remoteQueryVector = null;
+      }
+    } catch {
+      this.remoteQueryVector = null;
+    }
+  }
+
+  /**
+   * 一键重建语义索引（P19）：用传入的批量嵌入函数把 `memories` 表所有行的
+   * `embedding` 列重算为新模型的向量，并记录新的 `embedding_spec` 与 `embedding_dims`。
+   * 维度不一致的旧数据会在下一次 search 中现场降级；reindex 后则全部对齐到新模型。
+   */
+  async reindexEmbeddings(embedBatch: EmbedBatchFn, specName: string): Promise<number> {
+    const rows = this.db
+      .prepare("SELECT id, key, content, tags_json FROM memories")
+      .all() as {
+      id: string;
+      key: string;
+      content: string;
+      tags_json: string;
+    }[];
+    if (rows.length === 0) {
+      this.setMeta("embedding_spec", specName);
+      this.setMeta("embedding_dims", String(LOCAL_EMBEDDING_DIMS));
+      return 0;
+    }
+    const batchSize = 32;
+    let updated = 0;
+    const stmt = this.db.prepare("UPDATE memories SET embedding = ? WHERE id = ?");
+    for (let i = 0; i < rows.length; i += batchSize) {
+      const batch = rows.slice(i, i + batchSize);
+      const texts = batch.map((r) => {
+        let tags: string[] = [];
+        try {
+          const parsed = JSON.parse(r.tags_json || "[]");
+          if (Array.isArray(parsed)) tags = parsed.map(String);
+        } catch {
+          tags = [];
+        }
+        return `${r.key} ${r.content} ${tags.join(" ")}`.trim();
+      });
+      const result = await embedBatch(texts);
+      if (!result) {
+        throw new Error("远程 embedding 服务不可用，无法完成重建索引");
+      }
+      const { vectors, model } = result;
+      if (vectors.length !== batch.length) {
+        throw new Error(
+          `远程 embedding 返回条数（${vectors.length}）与请求条数（${batch.length}）不一致`,
+        );
+      }
+      this.db.exec("BEGIN");
+      try {
+        for (let j = 0; j < batch.length; j++) {
+          stmt.run(toBlob(vectors[j]), batch[j].id);
+          updated++;
+        }
+        this.db.exec("COMMIT");
+      } catch (err) {
+        this.db.exec("ROLLBACK");
+        throw err;
+      }
+      if (i === 0) {
+        this.setMeta("embedding_spec", specName || model);
+        this.setMeta("embedding_dims", String(vectors[0].length));
+      }
+    }
+    return updated;
+  }
+
+  /**
    * 混合检索（FTS5 BM25 + 本地特征向量余弦相似度 + 时间衰减 + 作用域加成）。
    */
   search(opts: MemorySearchOptions): PersonalMemoryRecord[] {
@@ -693,15 +837,18 @@ export class PersonalMemoryStore implements LongTermMemory {
       .prepare(`SELECT * FROM memories WHERE ${clauses.join(" AND ")} LIMIT 500`)
       .all(...params) as unknown as RawRow[];
 
-    const qVec = computeLocalEmbedding(q);
+    const qVec = this.resolveQueryVector(q);
     const qLower = q.toLowerCase();
     const now = Date.now();
 
     const scored: { row: RawRow; score: number }[] = [];
     for (const row of candidates) {
       const fts = ftsScores.get(row.id) ?? 0;
-      const rowVec =
-        fromBlob(row.embedding) ?? computeLocalEmbedding(`${row.key} ${row.content}`);
+      // 维度不匹配（切换了远端 embedding 模型）或缺失向量时，现场用本地哈希补算
+      let rowVec = fromBlob(row.embedding);
+      if (!rowVec || rowVec.length !== qVec.length) {
+        rowVec = computeLocalEmbedding(`${row.key} ${row.content}`);
+      }
       const vecSim = Math.max(0, cosineSimilarity(qVec, rowVec));
       const directHit =
         row.content.toLowerCase().includes(qLower) ||
