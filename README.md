@@ -407,9 +407,8 @@ src/
 apps/
   macos/    # 原生 Swift 桌面端（菜单栏常驻、⌥Space Spotlight 悬浮条、截屏提问、LaunchAgent 开机自启与打包脚本）
   android/  # 原生 Android 客户端（配网面板、锁屏后台守护推送、系统级分享接收、语音/TTS 桥接与一键 APK 签名脚本）
-TODO.md              # 后续待开发规格（P19–P23）与 AI 开发交接必读指南
 docs/
-  ROADMAP.md         # 第一阶段（P0–P7 内核）与第二阶段（P8–P18 全场景个人助理）完整演进记录
+  ROADMAP.md         # P0–P18 完整已实现演进记录 + 第三阶段（P19–P23）待开发详细规格与 AI 交接工程基线
   IMPLEMENTATION.md  # 核心机制逐章源码导读
   ALIGNMENT.md       # 与两篇公开 Super-agent 架构文章的逐条对照与工程取舍
   BATCH.md           # 并发与批处理分摊实测数据（可由 scripts/batch-probe.mjs 复算）
