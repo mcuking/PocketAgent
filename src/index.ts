@@ -26,7 +26,6 @@ export * from "./mcp.js";
 export * from "./proactive.js";
 export * from "./approvals.js";
 export * from "./macos-tools.js";
-export * from "./web-ui.js";
 export * from "./tunnel.js";
 export * from "./agent.js";
 export * from "./worker.js";
