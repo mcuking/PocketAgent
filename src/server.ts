@@ -17,6 +17,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import nodePath from "node:path";
+import { fileURLToPath } from "node:url";
 import type { AddressInfo } from "node:net";
 import type { Router } from "./router.js";
 import { isModelRole, type ProviderModelMeta } from "./models.js";
@@ -290,8 +291,46 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
       const url = new URL(req.url ?? "/", "http://localhost");
       const path = url.pathname;
 
+      // SolidJS 新版前端：优先托管 apps/web/dist，不存在则回退到旧版 renderCompanionHtml
+      const webDistDir = nodePath.resolve(
+        nodePath.dirname(fileURLToPath(import.meta.url)),
+        "../apps/web/dist",
+      );
+      const tryStatic = (relPath: string): boolean => {
+        try {
+          const full = nodePath.join(webDistDir, relPath);
+          if (!full.startsWith(webDistDir)) return false;
+          const stat = fs.statSync(full);
+          if (!stat.isFile()) return false;
+          const ext = nodePath.extname(full).toLowerCase();
+          const mime =
+            ext === ".html" ? "text/html" :
+            ext === ".js" ? "application/javascript" :
+            ext === ".css" ? "text/css" :
+            ext === ".svg" ? "image/svg+xml" :
+            ext === ".png" ? "image/png" :
+            ext === ".jpg" || ext === ".jpeg" ? "image/jpeg" :
+            ext === ".webp" ? "image/webp" :
+            ext === ".json" ? "application/json" :
+            ext === ".webmanifest" ? "application/manifest+json" :
+            ext === ".woff" || ext === ".woff2" ? "font/woff2" :
+            "application/octet-stream";
+          const body = fs.readFileSync(full);
+          res.writeHead(200, {
+            "content-type": `${mime}; charset=utf-8`,
+            "content-length": body.length,
+            "cache-control": relPath.startsWith("assets/") ? "public, max-age=31536000, immutable" : "no-cache",
+          });
+          res.end(body);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+
       // 静态外壳页面与图标允许先加载（接口请求仍受 Bearer token 鉴权保护）
       if ((path === "/" || path === "/index.html") && req.method === "GET") {
+        if (tryStatic("index.html")) return;
         const html = renderCompanionHtml();
         res.writeHead(200, {
           "content-type": "text/html; charset=utf-8",
@@ -299,6 +338,10 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
         });
         res.end(html);
         return;
+      }
+      // SolidJS 构建产物的静态资源（/assets/* 等）
+      if (req.method === "GET" && path.startsWith("/assets/")) {
+        if (tryStatic(path.slice(1))) return;
       }
       if (path === "/icon.svg" && req.method === "GET") {
         res.writeHead(200, { "content-type": "image/svg+xml; charset=utf-8" });
