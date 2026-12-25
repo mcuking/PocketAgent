@@ -690,8 +690,8 @@ export function renderCompanionHtml(): string {
       <div class="composer-wrap">
         <div class="img-previews" id="imgPreviews"></div>
         <div class="composer">
-          <input type="file" id="imgInput" accept="image/*" multiple style="display:none" onchange="handleFiles(this.files)" />
-          <button class="icon-btn" onclick="document.getElementById('imgInput').click()" title="上传截图或拍照识图">📷</button>
+          <input type="file" id="imgInput" accept="image/*,.pdf,.docx,.xlsx,.pptx" multiple style="display:none" onchange="handleFiles(this.files)" />
+          <button class="icon-btn" onclick="document.getElementById('imgInput').click()" title="上传图片或文档（PDF/Word/Excel/PPT）">📎</button>
           <button class="icon-btn" id="voiceBtn" onclick="toggleVoiceInput()" title="语音输入转文字">🎤</button>
           <textarea id="chatInput" rows="1" placeholder="输入问题或交代事务…"></textarea>
           <button class="btn primary" id="sendBtn" onclick="sendMessage()">发送</button>
@@ -782,6 +782,10 @@ export function renderCompanionHtml(): string {
             <div class="card-head">
               <h3 class="card-title">🧠 它眼中的你（个人记忆库）</h3>
               <span class="tag" id="personaStatsTag">加载中…</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:4px 0 10px;font-size:12.5px;color:var(--muted)">
+              <span>语义向量引擎：<code id="embedSpecTag" style="font-size:12px">加载中…</code></span>
+              <button class="icon-btn" id="reindexBtn" onclick="reindexEmbeddingsUI()" title="切换或升级向量模型后，用当前引擎重算全部记忆的语义向量">🔄 重建语义索引</button>
             </div>
             <div class="filter-pills" id="memLayerPills">
               <button class="filter-pill active" data-layer="" onclick="setMemLayerFilter('')">全部记忆</button>
@@ -1572,17 +1576,52 @@ function quickAsk(text) {
 
 function handleFiles(files) {
   for (const file of files) {
-    if (!file.type.startsWith('image/')) continue;
-    const reader = new FileReader();
-    reader.onload = () => {
-      const dataUrl = String(reader.result || '');
-      const match = dataUrl.match(/^data:([^;]+);base64,(.+)$/);
-      if (match) {
-        state.pendingImages.push({ mediaType: match[1], base64: match[2], preview: dataUrl });
-        renderImagePreviews();
-      }
-    };
-    reader.readAsDataURL(file);
+    if (file.type.startsWith('image/')) {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const dataUrl = String(reader.result || '');
+        const match = dataUrl.match(/^data:([^;]+);base64,(.+)$/);
+        if (match) {
+          state.pendingImages.push({ mediaType: match[1], base64: match[2], preview: dataUrl });
+          renderImagePreviews();
+        }
+      };
+      reader.readAsDataURL(file);
+      continue;
+    }
+    // P22：文档上传（pdf/docx/xlsx/pptx）→ 调用 /upload-doc 提取正文后填入输入框
+    const ext = (file.name.match(/\.([a-z0-9]+)$/i) || [])[1]?.toLowerCase();
+    if (['pdf', 'docx', 'xlsx', 'pptx'].includes(ext)) {
+      uploadDocumentToInput(file);
+    }
+  }
+}
+
+async function uploadDocumentToInput(file) {
+  const ext = (file.name.match(/\.([a-z0-9]+)$/i) || [])[1]?.toLowerCase();
+  uiToast('正在解析 ' + file.name + ' …');
+  try {
+    const dataUrl = await new Promise((resolve, reject) => {
+      const r = new FileReader();
+      r.onload = () => resolve(String(r.result || ''));
+      r.onerror = reject;
+      r.readAsDataURL(file);
+    });
+    const m = dataUrl.match(/^data:([^;]+);base64,(.+)$/);
+    if (!m) throw new Error('文件读取失败');
+    const r = await api('/upload-doc', {
+      method: 'POST',
+      body: JSON.stringify({ filename: file.name, base64: m[2] }),
+    });
+    const text = (r.text || '').slice(0, 20000);
+    const input = document.getElementById('chatInput');
+    const prefix = '请帮我分析这份文档「' + file.name + '」（已提取 ' + (r.chars || 0) + ' 字）：\\n\\n';
+    input.value = (input.value ? (input.value + '\\n\\n') : '') + prefix + text;
+    input.dispatchEvent(new Event('input'));
+    input.focus();
+    uiToast('文档已解析填入输入框 ✓');
+  } catch (err) {
+    uiAlert('文档解析失败', (err && err.message) ? err.message : String(err));
   }
 }
 
@@ -1927,15 +1966,30 @@ function setMemLayerFilter(layer) {
 async function loadMemoriesUI() {
   const q = document.getElementById('memSearchInput').value.trim();
   const layer = state.memLayerFilter || '';
-  const [pData, mData] = await Promise.all([
+  const [pData, mData, eData] = await Promise.all([
     api('/persona').catch(() => ({ stats: { persona: 0, episodic: 0, semantic: 0, superseded: 0 } })),
     api('/memories?q=' + encodeURIComponent(q) + '&layer=' + encodeURIComponent(layer)).catch(() => ({ memories: [] })),
+    api('/memories/embedding-status').catch(() => null),
   ]);
   const st = pData.stats;
   const total = st.persona + st.episodic + st.semantic;
   document.getElementById('memBadge').textContent = String(total);
   document.getElementById('personaStatsTag').textContent =
     '画像 ' + st.persona + ' · 经历 ' + st.episodic + ' · 偏好 ' + st.semantic;
+
+  const specTag = document.getElementById('embedSpecTag');
+  const reBtn = document.getElementById('reindexBtn');
+  if (eData && eData.spec) {
+    specTag.textContent = eData.spec + ' (' + eData.dims + ' 维)' +
+      (eData.remoteConfigured ? ' · 远程 ' + eData.remoteSpec : ' · 本地特征哈希');
+    reBtn.disabled = !eData.remoteConfigured;
+    reBtn.title = eData.remoteConfigured
+      ? '用当前远程引擎（' + eData.remoteSpec + '）重算全部记忆的语义向量'
+      : '未配置远程 embedding 槽位，请先挂载含 embedding 模型的 provider';
+  } else {
+    specTag.textContent = '本地特征哈希（128 维）';
+    reBtn.disabled = true;
+  }
 
   const box = document.getElementById('memoryListBox');
   const items = mData.memories || [];
@@ -1967,6 +2021,23 @@ async function addMemoryUI() {
 async function forgetMemoryUI(id) {
   await api('/memories/' + encodeURIComponent(id), { method: 'DELETE' });
   loadMemoriesUI();
+}
+async function reindexEmbeddingsUI() {
+  const btn = document.getElementById('reindexBtn');
+  btn.disabled = true;
+  btn.textContent = '正在重建…';
+  try {
+    const r = await api('/memories/reindex', { method: 'POST', body: '{}' });
+    await uiAlert(
+      '语义索引已重建',
+      '引擎：' + r.spec + '\\n重算记忆：' + r.updated + ' 条\\n维度：' + r.dims + '\\n耗时：' + r.elapsedMs + ' ms'
+    );
+  } catch (e) {
+    await uiAlert('重建失败', (e && e.message) ? e.message : String(e));
+  } finally {
+    btn.textContent = '🔄 重建语义索引';
+    loadMemoriesUI();
+  }
 }
 async function showHistoryUI(key) {
   const data = await api('/memories?history=' + encodeURIComponent(key));
@@ -2762,6 +2833,43 @@ window.__onAndroidShareText = (shared) => {
   uiToast('已填入系统分享内容，按发送即可处理 ✓');
 };
 
+// P22：Android 系统分享图片（已压缩为 JPEG base64）
+window.__onAndroidShareImage = (mime, base64) => {
+  if (!mime || !base64) return;
+  switchView('chat');
+  state.pendingImages.push({
+    mediaType: mime,
+    base64,
+    preview: 'data:' + mime + ';base64,' + base64,
+  });
+  renderImagePreviews();
+  const input = document.getElementById('chatInput');
+  input.focus();
+  uiToast('已接收系统分享图片 ✓');
+};
+
+// P22：Android 系统分享文档（原始 base64 + 文件名），调用 /upload-doc 提取
+window.__onAndroidShareDocument = async (filename, base64) => {
+  if (!filename || !base64) return;
+  switchView('chat');
+  uiToast('正在解析 ' + filename + ' …');
+  try {
+    const r = await api('/upload-doc', {
+      method: 'POST',
+      body: JSON.stringify({ filename, base64 }),
+    });
+    const text = (r.text || '').slice(0, 20000);
+    const input = document.getElementById('chatInput');
+    const prefix = '请帮我分析这份文档「' + filename + '」（已提取 ' + (r.chars || 0) + ' 字）：\\n\\n';
+    input.value = (input.value ? (input.value + '\\n\\n') : '') + prefix + text;
+    input.dispatchEvent(new Event('input'));
+    input.focus();
+    uiToast('文档已解析填入输入框 ✓');
+  } catch (err) {
+    uiAlert('文档解析失败', (err && err.message) ? err.message : String(err));
+  }
+};
+
 let speechRec = null;
 let isRecordingVoice = false;
 window.__onAndroidVoiceResult = (spoken) => {
@@ -2822,6 +2930,26 @@ function toggleVoiceInput() {
 }
 
 let isSpeakingNow = false;
+
+// Android TTS 完成/错误回调（由 MainActivity.PocketBridge 触发）
+window.__onAndroidTtsDone = () => {
+  isSpeakingNow = false;
+  const briefBtn = document.getElementById('speakBriefBtn');
+  if (briefBtn) briefBtn.textContent = '🔊 朗读';
+};
+window.__onAndroidTtsError = (reason) => {
+  isSpeakingNow = false;
+  const briefBtn = document.getElementById('speakBriefBtn');
+  if (briefBtn) briefBtn.textContent = '🔊 朗读';
+  if (reason === 'missing_language') {
+    uiAlert('TTS 语音包缺失', '请在系统「设置 → 语言和输入 → 文本转语音」中安装中文（简体）语音包。');
+  } else if (reason && reason.startsWith('init_failed')) {
+    uiAlert('TTS 初始化失败', '请检查系统默认文本转语音引擎是否可用。错误码：' + reason);
+  } else {
+    uiToast('朗读失败：' + reason);
+  }
+};
+
 function speakPlainText(text, onDone) {
   const clean = stripMarkdownForSpeech(text);
   if (!clean) return;

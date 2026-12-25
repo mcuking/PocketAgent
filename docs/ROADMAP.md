@@ -33,7 +33,7 @@
 
 ## 三、第一阶段分期计划：Super-agent 运行时内核（P0–P7）
 
-进度：第一阶段（P0–P7 运行时内核）与第二阶段（P8–P18 全场景个人助理、可视化配置及 macOS / Android 双端系统级体验）均已完成（`v0.8.0`，26 个测试文件 / 238 条单测全绿）；第三阶段（P19–P23 语义向量升级与 7×24h 端云协同）待开发。
+进度：第一阶段（P0–P7 运行时内核）与第二阶段（P8–P18 全场景个人助理、可视化配置及 macOS / Android 双端系统级体验）均已完成（`v0.8.0`，26 个测试文件 / 238 条单测全绿）；第三阶段中 P19 语义向量接入与 P22 Android 富媒体分享+弱网缓存已完成（`v0.8.0`，28 个测试文件 / 246 条单测全绿），P20 固定域名隧道与 P21 端云协同因依赖云服务器暂未启动，P23 ICS/RSS 订阅与 Webhook 推送待开发。
 
 ### P0 工具系统与权限（阻塞项，最先做）
 
@@ -367,7 +367,7 @@ P0–P7 把「可靠的并发异步运行时内核」立住了，但此时的 Ag
 
 验收：通过本地 Mock HTTP `/embeddings` 服务构造「忌辛辣」与「红油火锅」同向高维向量，单测验证零字面重合场景下 `search()` 精准召回，且切换向量模型前后 `reindex` 与维度不等降级 100% 正常。
 
-**状态：待开发**。
+**状态：已完成**。`src/llm.ts` 新增原生 `OpenAIEmbeddingsClient`（`POST /embeddings`，入参批量、L2 归一化、32 条一批），兼容 OpenAI / 硅基流动 / 通义 / Ollama；`src/models.ts` 新增独立 `embedding` 槽位（与 MODEL_ROLES 同级但**不回退 smart**），`hub.embed()` 未配置返回 `null`、配置后主备链降级；`src/memory-store.ts` 记录 `embedding_spec` 与 `embedding_dims`、检索遇维度不匹配或缺失现场降级本地哈希、新增 `reindexEmbeddings()` 全量重建；`src/router.ts` 把 `hub.embed` 注入 store 并同步 `primeQueryVector`（`memory_search` 工具、`/memories` HTTP、`buildContextNotes` 均覆盖）；`src/server.ts` 新增 `POST /memories/reindex` 与 `GET /memories/embedding-status`；`src/web-ui.ts` 画像页顶部展示当前引擎标签与「🔄 重建语义索引」按钮。`test/p19-embeddings.test.ts` 用本地 Mock 验证：① 未配置槽位返回 null；② 字面零重合（`spicy hotpot` vs 「饮食控制」）时本地哈希抓不到、远程向量精准召回；③ reindex 后 spec/dims 全对齐；④ 维度不等现场降级不抛错。
 
 ---
 
@@ -418,7 +418,7 @@ P0–P7 把「可靠的并发异步运行时内核」立住了，但此时的 Ag
 
 验收：单测验证 `POST /upload-doc` 解析 `.docx`/`.xlsx`/`.pdf` 准确且零临时文件残留；Android 模拟器通过 `adb` 发送 `image/png` 分享 Intent 验证自动进入输入框预览栏。
 
-**状态：待开发**。
+**状态：已完成（服务端与 Web UI 全绿；Android 端代码已写好但需真机构建验证）**。`src/server.ts` 新增 `POST /upload-doc`（接收 base64 + filename，复用 `doc-reader` 的 docx/xlsx/pptx/pdf 解析，临时文件用唯一 `pa-upload-*` 目录并 `fs.rmSync` 强删，单文档 8MB 上限，readBody 超限返回 413）；`src/web-ui.ts` 附件按钮扩展到 `.pdf/.docx/.xlsx/.pptx`，新增 `uploadDocumentToInput()` 与 `__onAndroidShareImage` / `__onAndroidShareDocument` 接收 Android 派发的内容；`apps/android/AndroidManifest.xml` 增加 `image/*` 与 `application/pdf` / `msword` / `vnd.openxmlformats-*` MIME；`MainActivity.java` 处理 `EXTRA_STREAM`（图片压缩至长边 1600px、文档限 8MB）+ `PREF_CACHED_HTML` 弱网快照（`onPageFinished` 后 1.5s 快照顶层 HTML，启动 2.5s 未响应先渲染缓存并置顶「弱网缓存页面」横条）；`readBody` 改为超限 reject + `req.resume()` 吞数据避免 ECONNRESET。`test/p22-upload-doc.test.ts` 手工构造最小 docx/xlsx 验证提取、类型拒绝、空文件拒绝、超大文件拒绝、临时目录零残留。Android 真机部分（Gradle 编译 + 系统分享触发）需在真机构建时验证。
 
 ---
 

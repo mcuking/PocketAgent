@@ -32,6 +32,7 @@ import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -41,11 +42,16 @@ import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.util.ArrayList;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicInteger;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.util.Base64;
 
 public class MainActivity extends Activity {
 
@@ -65,11 +71,25 @@ public class MainActivity extends Activity {
     private ValueCallback<Uri[]> fileUploadCallback;
     private TextToSpeech tts;
     private boolean ttsReady = false;
+    /** 待播放的 TTS 文本队列：初始化未完成时缓冲，初始化成功后立即播放 */
+    private String pendingTtsText = null;
     private final AtomicInteger notifyIdSeq = new AtomicInteger(1000);
     private boolean hasConnectedOnce = false;
     private boolean pageReady = false;
     private String pendingSharedText = null;
     private String pendingTargetThread = null;
+    /** P22：待派发的分享图片（压缩后的 base64 与 mime） */
+    private String pendingSharedImageBase64 = null;
+    private String pendingSharedImageMime = null;
+    /** P22：待派发的分享文档（原始 base64、文件名、mime） */
+    private String pendingSharedDocBase64 = null;
+    private String pendingSharedDocName = null;
+    /** P22：弱网本地缓存快照（首次成功加载后写入） */
+    private static final String PREF_CACHED_HTML = "cached_html_snapshot";
+    private static final String PREF_CACHED_HTML_URL = "cached_html_url";
+    private static final long OFFLINE_SHELL_TIMEOUT_MS = 2500L;
+    private volatile long lastSuccessfulLoadAt = 0L;
+    private volatile boolean shellRendered = false;
 
     private SharedPreferences prefs() {
         return getSharedPreferences("pocketagent_prefs", Context.MODE_PRIVATE);
@@ -107,7 +127,12 @@ public class MainActivity extends Activity {
             @Override
             public void onPageFinished(WebView view, String url) {
                 pageReady = true;
+                shellRendered = false;
                 flushPendingNativeDispatch();
+                // P22：页面加载成功后异步快照，供下次弱网启动秒开
+                if (url != null && !url.startsWith("data:")) {
+                    view.postDelayed(() -> cacheHtmlSnapshot(url), 1500);
+                }
             }
 
             @Override
@@ -455,11 +480,18 @@ public class MainActivity extends Activity {
                     runOnUiThread(() -> {
                         hasConnectedOnce = true;
                         pageReady = false;
+                        shellRendered = false;
                         connectBtn.setEnabled(true);
                         connectBtn.setText("保存并连接");
                         setupOverlay.setVisibility(View.GONE);
                         webView.loadUrl(target);
                         syncKeepAliveServiceState();
+                        // P22 弱网兜底：2.5s 内未加载完成则渲染本地快照壳
+                        webView.postDelayed(() -> {
+                            if (!shellRendered && !pageReady) {
+                                renderCachedShell(target);
+                            }
+                        }, OFFLINE_SHELL_TIMEOUT_MS);
                     });
                     return;
                 }
@@ -476,6 +508,47 @@ public class MainActivity extends Activity {
                 if (conn != null) conn.disconnect();
             }
         }).start();
+    }
+
+    /** P22：把当前 page 顶层 HTML 快照持久化，供弱网时优先展示 */
+    private void cacheHtmlSnapshot(String url) {
+        if (webView == null) return;
+        webView.evaluateJavascript(
+            "(function(){try{return document.documentElement.outerHTML;}catch(e){return ''}})()",
+            value -> {
+                if (value == null || value.length() < 200) return;
+                // evaluateJavascript 返回 JSON 字符串（带引号），需要简单反转义
+                String html = unescapeJsString(value);
+                prefs().edit()
+                    .putString(PREF_CACHED_HTML, html)
+                    .putString(PREF_CACHED_HTML_URL, url)
+                    .apply();
+                lastSuccessfulLoadAt = System.currentTimeMillis();
+            }
+        );
+    }
+
+    /** P22：加载本地快照壳（含重连状态条），并在 pageReady 前展示 */
+    private void renderCachedShell(String originalUrl) {
+        String cached = prefs().getString(PREF_CACHED_HTML, null);
+        if (cached == null || cached.isEmpty()) return;
+        shellRendered = true;
+        String shell = cached.replace(
+            "</body>",
+            "<div style='position:fixed;top:0;left:0;right:0;background:#b45309;color:#fff;padding:8px 12px;font-size:13px;z-index:99999;text-align:center'>弱网缓存页面 · 正在重连服务器…</div></body>"
+        );
+        webView.loadDataWithBaseURL(originalUrl, shell, "text/html", "utf-8", null);
+    }
+
+    private String unescapeJsString(String jsonStr) {
+        if (jsonStr == null || jsonStr.length() < 2) return jsonStr;
+        // 去掉首尾引号并反转义常见字符
+        String s = jsonStr.substring(1, jsonStr.length() - 1);
+        return s.replace("\\n", "\n")
+            .replace("\\t", "\t")
+            .replace("\\r", "\r")
+            .replace("\\\"", "\"")
+            .replace("\\\\", "\\");
     }
 
     private void hideKeyboard() {
@@ -601,6 +674,14 @@ public class MainActivity extends Activity {
                     ? (subj.trim() + "\n" + txt.trim())
                     : txt.trim();
             }
+            // P22：处理富媒体（图片 / PDF / Word / Excel / PPT）分享
+            Uri streamUri = intent.getParcelableExtra(Intent.EXTRA_STREAM);
+            if (streamUri == null && intent.getClipData() != null && intent.getClipData().getItemCount() > 0) {
+                streamUri = intent.getClipData().getItemAt(0).getUri();
+            }
+            if (streamUri != null) {
+                handleSharedStreamUri(streamUri, intent.getType());
+            }
         } else if (Intent.ACTION_VIEW.equals(intent.getAction()) && intent.getData() != null) {
             Uri data = intent.getData();
             if ("pocketagent".equals(data.getScheme()) && "connect".equals(data.getHost())) {
@@ -619,6 +700,112 @@ public class MainActivity extends Activity {
                 }
             }
         }
+    }
+
+    /** P22：根据分享的 Uri 与 mime 类型分别压缩图片或读取文档字节流 */
+    private void handleSharedStreamUri(final Uri uri, final String mimeHint) {
+        new Thread(() -> {
+            try {
+                String mime = mimeHint;
+                if (mime == null || mime.isEmpty()) {
+                    mime = getContentResolver().getType(uri);
+                }
+                if (mime == null) mime = "";
+                if (mime.startsWith("image/")) {
+                    // 图片：压缩到长边 1600px，JPEG 质量 82，防 OOM
+                    Bitmap bmp = decodeSampledBitmap(uri, 1600);
+                    if (bmp == null) return;
+                    ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                    bmp.compress(Bitmap.CompressFormat.JPEG, 82, baos);
+                    byte[] bytes = baos.toByteArray();
+                    pendingSharedImageBase64 = Base64.encodeToString(bytes, Base64.NO_WRAP);
+                    pendingSharedImageMime = "image/jpeg";
+                } else if (
+                    "application/pdf".equals(mime)
+                        || "application/msword".equals(mime)
+                        || "application/vnd.openxmlformats-officedocument.wordprocessingml.document".equals(mime)
+                        || "application/vnd.ms-excel".equals(mime)
+                        || "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet".equals(mime)
+                        || "application/vnd.ms-powerpoint".equals(mime)
+                        || "application/vnd.openxmlformats-officedocument.presentationml.presentation".equals(mime)
+                ) {
+                    // 文档：原始字节流读入（限制 8MB）
+                    byte[] bytes = readUriBytes(uri, 8 * 1024 * 1024);
+                    if (bytes == null) return;
+                    pendingSharedDocBase64 = Base64.encodeToString(bytes, Base64.NO_WRAP);
+                    pendingSharedDocName = guessFileName(uri, mime);
+                }
+            } catch (Exception ignored) {}
+        }).start();
+    }
+
+    /** 从 Uri 读取最多 maxBytes 字节 */
+    private byte[] readUriBytes(Uri uri, int maxBytes) {
+        try (InputStream in = getContentResolver().openInputStream(uri);
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            if (in == null) return null;
+            byte[] buf = new byte[8192];
+            int total = 0;
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                if (total + n > maxBytes) return null;
+                out.write(buf, 0, n);
+                total += n;
+            }
+            return out.toByteArray();
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** 压缩 Uri 图片至长边 maxPx（防 OOM） */
+    private Bitmap decodeSampledBitmap(Uri uri, int maxPx) {
+        try {
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inJustDecodeBounds = true;
+            try (InputStream in = getContentResolver().openInputStream(uri)) {
+                BitmapFactory.decodeStream(in, null, opts);
+            }
+            if (opts.outWidth <= 0 || opts.outHeight <= 0) return null;
+            int longEdge = Math.max(opts.outWidth, opts.outHeight);
+            int sample = 1;
+            while (longEdge / (sample * 2) > maxPx) sample *= 2;
+            BitmapFactory.Options decodeOpts = new BitmapFactory.Options();
+            decodeOpts.inSampleSize = sample;
+            Bitmap bmp;
+            try (InputStream in = getContentResolver().openInputStream(uri)) {
+                bmp = BitmapFactory.decodeStream(in, null, decodeOpts);
+            }
+            return bmp;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** 根据 Uri 推断文件名 */
+    private String guessFileName(Uri uri, String mime) {
+        String name = null;
+        try {
+            android.database.Cursor c = getContentResolver().query(
+                uri, null, null, null, null
+            );
+            if (c != null) {
+                int idx = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME);
+                if (idx >= 0 && c.moveToFirst()) name = c.getString(idx);
+                c.close();
+            }
+        } catch (Exception ignored) {}
+        if (name == null || name.isEmpty()) {
+            String ext = ".bin";
+            if (mime != null) {
+                if (mime.contains("pdf")) ext = ".pdf";
+                else if (mime.contains("word")) ext = ".docx";
+                else if (mime.contains("excel") || mime.contains("spreadsheet")) ext = ".xlsx";
+                else if (mime.contains("powerpoint") || mime.contains("presentation")) ext = ".pptx";
+            }
+            name = "shared" + ext;
+        }
+        return name;
     }
 
     private void flushPendingNativeDispatch() {
@@ -640,6 +827,30 @@ public class MainActivity extends Activity {
             pendingSharedText = null;
             webView.evaluateJavascript(
                 "window.__onAndroidShareText && window.__onAndroidShareText('" + esc + "');",
+                null
+            );
+        }
+        // P22：派发生成的图片（base64 + mime）
+        if (pendingSharedImageBase64 != null && pendingSharedImageMime != null) {
+            final String b64 = pendingSharedImageBase64;
+            final String mime = pendingSharedImageMime;
+            pendingSharedImageBase64 = null;
+            pendingSharedImageMime = null;
+            webView.evaluateJavascript(
+                "window.__onAndroidShareImage && window.__onAndroidShareImage('" + mime + "', '" + b64 + "');",
+                null
+            );
+        }
+        // P22：派生文档（base64 + 文件名）
+        if (pendingSharedDocBase64 != null && pendingSharedDocName != null) {
+            final String b64 = pendingSharedDocBase64;
+            final String name = pendingSharedDocName
+                .replace("\\", "\\\\")
+                .replace("'", "\\'");
+            pendingSharedDocBase64 = null;
+            pendingSharedDocName = null;
+            webView.evaluateJavascript(
+                "window.__onAndroidShareDocument && window.__onAndroidShareDocument('" + name + "', '" + b64 + "');",
                 null
             );
         }
@@ -717,17 +928,53 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public void speakText(final String text) {
+            if (text == null || text.trim().isEmpty()) return;
+            final String clean = text.trim();
             runOnUiThread(() -> {
                 if (tts == null) {
+                    pendingTtsText = clean;
+                    ttsReady = false;
                     tts = new TextToSpeech(MainActivity.this, status -> {
                         if (status == TextToSpeech.SUCCESS) {
-                            tts.setLanguage(Locale.SIMPLIFIED_CHINESE);
+                            int langResult = tts.setLanguage(Locale.SIMPLIFIED_CHINESE);
+                            if (langResult == TextToSpeech.LANG_MISSING_DATA
+                                || langResult == TextToSpeech.LANG_NOT_SUPPORTED) {
+                                // 中文语音包缺失 → 通知 JS 弹出提示
+                                ttsReady = false;
+                                notifyTtsError("missing_language");
+                                return;
+                            }
                             ttsReady = true;
-                            tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "pa_tts");
+                            // 设置完成回调，朗读结束通知 JS
+                            tts.setOnUtteranceProgressListener(new android.speech.tts.UtteranceProgressListener() {
+                                @Override
+                                public void onStart(String utteranceId) {}
+
+                                @Override
+                                public void onDone(String utteranceId) {
+                                    runOnUiThread(() -> notifyTtsDone());
+                                }
+
+                                @Override
+                                public void onError(String utteranceId) {
+                                    runOnUiThread(() -> notifyTtsError("speak_error"));
+                                }
+                            });
+                            // 播放排队文本
+                            if (pendingTtsText != null) {
+                                tts.speak(pendingTtsText, TextToSpeech.QUEUE_FLUSH, null, "pa_tts");
+                                pendingTtsText = null;
+                            }
+                        } else {
+                            ttsReady = false;
+                            notifyTtsError("init_failed_" + status);
                         }
                     });
                 } else if (ttsReady) {
-                    tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "pa_tts");
+                    tts.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "pa_tts");
+                } else {
+                    // tts 已创建但未就绪（仍在初始化），覆盖排队
+                    pendingTtsText = clean;
                 }
             });
         }
@@ -736,7 +983,28 @@ public class MainActivity extends Activity {
         public void stopSpeak() {
             runOnUiThread(() -> {
                 if (tts != null) tts.stop();
+                pendingTtsText = null;
             });
+        }
+
+        /** 通知 JS 朗读结束（按钮重置） */
+        private void notifyTtsDone() {
+            if (webView != null) {
+                webView.evaluateJavascript(
+                    "window.__onAndroidTtsDone && window.__onAndroidTtsDone();",
+                    null
+                );
+            }
+        }
+
+        /** 通知 JS TTS 错误 */
+        private void notifyTtsError(String reason) {
+            if (webView != null) {
+                webView.evaluateJavascript(
+                    "window.__onAndroidTtsError && window.__onAndroidTtsError('" + reason + "');",
+                    null
+                );
+            }
         }
 
         @JavascriptInterface
@@ -758,6 +1026,8 @@ public class MainActivity extends Activity {
             tts.shutdown();
             tts = null;
         }
+        ttsReady = false;
+        pendingTtsText = null;
         super.onDestroy();
     }
 }

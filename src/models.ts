@@ -13,6 +13,7 @@
 import {
   createProviderLLM,
   LLMHttpError,
+  OpenAIEmbeddingsClient,
   type ChatMessage,
   type ChatOptions,
   type ChatResponse,
@@ -23,6 +24,9 @@ import {
 } from "./llm.js";
 
 export type ModelRole = "fast" | "smart" | "reasoning" | "vision" | "local";
+/** 语义向量槽位（P19）：与聊天槽位不同，不配时必须返回 null 走本地哈希兜底，绝不回退到 smart */
+export type EmbeddingRole = "embedding";
+export type AnyModelRole = ModelRole | EmbeddingRole;
 
 export const MODEL_ROLES: readonly ModelRole[] = [
   "fast",
@@ -34,6 +38,10 @@ export const MODEL_ROLES: readonly ModelRole[] = [
 
 export function isModelRole(value: string): value is ModelRole {
   return (MODEL_ROLES as readonly string[]).includes(value);
+}
+
+export function isEmbeddingRole(value: string): value is EmbeddingRole {
+  return value === "embedding";
 }
 
 export type ModelCapability = "tools" | "vision" | "reasoning";
@@ -65,8 +73,10 @@ export interface ModelsConfig {
   /**
    * 角色槽位映射：可写单个 `"provider/model"`，也可写数组 `["主模型", "备选1", "备选2"]`
    * 未显式配置的槽位自动回退到 `smart` 槽位。
+   * 特例：`embedding` 槽位未显式配置时**不回退**，由 ModelHub.embed() 返回 null
+   * 让上层走本地特征哈希光谱，避免把聊天模型错当向量模型调。
    */
-  roles?: Partial<Record<ModelRole, string | string[]>>;
+  roles?: Partial<Record<AnyModelRole, string | string[]>>;
 }
 
 export interface CatalogModel extends ProviderModelMeta {
@@ -277,7 +287,10 @@ export class ModelHub {
   private defaultProvider?: string;
   private readonly providers = new Map<string, ProviderEntryConfig>();
   private readonly roles = new Map<ModelRole, string[]>();
+  /** P19：embedding 槽位的模型链（独立于 MODEL_ROLES，不回退 smart） */
+  private embeddingChain: string[] = [];
   private readonly instances = new Map<string, LLM>();
+  private readonly embedInstances = new Map<string, OpenAIEmbeddingsClient>();
   private readonly stats = new Map<string, InternalStat>();
   private readonly remoteCache = new Map<string, { at: number; models: CatalogModel[] }>();
   private readonly mock = new MockFallbackLLM();
@@ -301,7 +314,7 @@ export class ModelHub {
       (opts.config?.providers ? Object.keys(opts.config.providers)[0] : undefined) ??
       envCfg.defaultProvider;
 
-    const mergedRoles: Partial<Record<ModelRole, string | string[]>> = {
+    const mergedRoles: Partial<Record<AnyModelRole, string | string[]>> = {
       ...(envCfg.roles ?? {}),
       ...(opts.config?.roles ?? {}),
     };
@@ -309,6 +322,9 @@ export class ModelHub {
       const chain = normalizeChain(mergedRoles[role]);
       if (chain.length > 0) this.roles.set(role, chain);
     }
+    // embedding 槽位独立登记（不参与 smart 回退链）
+    const embChain = normalizeChain(mergedRoles.embedding);
+    if (embChain.length > 0) this.embeddingChain = embChain;
 
     // 若用户只配了 providers 却没写 roles.smart，取默认 provider 的第一个模型兜底
     if (!this.roles.has("smart") && this.defaultProvider) {
@@ -396,6 +412,7 @@ export class ModelHub {
     if (value.trim()) this.env[k] = value.trim();
     else delete this.env[k];
     this.instances.clear();
+    this.embedInstances.clear();
     this.remoteCache.clear();
   }
 
@@ -444,6 +461,13 @@ export class ModelHub {
       this.roles.set("smart", [firstSpec]);
       this.roles.set("fast", [`${cleanName}/${fastModel.id}`]);
       this.roles.set("reasoning", [`${cleanName}/${reasonModel.id}`]);
+      // 若发现 embedding 模型（bge / e5 / embedding / vector），顺带挂上语义向量槽位
+      if (this.embeddingChain.length === 0) {
+        const embModel = models.find((m) =>
+          /bge|e5|embed|vector|text-embedding/i.test(m.id),
+        );
+        if (embModel) this.embeddingChain = [`${cleanName}/${embModel.id}`];
+      }
     }
   }
 
@@ -454,6 +478,9 @@ export class ModelHub {
     this.providers.delete(cleanName);
     for (const k of [...this.instances.keys()]) {
       if (k.startsWith(`${cleanName}/`)) this.instances.delete(k);
+    }
+    for (const k of [...this.embedInstances.keys()]) {
+      if (k.startsWith(`${cleanName}/`)) this.embedInstances.delete(k);
     }
     this.remoteCache.delete(cleanName);
     if (this.defaultProvider === cleanName) {
@@ -466,6 +493,8 @@ export class ModelHub {
       if (filtered.length > 0) this.roles.set(role, filtered);
       else this.roles.delete(role);
     }
+    const filteredEmb = this.embeddingChain.filter((s) => !s.startsWith(`${cleanName}/`));
+    this.embeddingChain = filteredEmb;
     if (!this.roles.has("smart") && this.defaultProvider) {
       const p = this.providers.get(this.defaultProvider);
       if (p?.models?.[0]?.id) {
@@ -489,10 +518,11 @@ export class ModelHub {
       };
       providers[name] = copy;
     }
-    const roles: Partial<Record<ModelRole, string | string[]>> = {};
+    const roles: Partial<Record<AnyModelRole, string | string[]>> = {};
     for (const [role, chain] of this.roles.entries()) {
       if (chain.length > 0) roles[role] = chain;
     }
+    if (this.embeddingChain.length > 0) roles.embedding = [...this.embeddingChain];
     return {
       defaultProvider: this.defaultProvider,
       providers,
@@ -560,6 +590,86 @@ export class ModelHub {
     }
     this.roles.set(role, chain);
     return chain;
+  }
+
+  /** 设置语义向量槽位（P19）；传空数组表示清除并回退本地特征哈希 */
+  setEmbeddingRole(specOrChain: string | string[]): string[] {
+    const chain = normalizeChain(specOrChain).map((s) => this.normalizeSpec(s));
+    for (const spec of chain) {
+      const { provider } = this.splitSpec(spec);
+      if (!this.providers.has(provider)) {
+        throw new Error(
+          `未知的模型提供商 "${provider}"（已注册：${[...this.providers.keys()].join(", ") || "无"}）`,
+        );
+      }
+    }
+    this.embeddingChain = chain;
+    return chain;
+  }
+
+  /** 当前生效的语义向量引擎标识；未配置远端槽位时返回 null（上层走本地哈希） */
+  getEmbeddingSpec(): { spec: string; model: string; provider: string } | null {
+    const spec = this.embeddingChain[0];
+    if (!spec) return null;
+    const { provider, model } = this.splitSpec(spec);
+    if (!this.providers.has(provider)) return null;
+    return { spec, model, provider };
+  }
+
+  private getEmbedClient(spec: string): OpenAIEmbeddingsClient {
+    const existing = this.embedInstances.get(spec);
+    if (existing) return existing;
+    const { provider: providerName, model } = this.splitSpec(spec);
+    const p = this.providers.get(providerName);
+    if (!p) {
+      throw new Error(`未找到模型提供商 "${providerName}"（模型标识：${spec}）`);
+    }
+    const client = new OpenAIEmbeddingsClient({
+      baseUrl: p.baseUrl,
+      apiKey: this.resolveApiKey(p),
+      model,
+      label: `${providerName}/${model}`,
+      headers: p.headers,
+      timeoutMs: p.timeoutMs ?? 20_000,
+    });
+    this.embedInstances.set(spec, client);
+    return client;
+  }
+
+  /**
+   * P19：批量语义向量嵌入。
+   * 未配置 `embedding` 槽位时返回 `null`（调用方自动退化本地特征哈希），
+   * 配置了但远端临时不可用时沿主备链降级，全部失败则把最后一次错误向上抛，
+   * 由调用方（记忆库）兜底回本地哈希，绝不把检索流程搞挂。
+   */
+  async embed(
+    texts: string[],
+    opts?: { signal?: AbortSignal },
+  ): Promise<{ vectors: Float32Array[]; model: string } | null> {
+    if (this.embeddingChain.length === 0) return null;
+    let lastErr: unknown;
+    for (let i = 0; i < this.embeddingChain.length; i++) {
+      const spec = this.embeddingChain[i];
+      const client = this.getEmbedClient(spec);
+      const t0 = Date.now();
+      try {
+        const r = await client.embed(texts, opts?.signal);
+        this.recordSuccess(spec, Date.now() - t0);
+        return r;
+      } catch (err) {
+        this.recordError(spec, Date.now() - t0);
+        lastErr = err;
+        const allow = isRetriableModelError(err, opts?.signal);
+        if (!allow || i === this.embeddingChain.length - 1) throw err;
+        this.ensureStat(spec).fallbacksFromHere++;
+        this.onFallback?.({
+          fromSpec: spec,
+          toSpec: this.embeddingChain[i + 1],
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+    throw lastErr;
   }
 
   /**
