@@ -16,8 +16,10 @@
     "app:mac": "bash apps/macos/build-macos-app.sh",
     "app:mac:install": "bash apps/macos/build-macos-app.sh --install",
     "app:android": "bash apps/android/build-android-apk.sh",
-    "build": "tsc -p tsconfig.json",
-    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && (cd apps/web && npm install --no-audit --no-fund --silent && npm run build --silent || echo '[web] SolidJS 构建失败，回退到内置 renderCompanionHtml')",
+    "build:core": "tsc -p tsconfig.json",
+    "build:web": "cd apps/web && npm install --no-audit --no-fund && npm run build",
+    "typecheck": "tsc --noEmit -p tsconfig.json && (cd apps/web && npx tsc --noEmit || exit 1)",
     "test": "vitest run"
   },
   "engines": {
