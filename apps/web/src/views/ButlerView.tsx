@@ -15,6 +15,7 @@ interface Todo {
   title: string;
   priority: 'high' | 'medium' | 'low';
   dueAt?: string;
+  status?: string; // 'pending' | 'done'
   done?: boolean;
 }
 
@@ -47,15 +48,15 @@ const ButlerView: Component = () => {
       const [mRes, eRes, t, g, s] = await Promise.all([
         api<{ briefing: Briefing }>('/briefing?kind=morning').catch(() => null),
         api<{ briefing: Briefing }>('/briefing?kind=evening').catch(() => null),
-        api<Todo[]>('/todos?status=open').catch(() => []),
-        api<Goal[]>('/goals').catch(() => []),
-        api<Schedule[]>('/schedules').catch(() => []),
+        api<{ todos: Todo[] }>('/todos?status=open').catch(() => null),
+        api<{ goals: Goal[] }>('/goals').catch(() => null),
+        api<{ schedules: Schedule[] }>('/schedules').catch(() => null),
       ]);
       setMorning((mRes as any)?.briefing || null);
       setEvening((eRes as any)?.briefing || null);
-      setTodos(Array.isArray(t) ? t : []);
-      setGoals(Array.isArray(g) ? g : []);
-      setSchedules(Array.isArray(s) ? s : []);
+      setTodos(Array.isArray((t as any)?.todos) ? (t as any).todos : []);
+      setGoals(Array.isArray((g as any)?.goals) ? (g as any).goals : []);
+      setSchedules(Array.isArray((s as any)?.schedules) ? (s as any).schedules : []);
     } finally {
       setLoading(false);
     }
@@ -77,7 +78,7 @@ const ButlerView: Component = () => {
 
   const completeTodo = async (id: string) => {
     try {
-      await api(`/todos/${id}/complete`, { method: 'POST' });
+      await api(`/todos/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify({ status: 'done' }) });
       loadAll();
     } catch (e) {
       toast(`失败：${(e as Error).message}`);
