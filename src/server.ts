@@ -41,7 +41,39 @@ import type { ToolRegistry } from "./tools.js";
 import type { PermissionManager } from "./permissions.js";
 import type { Task } from "./types.js";
 import { createEvent } from "./events.js";
-import { APP_ICON_SVG, WEB_MANIFEST_JSON, renderCompanionHtml } from "./web-ui.js";
+
+// 应用图标与 PWA manifest（原 web-ui.ts 随 SolidJS 重写删除后，由 server 自持有）
+const APP_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="55%" stop-color="#1e293b"/>
+      <stop offset="100%" stop-color="#0d9488"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#2dd4bf"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+  </defs>
+  <rect width="256" height="256" rx="58" fill="url(#bg)"/>
+  <circle cx="128" cy="128" r="74" fill="none" stroke="url(#accent)" stroke-width="14" opacity="0.92"/>
+  <circle cx="128" cy="128" r="24" fill="url(#accent)"/>
+  <circle cx="178" cy="78" r="13" fill="#f8fafc"/>
+</svg>`;
+
+const WEB_MANIFEST_JSON = JSON.stringify(
+  {
+    name: "PocketAgent 个人助理",
+    short_name: "PocketAgent",
+    start_url: "/",
+    display: "standalone",
+    background_color: "#0b1120",
+    theme_color: "#0d9488",
+    icons: [{ src: "/icon.svg", sizes: "any", type: "image/svg+xml" }],
+  },
+  null,
+  2,
+);
 
 export interface ServerOptions {
   router: Router;
@@ -291,7 +323,7 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
       const url = new URL(req.url ?? "/", "http://localhost");
       const path = url.pathname;
 
-      // SolidJS 新版前端：优先托管 apps/web/dist，不存在则回退到旧版 renderCompanionHtml
+      // SolidJS 前端：托管 apps/web/dist（由根 npm run build 一并产出）
       const webDistDir = nodePath.resolve(
         nodePath.dirname(fileURLToPath(import.meta.url)),
         "../apps/web/dist",
@@ -331,8 +363,11 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
       // 静态外壳页面与图标允许先加载（接口请求仍受 Bearer token 鉴权保护）
       if ((path === "/" || path === "/index.html") && req.method === "GET") {
         if (tryStatic("index.html")) return;
-        const html = renderCompanionHtml();
-        res.writeHead(200, {
+        const html =
+          '<!DOCTYPE html><html><head><meta charset="utf-8"><title>PocketAgent</title></head><body>' +
+          "<p>前端未构建。请运行 <code>npm run build</code>（会一并构建 apps/web）。</p>" +
+          "</body></html>";
+        res.writeHead(503, {
           "content-type": "text/html; charset=utf-8",
           "content-length": Buffer.byteLength(html),
         });
