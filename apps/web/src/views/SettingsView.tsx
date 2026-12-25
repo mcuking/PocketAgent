@@ -1,5 +1,7 @@
 import { Component, For, Show, createSignal, onMount } from 'solid-js';
 import { api } from '../lib/api';
+import { setToken as applyToken } from '../lib/api';
+import { connectEvents } from '../lib/events';
 import { toast, uiConfirm, uiPrompt } from '../lib/ui';
 import { nativeKeepAlive } from '../lib/native';
 
@@ -68,26 +70,41 @@ const SettingsView: Component = () => {
 
   onMount(loadAll);
 
+  const [tunnelBusy, setTunnelBusy] = createSignal(false);
+
   const saveToken = () => {
-    localStorage.setItem('pa_token', token());
-    toast('Token 已保存，刷新页面后生效');
+    applyToken(token().trim());
+    // 与旧版一致：保存后立即重连 SSE 并刷新数据，不需要手动刷新页面
+    connectEvents();
+    loadAll();
+    toast('Token 已保存并生效');
   };
 
   const toggleTunnel = async () => {
-    if (!conn()) return;
+    if (!conn() || tunnelBusy()) return;
+    const target = !conn()!.tunnel.running;
+    setTunnelBusy(true);
     try {
-      const r = await api<{ running: boolean; publicUrl?: string }>('/connection/tunnel', {
-        method: 'POST',
-        body: JSON.stringify({ enable: !conn()!.tunnel.running }),
-      });
+      // 后端契约是 {enabled:boolean}；响应为 {ok, publicUrl?, tunnel:{...}}
+      const r = await api<{ ok: boolean; publicUrl?: string; tunnel?: { running: boolean; publicUrl: string | null } }>(
+        '/connection/tunnel',
+        { method: 'POST', body: JSON.stringify({ enabled: target }) },
+      );
+      const t = r.tunnel;
       setConn({
         ...conn()!,
-        tunnel: { ...conn()!.tunnel, running: r.running, publicUrl: r.publicUrl || null },
+        tunnel: {
+          ...conn()!.tunnel,
+          running: t ? t.running : target,
+          publicUrl: (t ? t.publicUrl : r.publicUrl) || null,
+        },
       });
-      toast(r.running ? '隧道已开启' : '隧道已关闭');
-      loadAll();
+      toast(target ? '隧道已开启' : '隧道已关闭');
     } catch (e) {
       toast(`操作失败：${(e as Error).message}`);
+    } finally {
+      setTunnelBusy(false);
+      loadAll();
     }
   };
 
@@ -212,9 +229,11 @@ const SettingsView: Component = () => {
               {conn()!.tunnel.publicUrl}
             </div>
           </Show>
-          <div style={{ 'margin-top': '12px' }}>
-            <button class={`btn sm ${conn()!.tunnel.running ? '' : 'primary'}`} onClick={toggleTunnel}>
-              {conn()!.tunnel.running ? '关闭隧道' : '开启隧道'}
+          <div style={{ 'margin-top': '12px', display: 'flex', 'align-items': 'center', gap: '8px' }}>
+            <button class={`btn sm ${conn()!.tunnel.running ? '' : 'primary'}`} onClick={toggleTunnel} disabled={tunnelBusy()}>
+              {tunnelBusy()
+                ? '正在建立隧道（约 3~5 秒）…'
+                : conn()!.tunnel.running ? '关闭隧道' : '开启隧道'}
             </button>
           </div>
         </div>
@@ -324,7 +343,7 @@ const SettingsView: Component = () => {
           <button class="btn primary" onClick={saveToken}>保存</button>
         </div>
         <div style={{ 'font-size': '11px', color: 'var(--muted)', 'margin-top': '6px' }}>
-          Token 通过 URL ?token=*** 或 localStorage 传递，用于非本机访问鉴权
+          本浏览器访问后端用的 Bearer 口令（服务端以 POCKETAGENT_TOKEN 环境变量设定）。保存后立即生效并重连实时推送。
         </div>
       </div>
 
