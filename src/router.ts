@@ -1890,8 +1890,9 @@ export class Router {
       }
     }
 
+    let workerLlm: LLM | undefined;
     try {
-      const workerLlm = this.resolveTaskLLM(task, runOpts);
+      workerLlm = this.resolveTaskLLM(task, runOpts);
       if (workerLlm.modelName) task.modelUsed = workerLlm.modelName;
       task.result = await worker.run(task, workerLlm, this.working, runOpts);
       task.status = "done";
@@ -1917,6 +1918,10 @@ export class Router {
       task.status = "failed";
       task.result = err instanceof Error ? err.message : String(err);
     } finally {
+      // modelName 是计划/链首标签；任务回执必须记下真正走到最后一步的模型，
+      // 包括容灾后成功接棒的备选，或末站返回业务错误/网络失败的实际尝试者。
+      const attemptedModel = workerLlm?.lastAttemptedModel;
+      if (attemptedModel) task.modelUsed = attemptedModel;
       task.updatedAt = Date.now();
       this.workerBusy.delete(worker.id);
       this.threadBusy.delete(task.threadId);

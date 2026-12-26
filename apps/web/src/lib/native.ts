@@ -13,6 +13,7 @@ declare global {
     __onAndroidShareText?: (text: string) => void;
     __onAndroidShareImage?: (mime: string, base64: string) => void;
     __onAndroidShareDocument?: (filename: string, base64: string) => Promise<void>;
+    __onAndroidShareError?: (message: string) => void;
     __onAndroidVoiceResult?: (spoken: string) => void;
     __onAndroidTtsDone?: () => void;
     __onAndroidTtsError?: (reason: string) => void;
@@ -35,14 +36,14 @@ declare global {
 }
 
 let inputFiller: ((text: string) => void) | null = null;
-let toastFn: ((msg: string) => void) | null = null;
+let toastFn: ((msg: string, durationMs?: number) => void) | null = null;
 let ttsDoneCallbacks: (() => void)[] = [];
 
 export function registerInputFiller(fn: (text: string) => void) {
   inputFiller = fn;
 }
 
-export function registerToast(fn: (msg: string) => void) {
+export function registerToast(fn: (msg: string, durationMs?: number) => void) {
   toastFn = fn;
 }
 
@@ -50,8 +51,8 @@ export function onTtsDone(cb: () => void) {
   ttsDoneCallbacks.push(cb);
 }
 
-function toast(msg: string) {
-  toastFn?.(msg);
+function toast(msg: string, durationMs?: number) {
+  toastFn?.(msg, durationMs);
 }
 
 function fillInput(text: string) {
@@ -75,7 +76,7 @@ export function installAndroidBridge() {
         preview: `data:${mime};base64,${base64}`,
       },
     ]);
-    toast('已接收系统分享图片 ✓');
+    toast('已接收系统分享图片 ✓', 3000);
   };
 
   window.__onAndroidShareDocument = async (
@@ -83,7 +84,7 @@ export function installAndroidBridge() {
     base64: string,
   ) => {
     if (!filename || !base64) return;
-    toast(`正在解析 ${filename} …`);
+    toast(`正在解析 ${filename} …`, 3000);
     try {
       const blob = new Blob([
         Uint8Array.from(atob(base64), (c) => c.charCodeAt(0)),
@@ -92,10 +93,15 @@ export function installAndroidBridge() {
       fillInput(
         `请帮我总结或处理文档「${filename}」：\n\n${r.text}`,
       );
-      toast(`已解析 ${filename} ✓`);
+      toast(`已解析 ${filename} ✓`, 3000);
     } catch (e) {
-      toast(`解析失败：${(e as Error).message}`);
+      toast(`解析失败：${(e as Error).message}`, 6000);
     }
+  };
+
+  window.__onAndroidShareError = (message: string) => {
+    if (!message) return;
+    toast(`分享处理失败：${message}`, 6000);
   };
 
   window.__onAndroidVoiceResult = (spoken: string) => {

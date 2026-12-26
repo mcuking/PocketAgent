@@ -551,7 +551,10 @@ Agent 接的是真实文件和真实命令，这是它区别于聊天机器人�
 
 | 文件 | 内容 | 写时机 |
 | --- | --- | --- |
-| `config.json` | 工作区、工具权限、步数/超时 | 用户手改 |
+| `config.json` | 工作区、工具权限、步数/超时、P20 `publicDomain` | 用户手改；固定域名经设置页保存 |
+| `.env` | 模型 Key、`POCKETAGENT_TOKEN`、P20 `CLOUDFLARE_TUNNEL_TOKEN` | 用户配置；设置页更新 Token 时以 0600 临时文件原子替换 |
+| `tunnel.json` | P20 隧道子进程 PID、模式、端口、公开地址、Token 摘要（非 Token 明文） | Named/Quick 状态变化，0600 |
+| `tunnel.log` | `cloudflared` stderr 日志，用于就绪/错误探针 | 隧道启动与自愈期间 |
 | `memory/<ns>.json` | 长期记忆（跨会话稳定事实） | `update_memory` 工具 |
 | `sessions/<thread>.json` | 会话历史（只存 user/assistant） | 每次任务结束、压缩后 |
 | `tasks.json` | 未完成任务快照（含 `interrupted`） | 每次状态变化 |
@@ -595,9 +598,36 @@ Agent 接的是真实文件和真实命令，这是它区别于聊天机器人�
 | `BACKGROUND_GRACE_MS` | 30 分钟 | `stage.ts` | 任务收尾期后台命令的上限，超了就掐并写进输出 |
 | SSE 心跳 | 15s | `server.ts` | 低于常见代理的 60s 空闲断连阈值 |
 
+## 附录 D：P20 固定域名隧道与容器运行
+
+**实现状态：源码及离线验证完成；真实云端、Docker 构建/重启与浏览器端到端未验收。** 部署、备份与全部限制见 [P20-DEPLOYMENT.md](P20-DEPLOYMENT.md)。
+
+### 配置流
+
+1. `config.ts` 的 `normalizePublicDomain` 只接受 HTTPS origin，拒绝 userinfo、路径、查询串与 fragment；`savePublicDomainToDisk` 保留未知字段，以临时文件 rename 更新 `config.json`。`CLOUDFLARE_TUNNEL_TOKEN_KEY` 常量从 `config.ts` 导出，`tunnel.ts` 重导出保持调用兼容。
+2. `saveTunnelConfigToDisk` 先留存旧 `config.json` 字节和权限，写域名后再调用 `upsertEnvSecret` 写 `.env`。Token 失败时只回滚 `config.json`（临时文件 + rename + 权限恢复；原先不存在则删除）；失败以 `TunnelConfigSaveError.stage` 标出 `domain`/`token`/`rollback`，HTTP 层仅映射固定中文文案。两个文件不是跨文件原子事务，强杀或回滚失败可能不一致，固定名字的临时文件也不是并发锁。
+3. `POST /connection/tunnel/config` 在鉴权后校验 JSON object、65 KiB 上限、仅 `publicDomain`/`token` 两个字段与类型。`token` 省略保留；非空字符串归一化后更新；`null`/空串清除。域名与 Token 写盘成功后调用 `QuickTunnelManager.applyNamedSettings` 热应用；底层失败只返回安全状态/文案，不回显 Token 或异常细节。HTTP 200 表示保存且热应用调用完成，HTTP 502 且 `saved: true, changed: true, restarted: false` 表示配置已落盘但热重建失败，不是未保存。
+4. `serve.ts` 在启动时读取 `POCKETAGENT_TOKEN` 作为访问口令；`/health` 免鉴权仅探测 Node 存活。保存 Named 配置后重启时根据恢复的 desired 模式自动尝试隧道；`POCKETAGENT_TUNNEL=1` 或 `--tunnel` 仍可自动拉起 Quick。访问口令只在启动时读取，修改后需重启服务，与 Cloudflare Token 热更新不同。
+
+### 隧道状态机
+
+`QuickTunnelManager` 保留 Quick/自愈/超时/有界停进程逻辑，新增 Named 分支：`cloudflared tunnel --no-autoupdate --metrics 127.0.0.1:0 run --token <TOKEN>`。这使 Token 在**本机进程 argv 可见**。Named 只有在指标端点、进程存活与边缘连接探针通过后才 ready；固定 URL 取配置 origin，不采用日志里的随机 trycloudflare 地址。`status` 只暴露模式、域名、是否已配置 Token、掩码/摘要与静态错误，不存 Token 或 raw stderr；`tunnel.json` 同样只存 Token digest，用于进程身份/配置兼容性判断。恢复时验证 PID 身份与配置摘要，不兼容则清理；设置变更会停旧/热启新，失败不回滚已存配置。真实 `cloudflared` 行为、进程清理边界与跨机恢复未验证。
+
+### 前端
+
+`apps/web/src/views/SettingsView.tsx` 在「⚡ 模型与连接」连接卡后显示固定域名隧道卡：读取 `GET /connection` 的脱敏状态，域名用 `type="url"`、Token 用 `type="password"` 且 `autocomplete="new-password"`，不落 localStorage/URL/日志。保存时若输入框非空才带 `token`（留空保留）；成功或 `saved: true` 的 502 后清空明文输入并显示状态提示，失败保留输入供修正。清除按钮二次确认后发送 `token: null` 并保留域名。配置提示与运行状态位于逻辑/样式 `.tunnel-config`、`.tunnel-notice`；未做真实浏览器或移动端视口验收。
+
+### 容器
+
+- `Dockerfile`：多阶段 Node 22 bookworm slim。构建阶段安装项目依赖并执行 `build:core` 与根 TS 类型检查；单独生产依赖阶段；Web 阶段在 `apps/web` 安装并构建静态资源。最终镜像安装 cloudflared（官方 GitHub 二进制，默认 `latest`、无 checksum/签名校验）、生产依赖、`dist`、Web 产物与 entrypoint，创建非 root UID/GID 10001。Node `fetch('/health')` 作 HEALTHCHECK。
+- `docker-entrypoint.sh`：仅当主命令为 `node` 时注入 `--env-file-if-exists=<STATE_DIR>/.env`（默认 `/data/.pocketagent`）；root 启动先创建/递归 chown 专用状态目录再 `gosu pocketagent`，非 root 直接 exec。不自动规范化 `..`/符号链接，递归 chown 使该目录只能是专用卷，不能指向系统或混用目录。
+- `docker-compose.yml`：`init: true` 使用 tini，`restart: unless-stopped`，30 秒停止宽限，仅宿主 `127.0.0.1:4318` 发布，绑定专用 `./pocketagent-data` 卷。容器内环境为生产模式、状态根 `/data/.pocketagent`、监听 `0.0.0.0:4318`。Docker 守护进程和宿主状态仍决定真实可用性，不保证桌面/手机常驻。
+- Node 环境文件解析的 raw 限制：`#` 可截断值、整值首尾成对引号会被剥一层。访问口令/模型 Key 经 Node 加载，Cloudflare Token 由管理器直接读状态文件，但后者重启读回也可能与首次保存值不一致；这是未改动共享 `.env` 格式的已知限制，应使用控制台原始 Token 与 URL-safe 访问口令。启动日志含带访问口令的登录链接，需保护日志。
+
 ## 延伸阅读
 
 - 路线与阶段取舍：[ROADMAP.md](ROADMAP.md)
+- P20 部署与限制：[P20-DEPLOYMENT.md](P20-DEPLOYMENT.md)
 - 批处理实测数据（可复算）：[BATCH.md](BATCH.md)
 - 使用方式与命令表：[README.md](../README.md) / [README.en.md](../README.en.md)
 

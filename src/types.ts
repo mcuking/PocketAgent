@@ -102,7 +102,11 @@ export interface Task {
   draftId?: string;
   /** 派发时请求使用的模型档位或具体模型标识（如 reasoning / fast / provider/model） */
   modelTier?: string;
-  /** 实际执掌该任务的模型名，供 UI/日志与事后审计查看 */
+  /**
+   * 任务使用的真实模型标识，供 UI/日志与事后审计查看。
+   * 运行中暂为计划的首选模型；收尾时更新为最后一次实际发往上游的模型
+   * （成功即实际执行模型，失败即最后尝试的模型，含末站业务错误）。
+   */
   modelUsed?: string;
 }
 

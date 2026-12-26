@@ -33,7 +33,7 @@
 
 ## 三、第一阶段分期计划：Super-agent 运行时内核（P0–P7）
 
-进度：第一阶段（P0–P7 运行时内核）与第二阶段（P8–P18 全场景个人助理、可视化配置及 macOS / Android 双端系统级体验）均已完成（`v0.8.0`，26 个测试文件 / 238 条单测全绿）；第三阶段中 P19 语义向量接入与 P22 Android 富媒体分享+弱网缓存已完成（`v0.8.0`，28 个测试文件 / 246 条单测全绿），Web 前端已重写为 SolidJS（`apps/web/`，`v0.9.0-alpha`），P20 固定域名隧道与 P21 端云协同因依赖云服务器暂未启动，P23 ICS/RSS 订阅与 Webhook 推送待开发。
+进度：第一阶段（P0–P7 运行时内核）与第二阶段（P8–P18 全场景个人助理、可视化配置及 macOS / Android 双端系统级体验）均已完成（`v0.8.0`，26 个测试文件 / 238 条单测全绿）；第三阶段中 P19 语义向量接入与 P22 Android 富媒体分享+弱网缓存已完成模拟器 release 验证（`v0.8.0`，28 个测试文件 / 246 条单测全绿；真机未验证，有效图片分享预览的可见性存在已知边界），Web 前端已重写为 SolidJS（`apps/web/`，`v0.9.0-alpha`），P20 固定域名隧道与 Docker 部署已完成源码实现及离线验证、待真实云端/Docker 验收，P21 端云协同因依赖云服务器暂未启动，P23 ICS/RSS 订阅与 Webhook 推送待开发。
 
 ### P0 工具系统与权限（阻塞项，最先做）
 
@@ -385,7 +385,7 @@ P0–P7 把「可靠的并发异步运行时内核」立住了，但此时的 Ag
 
 验收：单测覆盖固定 Token 启动参数、掩码脱敏与健康探针；容器重启后所有持久化状态完整保留。
 
-**状态：待开发**。
+**状态：源码已实现、离线验证；真实云/Docker 验收待完成。** 已落地 Named Tunnel Token 配置与掩码、固定域名热应用、设置页「固定域名隧道」配置卡、`Dockerfile` / `docker-compose.yml` / `docker-entrypoint.sh` 与健康探针；不改变未配置时的 Quick Tunnel 逻辑。离线定向测试覆盖启动参数、Token 脱敏、健康探针、配置保存/回滚与热重启失败语义；**镜像构建、真实 Cloudflare 外连、容器重启后的状态持久化和移动端真机验证尚未执行**，不能把本状态理解为已验收。部署与安全限制见 [P20 部署说明](P20-DEPLOYMENT.md)。
 
 ---
 
@@ -418,7 +418,16 @@ P0–P7 把「可靠的并发异步运行时内核」立住了，但此时的 Ag
 
 验收：单测验证 `POST /upload-doc` 解析 `.docx`/`.xlsx`/`.pdf` 准确且零临时文件残留；Android 模拟器通过 `adb` 发送 `image/png` 分享 Intent 验证自动进入输入框预览栏。
 
-**状态：已完成（服务端与 Web UI 全绿；Android 端代码已写好但需真机构建验证）**。`src/server.ts` 新增 `POST /upload-doc`（接收 base64 + filename，复用 `doc-reader` 的 docx/xlsx/pptx/pdf 解析，临时文件用唯一 `pa-upload-*` 目录并 `fs.rmSync` 强删，单文档 8MB 上限，readBody 超限返回 413）；`src/web-ui.ts` 附件按钮扩展到 `.pdf/.docx/.xlsx/.pptx`，新增 `uploadDocumentToInput()` 与 `__onAndroidShareImage` / `__onAndroidShareDocument` 接收 Android 派发的内容；`apps/android/AndroidManifest.xml` 增加 `image/*` 与 `application/pdf` / `msword` / `vnd.openxmlformats-*` MIME；`MainActivity.java` 处理 `EXTRA_STREAM`（图片压缩至长边 1600px、文档限 8MB）+ `PREF_CACHED_HTML` 弱网快照（`onPageFinished` 后 1.5s 快照顶层 HTML，启动 2.5s 未响应先渲染缓存并置顶「弱网缓存页面」横条）；`readBody` 改为超限 reject + `req.resume()` 吞数据避免 ECONNRESET。`test/p22-upload-doc.test.ts` 手工构造最小 docx/xlsx 验证提取、类型拒绝、空文件拒绝、超大文件拒绝、临时目录零残留。Android 真机部分（Gradle 编译 + 系统分享触发）需在真机构建时验证。
+**状态：已完成模拟器 release 验证（服务端与 Web 单测全绿；真机未验证；存在已知边界，非全场景/全分支通过）**。`src/server.ts` 新增 `POST /upload-doc`（接收 base64 + filename，复用 `doc-reader` 的 docx/xlsx/pptx/pdf 解析，临时文件用唯一 `pa-upload-*` 目录并 `fs.rmSync` 强删，单文档 8MB 上限，readBody 超限返回 413）；附件按钮扩展到 `.pdf/.docx/.xlsx/.pptx`，新增文档上传与 Android 分享接收桥（现代码在 `apps/web/src/lib/native.ts`、`apps/web/src/index.tsx`；原 `src/web-ui.ts` 已由 SolidJS 重写替代）；`AndroidManifest` 增加 `image/*` 与 `application/pdf` / `msword` / `vnd.openxmlformats-*` MIME；`MainActivity.java` 处理 `EXTRA_STREAM`（图片按 EXIF 摆正、压缩至长边 1600px、文档限 8MB）+ `PREF_CACHED_HTML` 弱网快照（`onPageFinished` 后 1.5s 快照顶层 HTML，启动 2.5s 未响应先渲染缓存并置顶「弱网缓存页面」横条）；`readBody` 改为超限 reject + `req.resume()` 吞数据避免 ECONNRESET。`test/p22-upload-doc.test.ts` 手工构造最小 docx/xlsx 验证提取、类型拒绝、空文件拒绝、超大文件拒绝、临时目录零残留。
+
+**本轮收尾（v0.8.0，2026-12-25，仅本机 Android 模拟器 `emulator-5554`，未做真机验证）**：
+- **构建与静态校验**：`pnpm app:android` 退出码 0，产物 `dist/PocketAgent-v0.8.0-android.apk`（约 37KB，versionCode 14 / versionName 0.8.0，minSdk 26 / targetSdk 35）；`apksigner` 校验 v2/v3 通过，证书 SHA-256 `65f0df4a8ead6f77f63e277eb5924090c0e9349b086a40b47d26a9867c37943f`；包内无 `application-debuggable`、无 `P22TRACE`/`setWebContentsDebuggingEnabled`/`webview_devtools_remote` 调试痕迹。`pnpm typecheck` 退出码 0；`pnpm test` 退出码 0：28 个测试文件全部通过，246 passed / 2 skipped。
+- **本轮修复的代码问题**：缓存壳渲染 `renderCachedShell` 先去 `<script>` 再注入重连横幅，避免 SPA 二次挂载，只呈现只读静态壳；`unescapeJsString`（`JSONTokener`）修复缓存 HTML 中 `\u003C` 字面量损坏；热分享竞态用 `pendingSharedError` / `pendingShareLock` / `postShareError` 与 `flushPendingNativeDispatch` 处理；图片 EXIF 方向摆正与长边缩放；损坏/超限文档错误提示；`readBody` 超限处理；Web 侧 `native.ts` / `index.tsx` 补 `registerToast`（在 `installAndroidBridge` 前注册）及 `__onAndroidShareError` 错误 toast。
+- **正式 release 包实测（可观测部分）**：模拟器 `adb install -r` 成功，冷启 normal `TotalTime 1280ms`，5s 截图 OCR 为真实聊天页而非空壳/错误面板；隔离后端代理日志该次有 3 次 `/connection`、2 次 `/`、`/notifications`（具体原因未细查，未清点失败次数）。弱根（代理对 `GET /` 延迟 8000ms）冷启 `TotalTime 530ms`，约 2.6s 截图顶部横幅 OCR 为「弱网缓存页面•正在重连服务器⋯」，下方为缓存只读壳（OCR 可见「发送」等缓存 DOM 文本）；约 15.1s 截图横幅消失并恢复真实页面。代理日志两次 `REQ GET / … delay=8000`（`09:50:34.866Z`、`09:50:39.873Z`）后 `09:50:47.878Z UPSTREAM GET / -> 200`，首个请求至上游成功约 13.0s；两次 `/` 的原因未确认，不表述为「壳零请求」。相关 logcat 未见 FATAL EXCEPTION / AndroidRuntime / SecurityException / Permission Denial。
+- **损坏图片热分享**：对正式包发送 MIME `image/png` 的损坏图片 URI，1.8s 截图 OCR 明确显示完整错误提示「分享处理失败：图片读取或解码失败，请换一张图片重试」。仅验证该错误提示路径。
+- **有效图片分享（已知边界，未完成可见预览验收）**：正式包热分享有效 PNG 后，截图 OCR 可见「已接收系统分享图片 ✓」，发送按钮由暗蓝变亮蓝（可用态），但截图中无 fixture 的红/黄/蓝色缩略图图案，也无移除圆钮/预览文字；随后 `am force-stop` 冷启再发 SEND（`TotalTime 765ms`）在约 4s、6.5s 截图同样只看到真实聊天页与发送按钮，未观察到预览或 toast（冷启截图可能已错过约 3s 的 toast，不能据此断言 toast 未出现）。收尾时临时安装带诊断桥的调试副本（非正式包）用 CDP 检查：`pendingImages` 对应的 `<img src="data:image/jpeg;base64,…">` 确实存在于 DOM，`complete=true`、`naturalWidth×naturalHeight=640×480`、布局 60×60 CSS px，绘到 canvas 可采样到红/蓝/黄 fixture 像素；但该节点位于 CSS `(16,700)`，`document.elementFromPoint(38,705)` 命中固定侧栏 `.sidebar`（`position:fixed; width:240px`，视图 411×866），调试副本的 adb 截图同一区域也只有输入区背景色。**因此可确认 Web 已接收并存入待发图片、发送按钮已启用、数据可解码；但模拟器正式包与调试副本的截图均未呈现可见缩略图，当前窄视口下预览行疑似被侧栏遮挡，未修复、根因未经正式包运行时验证，不宣称图片预览/附件端到端验收通过。** 保留改动与诊断线索供后续小屏布局专项处理。
+- **缓存有效性的直接证据仅来自调试副本**：正式包不可调试（`run-as` 拒绝，未导出 prefs，无法直接核验正式包运行时 `cached_html` 内容/脚本数/重复节点）。调试副本（带 P22TRACE，非正式包）上观察到 normal 单组 `beginRealLoad gen=1`、约 1.5s 重写有效 HTML（`decoded len=3994 valid=true; raw len=4667`）；慢根 8s 约 3.3s 为横幅只读壳（`banner:true, scripts:0, rootChildren:1, textareas:1`，按钮各一份），约 13.8s 恢复真页并约 18.3s 重写有效缓存。调试副本慢根出现过两组 `gen=1 beginRealLoad`（先 ACCEPT 后 `renderShell pageReady=false`，来源未确认，normal 未复现）；另一次调试副本自动恢复观测为约 43.1s 壳 → 46.1s retry → 54.2s ACCEPT `pageReady=true` → 55.7s 重写有效缓存。旧调试副本还记录了修复前基线：壳字面 `\u003Chtml>` 损坏、热分享图片 ready 但 UI 不消费、EXIF6 未转正、坏/超限文档静默等。
+- **仍未实测/未解决**：真机 Gradle 构建与真机系统分享路径；PDF/Word/多图/其他冷热分享分支；EXIF 5/7 镜像方向完整性；`/events` 401 既有噪声；`cached_html_url` 运行时仍带 token；`rootStatus:401`、`dropAll` 离线冷启重试、503、无缓存 `dropRoot`、URL/token 不匹配不展示旧缓存等场景；有效图片分享在正式包中的可见预览（本轮发现的小屏侧栏遮挡边界）。后续若要验收有效图片，应先在修复预览可见性后用正式包复测。
 
 ---
 

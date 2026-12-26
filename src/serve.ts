@@ -169,6 +169,7 @@ export async function runServe(argv: string[]): Promise<void> {
     },
   });
   scheduler.setDefaultFire((rm) => {
+    const reminderTitle = rm.rule ? `⏰ 周期提醒 (${rm.spec})` : "⏰ 定时提醒";
     const gateVerdict = butler.gate.decide(
       `sched:${rm.id}`,
       rm.rule ? `周期提醒(${rm.spec})` : "定时提醒",
@@ -179,11 +180,19 @@ export async function runServe(argv: string[]): Promise<void> {
     line(`⏰ [${rm.threadId}] 定时触发：${rm.text}`);
     serverHandleRef?.broadcastProactive({
       kind: "reminder",
-      title: rm.rule ? `⏰ 周期提醒 (${rm.spec})` : "⏰ 定时提醒",
+      title: reminderTitle,
       body: rm.text,
       at: Date.now(),
       threadId: rm.threadId,
     });
+    // P23：仅在 AttentionGate 放行后外推；不阻塞定时提醒与定时器主流程
+    void butler
+      .dispatchExternal({
+        title: reminderTitle,
+        body: rm.text,
+        urgency: rm.rule ? "normal" : "high",
+      })
+      .catch(() => {});
     router.post(
       createEvent("timer", rm.text, {
         threadId: rm.threadId,
@@ -221,10 +230,19 @@ export async function runServe(argv: string[]): Promise<void> {
 
   line(`PocketAgent 服务已启动：${server.url}`);
   line(`Web / 桌面伴侣页：${server.url}${token ? `/?token=${token}` : "/"}`);
-  if (process.env.POCKETAGENT_TUNNEL === "1" || argv.includes("--tunnel")) {
+  const tunnelMode = tunnel.getStatus().mode;
+  if (
+    tunnelMode === "named" ||
+    process.env.POCKETAGENT_TUNNEL === "1" ||
+    argv.includes("--tunnel")
+  ) {
     try {
       const pubUrl = await tunnel.start(server.port);
-      line(`🌐 公网穿透已就绪（5G/跨网可用）：${pubUrl}`);
+      line(
+        tunnelMode === "named"
+          ? `🌐 固定域名隧道已就绪：${pubUrl}`
+          : `🌐 公网穿透已就绪（5G/跨网可用）：${pubUrl}`,
+      );
     } catch (err) {
       line(`⚠ 公网穿透启动失败：${err instanceof Error ? err.message : String(err)}`);
     }
@@ -265,14 +283,19 @@ export async function runServe(argv: string[]): Promise<void> {
     }
   });
 
-  await server.close();
-  approvals.closeAll();
-  butler.stop();
-  scheduler.stopTimers();
-  await mcpHub.closeAll();
-  await memoryExtractor?.flush();
-  memoryStore.close();
-  todoStore.close();
-  line("");
-  line("已停止。");
+  try {
+    await server.close();
+    approvals.closeAll();
+    butler.stop();
+    scheduler.stopTimers();
+    await mcpHub.closeAll();
+    await memoryExtractor?.flush();
+  } finally {
+    // 容器收到 SIGTERM 时一并结束 cloudflared 子进程，避免孤儿隧道继续指向已停服务
+    tunnel.stop();
+    memoryStore.close();
+    todoStore.close();
+    line("");
+    line("已停止。");
+  }
 }

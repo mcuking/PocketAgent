@@ -294,6 +294,24 @@ pnpm app:mac:install
 pnpm app:android
 ```
 
+### 固定域名 Named Tunnel 与 Docker 常驻部署（P20，源码已实现，真实部署待验收）
+
+除了默认 Quick Tunnel 临时地址，也可以在 **⚡ 模型与连接 → 固定域名隧道（Named Tunnel）** 保存自己的 Cloudflare 固定域名与 Tunnel Token，服务会尝试热应用到同一个 `cloudflared` 进程配置；也可用仓库内 `Dockerfile` / `docker-compose.yml` 部署到 Linux 云主机。默认只发布到宿主 `127.0.0.1:4318`，持久化状态全部落在专用卷 `/data/.pocketagent`。**当前仅源码、离线定向测试与静态配置检查完成，未实际构建镜像或连接真实 Cloudflare。**
+
+```bash
+install -d -m 700 pocketagent-data
+# 先将随机生成的 POCKETAGENT_TOKEN 写入 pocketagent-data/.env（权限 0600），不要提交真实密钥。
+# 在 Cloudflare 侧创建 Named Tunnel、配置固定域名与 origin http://127.0.0.1:4318 后：
+docker compose up -d --build
+```
+
+- **两套凭据缺一不可**：`CLOUDFLARE_TUNNEL_TOKEN` 只让 `cloudflared` 连接隧道，公网访问还必须设置随机 `POCKETAGENT_TOKEN`。Token 不会在状态/界面回显明文，但仍会出现在本机 `cloudflared` 进程参数中；访问口令可能出现在启动日志的登录链接中，请保护终端和备份。
+- **配置与恢复**：设置页留空 Token 保存会保留原值，**清除 Token** 会删除 Token 并尝试停止 Named；`publicDomain` / Token 等配置写入状态目录（`config.json` 与 `.env`），配置已保存但热重启失败时返回 `saved: true`，重启服务后可重新读取。两个文件不是跨文件原子事务，强杀或回滚失败可能残留 `config.json.rollback.tmp` 或令配置不一致，变更前请停止写入并备份。
+- **Docker/常驻边界**：入口以 root 启动时会对专用状态目录递归 `chown` 到 UID/GID 10001，再用 gosu 降权运行；只能挂载专用卷，不要指向 `/`、系统/家目录或混用目录，不会完全规范化 `..`/符号链接，SELinux、只读卷及非 root 启动等未验证。`restart: unless-stopped`、`init: true`、30 秒 grace 依赖 Docker 守护进程持续运行，不保证桌面主机或手机常驻；`/health` 只反映 Node HTTP 存活，不代表隧道或模型就绪。
+- **构建与凭据字符限制**：默认下载 cloudflared `latest`，无 checksum/签名校验，生产应固定 `CLOUDFLARED_VERSION` 并增加校验。Node 加载 `.env` 时可能截断含 `#` 或整值外层成对引号的值（影响访问口令、模型 Key 等）；Cloudflare Token 由服务直接读取，整值外层成对引号也可能导致首次生效值与重启读回值不一致，请使用控制台原始 Token、勿加引号。
+
+完整步骤、备份迁移、双文件回滚与未验证清单见 **[docs/P20-DEPLOYMENT.md](docs/P20-DEPLOYMENT.md)**；`/health` 免鉴权，其他保护接口沿用访问口令。
+
 ---
 
 ## 配置多大模型与个人知识库
@@ -410,6 +428,7 @@ apps/
 docs/
   ROADMAP.md         # P0–P18 完整已实现演进记录 + 第三阶段（P19–P23）待开发详细规格与 AI 交接工程基线
   IMPLEMENTATION.md  # 核心机制逐章源码导读
+  P20-DEPLOYMENT.md  # P20 固定域名 Named Tunnel、Docker 常驻部署、备份与安全边界
   ALIGNMENT.md       # 与两篇公开 Super-agent 架构文章的逐条对照与工程取舍
   BATCH.md           # 并发与批处理分摊实测数据（可由 scripts/batch-probe.mjs 复算）
 test/                # 26 个测试文件 / 238 条自动化单测（离线 100% 可复现）

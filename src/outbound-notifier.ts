@@ -7,6 +7,13 @@
  * - Webhook URL 含密钥，仅允许存放在 ~/.pocketagent/config.json，绝不入仓
  */
 
+import {
+  encodeMarkdownDestination,
+  neutralizeInlineMarkdown,
+  safeHttpUrl,
+  singleLineText,
+} from "./output-safety.js";
+
 export type OutboundChannelKind = "bark" | "feishu" | "wecom" | "telegram";
 
 export interface OutboundChannel {
@@ -57,7 +64,130 @@ async function postJson(url: string, body: unknown, timeoutMs = 5000): Promise<{
 }
 
 function truncate(s: string, max: number): string {
-  return s.length > max ? `${s.slice(0, max - 1)}…` : s;
+  if (s.length <= max) return s;
+  let cut = Math.max(0, max - 1);
+  // 不在代理对中间截断：Bark 对标题/正文调用 encodeURIComponent，孤立代理项会直接抛错。
+  const last = s.charCodeAt(cut - 1);
+  if (last >= 0xd800 && last <= 0xdbff) cut -= 1;
+  return `${s.slice(0, cut)}…`;
+}
+
+type PostOutcome =
+  | { ok: true; status: number }
+  | { ok: false; status?: number; error: string };
+
+function numericField(raw: Record<string, unknown>, key: string): number | undefined {
+  const value = raw[key];
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string" && value.trim() !== "" && Number.isFinite(Number(value))) return Number(value);
+  return undefined;
+}
+
+function remoteMessage(raw: Record<string, unknown>, fallback: string): string {
+  for (const key of ["description", "msg", "errmsg", "message"]) {
+    // 留到 finish → failed 里先脱敏、再截断，避免截断把 webhook 切成无法识别的残片。
+    if (typeof raw[key] === "string" && raw[key].trim()) return raw[key].trim();
+  }
+  return fallback;
+}
+
+/**
+ * 不少机器人接口即使投递失败也返回 HTTP 200，必须继续检查业务字段。
+ * 纯文本 "ok"、空 body 或无法识别的对象保持旧兼容，以 HTTP 状态为准。
+ */
+function postOutcome(kind: OutboundChannel["kind"], status: number, httpOk: boolean, text: string): PostOutcome {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return httpOk ? { ok: true, status } : { ok: false, status, error: `HTTP ${status}` };
+  }
+  const object = parsed && typeof parsed === "object" && !Array.isArray(parsed)
+    ? parsed as Record<string, unknown>
+    : undefined;
+  if (!httpOk) {
+    // 非 2xx 的响应正文可能是代理错误页，不能原样回显（其中可能带请求 URL/凭据）。
+    // 仅保留结构化机器人响应中的简短说明，否则只报 HTTP 状态。
+    return { ok: false, status, error: (object && remoteMessage(object, "")) || `HTTP ${status}` };
+  }
+  if (!object) return { ok: true, status };
+  if (kind === "telegram" && object.ok === false) {
+    return { ok: false, status, error: remoteMessage(object, "Telegram 业务失败") };
+  }
+  if (kind === "bark") {
+    const code = numericField(object, "code");
+    if (code !== undefined && code !== 200) {
+      return { ok: false, status, error: remoteMessage(object, `Bark 业务错误 ${code}`) };
+    }
+    return { ok: true, status };
+  }
+  if (kind === "feishu" || kind === "wecom") {
+    for (const key of kind === "wecom" ? ["errcode", "code"] : ["code", "StatusCode"]) {
+      const code = numericField(object, key);
+      if (code !== undefined && code !== 0) {
+        return { ok: false, status, error: remoteMessage(object, `业务错误码 ${code}`) };
+      }
+    }
+  }
+  return { ok: true, status };
+}
+
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/** 底层网络异常可能带请求地址；结果对象里不回传 webhook 或其查询参数。 */
+function redactChannel(text: string, channel: OutboundChannel): string {
+  const replacements: Array<[string, string]> = [];
+  const add = (needle: string, marker: string) => {
+    if (needle && !replacements.some(([existing]) => existing === needle)) {
+      replacements.push([needle, marker]);
+    }
+  };
+  const raw = channel.webhook.trim();
+  add(raw, "[webhook]");
+  const parsed = (() => {
+    try {
+      return new URL(raw);
+    } catch {
+      return undefined;
+    }
+  })();
+  if (parsed) {
+    add(parsed.href, "[webhook]");
+    if (parsed.host) {
+      add(`${parsed.host}${parsed.pathname}${parsed.search}`, "[webhook]");
+      add(`${parsed.host}${parsed.pathname}`, "[webhook]");
+    }
+    add(`${parsed.pathname}${parsed.search}`, "[webhook]");
+    // 某些机器人把密钥放在路径中（Telegram bot token、Bark key）。
+    if (parsed.pathname !== "/") add(parsed.pathname, "[webhook]");
+  }
+  // 实际请求会去掉 webhook 末尾的斜杠，异常文本里可能只出现这个前缀。
+  const base = raw.replace(/\/+$/, "");
+  add(base, "[webhook]");
+  // 至少 4 字符的查询参数值视作凭据；长串优先替换，避免先替换短片段留下残余。
+  if (parsed) {
+    for (const value of parsed.searchParams.values()) {
+      if (value.length >= 4) add(value, "[redacted]");
+    }
+  }
+  let out = text;
+  for (const [needle, marker] of replacements.sort((a, b) => b[0].length - a[0].length)) {
+    out = out.split(needle).join(marker);
+  }
+  return out;
+}
+
+function failed(channel: OutboundChannel, status: number | undefined, error: string): OutboundResult {
+  return { channel, ok: false, ...(status !== undefined ? { status } : {}), error: truncate(redactChannel(error, channel), 200) };
+}
+
+function finish(channel: OutboundChannel, status: number, httpOk: boolean, text: string): OutboundResult {
+  const outcome = postOutcome(channel.kind, status, httpOk, text);
+  return outcome.ok
+    ? { channel, ok: true, status: outcome.status }
+    : failed(channel, outcome.status, outcome.error);
 }
 
 function shouldDeliver(channel: OutboundChannel, payload: OutboundPayload): boolean {
@@ -69,70 +199,83 @@ function shouldDeliver(channel: OutboundChannel, payload: OutboundPayload): bool
 
 async function pushBark(channel: OutboundChannel, payload: OutboundPayload): Promise<OutboundResult> {
   const base = channel.webhook.replace(/\/+$/, "");
-  const title = encodeURIComponent(truncate(payload.title, 80));
+  const title = encodeURIComponent(singleLineText(payload.title, 80));
   const body = encodeURIComponent(truncate(payload.body, 400));
   const params = new URLSearchParams();
-  if (payload.url) params.set("url", payload.url);
+  const link = safeHttpUrl(payload.url);
+  if (link) params.set("url", link);
   if (payload.urgency === "critical") params.set("level", "critical");
   else if (payload.urgency === "high") params.set("level", "timeSensitive");
   const url = `${base}/${title}/${body}${params.size > 0 ? `?${params.toString()}` : ""}`;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 5000);
   try {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 5000);
     const res = await fetch(url, { signal: ctrl.signal });
-    clearTimeout(timer);
-    return { channel, ok: res.ok, status: res.status, error: res.ok ? undefined : `HTTP ${res.status}` };
+    const text = await res.text().catch(() => "");
+    return finish(channel, res.status, res.ok, text);
   } catch (err) {
-    return { channel, ok: false, error: err instanceof Error ? err.message : String(err) };
+    return failed(channel, undefined, errorText(err));
+  } finally {
+    clearTimeout(timer);
   }
 }
 
 async function pushFeishu(channel: OutboundChannel, payload: OutboundPayload): Promise<OutboundResult> {
+  const link = safeHttpUrl(payload.url);
+  const title = singleLineText(payload.title, 160);
   const body = {
     msg_type: "text",
     content: {
-      text: `${payload.title}\n${truncate(payload.body, 1500)}${payload.url ? `\n${payload.url}` : ""}`,
+      text: `${title}\n${truncate(payload.body, 1500)}${link ? `\n${link}` : ""}`,
     },
   };
   try {
     const r = await postJson(channel.webhook, body);
-    return { channel, ok: r.ok, status: r.status, error: r.ok ? undefined : truncate(r.text || `HTTP ${r.status}`, 200) };
+    return finish(channel, r.status, r.ok, r.text);
   } catch (err) {
-    return { channel, ok: false, error: err instanceof Error ? err.message : String(err) };
+    return failed(channel, undefined, errorText(err));
   }
 }
 
 async function pushWecom(channel: OutboundChannel, payload: OutboundPayload): Promise<OutboundResult> {
+  const link = safeHttpUrl(payload.url);
+  const title = neutralizeInlineMarkdown(payload.title, 80);
   const body = {
     msgtype: "markdown",
     markdown: {
-      content: `**${payload.title}**\n${truncate(payload.body, 1500)}${payload.url ? `\n[查看详情](${payload.url})` : ""}`,
+      content: `**${title}**\n${truncate(payload.body, 1500)}${link ? `\n[查看详情](${encodeMarkdownDestination(link)})` : ""}`,
     },
   };
   try {
     const r = await postJson(channel.webhook, body);
-    return { channel, ok: r.ok, status: r.status, error: r.ok ? undefined : truncate(r.text || `HTTP ${r.status}`, 200) };
+    return finish(channel, r.status, r.ok, r.text);
   } catch (err) {
-    return { channel, ok: false, error: err instanceof Error ? err.message : String(err) };
+    return failed(channel, undefined, errorText(err));
   }
 }
 
 async function pushTelegram(channel: OutboundChannel, payload: OutboundPayload): Promise<OutboundResult> {
+  const link = safeHttpUrl(payload.url);
   const body = {
-    text: `<b>${escapeHtml(payload.title)}</b>\n${escapeHtml(truncate(payload.body, 1500))}${payload.url ? `\n<a href="${escapeHtml(payload.url)}">查看详情</a>` : ""}`,
+    text: `<b>${escapeHtml(singleLineText(payload.title, 160))}</b>\n${escapeHtml(truncate(payload.body, 1500))}${link ? `\n<a href="${escapeHtml(link)}">查看详情</a>` : ""}`,
     parse_mode: "HTML",
     disable_web_page_preview: true,
   };
   try {
     const r = await postJson(channel.webhook, body);
-    return { channel, ok: r.ok, status: r.status, error: r.ok ? undefined : truncate(r.text || `HTTP ${r.status}`, 200) };
+    return finish(channel, r.status, r.ok, r.text);
   } catch (err) {
-    return { channel, ok: false, error: err instanceof Error ? err.message : String(err) };
+    return failed(channel, undefined, errorText(err));
   }
 }
 
 function escapeHtml(s: string): string {
-  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  return s
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 export class OutboundNotifier {

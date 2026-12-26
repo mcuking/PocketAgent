@@ -1,0 +1,29 @@
+# 版本库与本地工具配置不进构建上下文
+.git
+.gitignore
+.dockerignore
+.DS_Store
+.idea
+.vscode
+
+# 绝不把宿主机密钥、持久化数据或日志打进镜像
+.env
+**/.env
+*.log
+**/*.log
+pocketagent-data
+**/pocketagent-data
+
+# 依赖与构建产物在镜像的多阶段构建里重新生成
+node_modules
+**/node_modules
+dist
+**/dist
+coverage
+
+# 与容器构建无关的测试、文档与端侧工程
+test
+docs
+apps/android
+apps/macos
+*.md

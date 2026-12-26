@@ -1,0 +1,33 @@
+name: pocketagent
+
+services:
+  pocketagent:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        # 可在部署环境中固定 cloudflared 发行版本以复现构建。
+        CLOUDFLARED_VERSION: ${CLOUDFLARED_VERSION:-latest}
+    image: pocketagent:local
+    restart: unless-stopped
+    # tini 作为 PID 1，转发停止信号并回收子进程；应用沿用 exec 后的非 root Node 进程。
+    init: true
+    environment:
+      NODE_ENV: production
+      POCKETAGENT_HOME: /data/.pocketagent
+      POCKETAGENT_HOST: 0.0.0.0
+      POCKETAGENT_PORT: "4318"
+    volumes:
+      # 会话、memory.db、todos.db、config.json、.env（含云隧道 Token）都在这里持久化。
+      - ./pocketagent-data:/data/.pocketagent
+    ports:
+      # 默认只发布到云主机回环地址；公网访问走固定域名的 Named Tunnel。
+      - "127.0.0.1:${POCKETAGENT_HTTP_PORT:-4318}:4318"
+    healthcheck:
+      # 不依赖 curl：直接使用镜像里的 Node 原生 fetch 检查容器内 /health。
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4318/health').then((r) => { if (!r.ok) process.exit(1); }).catch(() => process.exit(1));"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    stop_grace_period: 30s

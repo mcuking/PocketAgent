@@ -24,7 +24,11 @@ import { isModelRole, type ProviderModelMeta } from "./models.js";
 import {
   saveMcpConfigToDisk,
   saveModelsConfigToDisk,
+  saveProactiveConfigToDisk,
   saveVaultsConfigToDisk,
+  normalizePublicDomain,
+  saveTunnelConfigToDisk,
+  TunnelConfigSaveError,
   upsertEnvSecret,
   type PermissionAction,
 } from "./config.js";
@@ -32,8 +36,11 @@ import type { MemoryLayer } from "./memory-store.js";
 import type { LifeDomain, TodoPriority, TodoStatus } from "./todos.js";
 import type { ApprovalAnswer, ApprovalBroker } from "./approvals.js";
 import type { ImageAttachment, ProviderProtocol } from "./llm.js";
-import type { ProactiveNotification } from "./proactive.js";
-import type { QuickTunnelManager } from "./tunnel.js";
+import type { ProactiveConfig, ProactiveNotification } from "./proactive.js";
+import {
+  normalizeTunnelToken,
+  type QuickTunnelManager,
+} from "./tunnel.js";
 import { expandHome, type VaultAccessMode, type VaultManager } from "./vaults.js";
 import { RICH_DOC_EXTS, readDocumentAsText } from "./doc-reader.js";
 import type { McpHub, McpServerConfig } from "./mcp.js";
@@ -420,7 +427,16 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
           token: token ?? "",
           tunnel: opts.tunnel
             ? opts.tunnel.getStatus()
-            : { available: false, running: false, publicUrl: null, error: null },
+            : {
+                available: false,
+                running: false,
+                publicUrl: null,
+                error: null,
+                mode: "quick",
+                publicDomain: null,
+                tokenConfigured: false,
+                tokenMasked: null,
+              },
         });
         return;
       }
@@ -432,7 +448,18 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
         }
         const addr = server.address() as AddressInfo | null;
         const actualPort = addr?.port ?? opts.port ?? 4318;
-        const body = JSON.parse((await readBody(req)) || "{}") as { enabled?: boolean };
+        let body: { enabled?: boolean };
+        try {
+          const parsed = JSON.parse((await readBody(req)) || "{}") as unknown;
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            json(res, 400, { error: "请求体必须是 JSON 对象" });
+            return;
+          }
+          body = parsed as { enabled?: boolean };
+        } catch {
+          json(res, 400, { error: "请求体不是有效 JSON" });
+          return;
+        }
         if (body.enabled === false) {
           opts.tunnel.stop();
           json(res, 200, { ok: true, tunnel: opts.tunnel.getStatus() });
@@ -441,8 +468,123 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
         try {
           const publicUrl = await opts.tunnel.start(actualPort);
           json(res, 200, { ok: true, publicUrl, tunnel: opts.tunnel.getStatus() });
+        } catch {
+          // 不透传底层异常文本：启动失败只返回 Manager 维护的安全状态。
+          json(res, 500, { error: opts.tunnel.getStatus().error ?? "公网穿透隧道启动失败" });
+        }
+        return;
+      }
+
+      // P20：保存在线页面的固定公网域名 + Named Tunnel Token，并热重启隧道。
+      // 仅回显掩码；原始 Token 只进入状态目录 .env（0600）与 cloudflared argv，不进 config.json/日志/响应。
+      if (path === "/connection/tunnel/config" && req.method === "POST") {
+        if (!opts.tunnel) {
+          json(res, 400, { error: "当前实例未接入 QuickTunnelManager" });
+          return;
+        }
+        let parsed: unknown;
+        try {
+          const raw = await readBody(req);
+          if (raw.length > 65_536) {
+            json(res, 413, { error: "固定隧道配置请求体过大" });
+            return;
+          }
+          parsed = JSON.parse(raw || "{}");
+        } catch {
+          json(res, 400, { error: "请求体不是有效 JSON" });
+          return;
+        }
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          json(res, 400, { error: "请求体必须是 JSON 对象" });
+          return;
+        }
+        const body = parsed as Record<string, unknown>;
+        const allowed = new Set(["publicDomain", "token"]);
+        if (Object.keys(body).some((key) => !allowed.has(key))) {
+          json(res, 400, { error: "固定隧道配置包含不支持的字段" });
+          return;
+        }
+        if (!Object.prototype.hasOwnProperty.call(body, "publicDomain")) {
+          json(res, 400, { error: "缺少 publicDomain（传 null 可关闭固定域名）" });
+          return;
+        }
+        if (
+          body.publicDomain !== null &&
+          typeof body.publicDomain !== "string"
+        ) {
+          json(res, 400, { error: "publicDomain 必须是字符串或 null" });
+          return;
+        }
+        const tokenProvided = Object.prototype.hasOwnProperty.call(body, "token");
+        if (
+          tokenProvided &&
+          body.token !== null &&
+          typeof body.token !== "string"
+        ) {
+          json(res, 400, { error: "token 必须是字符串或 null" });
+          return;
+        }
+
+        let publicDomain: string | null;
+        let nextToken: string | null | undefined;
+        try {
+          publicDomain = normalizePublicDomain(body.publicDomain as string | null);
+          nextToken = tokenProvided
+            ? normalizeTunnelToken(body.token as string | null)
+            : undefined;
         } catch (err) {
-          json(res, 500, { error: err instanceof Error ? err.message : String(err) });
+          // 校验错误均为固定文案，不回显用户输入
+          json(res, 400, { error: err instanceof Error ? err.message : "固定隧道配置格式无效" });
+          return;
+        }
+        if (tokenProvided) {
+          try {
+            saveTunnelConfigToDisk(publicDomain, { provided: true, value: nextToken ?? null }, opts.stateDir);
+          } catch (err) {
+            const stage = err instanceof TunnelConfigSaveError ? err.stage : "token";
+            json(res, 500, {
+              error:
+                stage === "domain"
+                  ? "保存固定域名配置失败，请检查状态目录写入权限"
+                  : stage === "rollback"
+                    ? "保存 Cloudflare 隧道令牌失败，且固定域名配置回滚失败，请检查状态目录后重试"
+                    : "保存 Cloudflare 隧道令牌失败，请检查状态目录写入权限",
+            });
+            return;
+          }
+        } else {
+          try {
+            saveTunnelConfigToDisk(publicDomain, { provided: false, value: null }, opts.stateDir);
+          } catch {
+            json(res, 500, { error: "保存固定域名配置失败，请检查状态目录写入权限" });
+            return;
+          }
+        }
+
+        try {
+          const result = await opts.tunnel.applyNamedSettings({
+            publicDomain,
+            ...(tokenProvided ? { token: nextToken ?? null } : {}),
+          });
+          json(res, 200, {
+            ok: true,
+            changed: result.changed,
+            restarted: result.restarted,
+            publicUrl: result.publicUrl,
+            saved: true,
+            tunnel: opts.tunnel.getStatus(),
+          });
+        } catch {
+          // 配置已安全落盘；热启动失败只返回安全状态，不返回底层异常细节或 Token
+          const status = opts.tunnel.getStatus();
+          json(res, 502, {
+            ok: false,
+            changed: true,
+            restarted: false,
+            saved: true,
+            error: status.error ?? "隧道配置已保存，但热重启失败",
+            tunnel: status,
+          });
         }
         return;
       }
@@ -1562,8 +1704,33 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
             body.eveningReviewTime === false || typeof body.eveningReviewTime === "string"
               ? (body.eveningReviewTime as string | false)
               : undefined,
+          feedSources:
+            body.feedSources !== undefined
+              ? (body.feedSources as ProactiveConfig["feedSources"])
+              : undefined,
+          outboundChannels:
+            body.outboundChannels !== undefined
+              ? (body.outboundChannels as ProactiveConfig["outboundChannels"])
+              : undefined,
         });
-        json(res, 200, { ok: true, status: butler.getStatus() });
+        const status = butler.getStatus();
+        let persisted = false;
+        if (opts.stateDir && (body.feedSources !== undefined || body.outboundChannels !== undefined)) {
+          // webhook 含密钥：只写运行期 config.json（0600），不写日志/响应之外的位置
+          saveProactiveConfigToDisk(
+            {
+              enabled: status.enabled,
+              quietHours: status.quietHours,
+              morningBriefingTime: status.morningBriefingTime,
+              eveningReviewTime: status.eveningReviewTime,
+              feedSources: status.feedSources,
+              outboundChannels: status.outboundChannels,
+            },
+            opts.stateDir,
+          );
+          persisted = true;
+        }
+        json(res, 200, { ok: true, status, persisted });
         return;
       }
 

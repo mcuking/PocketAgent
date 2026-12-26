@@ -102,6 +102,13 @@ a:hover { text-decoration: underline; }
 }
 .sidebar.collapsed { margin-left: -240px; }
 
+.sidebar-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 99;
+  background: rgba(0, 0, 0, .45);
+}
+
 .main {
   flex: 1;
   display: flex;
@@ -280,6 +287,77 @@ a:hover { text-decoration: underline; }
   line-height: 1.5;
 }
 .md-body pre.md-code code { background: none; padding: 0; }
+
+/* P20：设置页 · 固定域名 Named Tunnel */
+.tunnel-config {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+.tunnel-summary {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 8px;
+  font-size: 12.5px;
+}
+.tunnel-summary > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+  min-width: 0;
+}
+.tunnel-label { color: var(--muted); flex-shrink: 0; }
+.tunnel-value {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.tunnel-value code { font-family: var(--mono); font-size: 12px; }
+.tunnel-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.tunnel-field label {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+.tunnel-field input {
+  width: 100%;
+  min-width: 0;
+  font-size: 16px;
+}
+.tunnel-field input:disabled { opacity: .6; cursor: not-allowed; }
+.tunnel-hint {
+  font-size: 11.5px;
+  line-height: 1.65;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+.tunnel-notice {
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-left-width: 3px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-hover);
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.tunnel-notice.success { border-left-color: var(--success); }
+.tunnel-notice.warning { border-left-color: var(--warning); }
+.tunnel-notice.error { border-left-color: var(--danger); }
+.tunnel-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.tunnel-actions .btn { white-space: normal; }
 
 /* 移动端适配 */
 @media (max-width: 768px) {

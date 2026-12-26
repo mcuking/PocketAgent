@@ -318,6 +318,7 @@ async function main() {
   };
   scheduler.setDefaultFire((rm) => {
     const tag = rm.rule ? `周期提醒(${rm.spec})` : "提醒";
+    const reminderTitle = rm.rule ? `⏰ 周期提醒 (${rm.spec})` : "⏰ 定时提醒";
     const gateVerdict = butler.gate.decide(
       `sched:${rm.id}`,
       tag,
@@ -326,6 +327,14 @@ async function main() {
     );
     if (!gateVerdict.allowed) return;
     printLine(C.yellow(`⏰ [${rm.threadId}] ${tag}：${rm.text}`));
+    // P23：放行后才外推；fire-and-forget，不影响终端提醒与对话流
+    void butler
+      .dispatchExternal({
+        title: reminderTitle,
+        body: rm.text,
+        urgency: rm.rule ? "normal" : "high",
+      })
+      .catch(() => {});
     router.post(
       createEvent("timer", rm.text, {
         threadId: rm.threadId,

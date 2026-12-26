@@ -3,3 +3,6 @@ dist/
 *.log
 .env
 .DS_Store
+
+# P20 Docker 常驻部署的持久化状态（会话、数据库、配置与 .env 均不提交）
+pocketagent-data/
