@@ -12,35 +12,59 @@ import Modal from './components/Modal';
 import Toast from './components/Toast';
 
 const App: Component = () => {
-  const [sidebarOpen, setSidebarOpen] = createSignal(true);
+  // 窄屏下侧栏是覆盖主内容的 fixed 抽屉，默认收起，避免遮住聊天与待发送预览。
+  // 桌面端保持默认展开；跨断点缩放时同步切换，避免缩窄后遗留遮罩。
+  const narrowViewport = '(max-width: 768px)';
+  const [isNarrow, setIsNarrow] = createSignal(
+    typeof window !== 'undefined' && window.matchMedia(narrowViewport).matches,
+  );
+  const [sidebarOpen, setSidebarOpen] = createSignal(!isNarrow());
 
-  onMount(async () => {
+  onMount(() => {
+    const media = window.matchMedia(narrowViewport);
+    const onViewportChange = (e: MediaQueryListEvent) => {
+      setIsNarrow(e.matches);
+      setSidebarOpen(!e.matches);
+    };
+    media.addEventListener('change', onViewportChange);
+    let disposed = false;
+
     // 启动加载：拉一次基础数据（连接信息 + 模型选项 + 会话列表）
-    try {
-      const [conn, models, sessions] = await Promise.all([
-        api('/connection').catch(() => null),
-        api('/models').catch(() => null),
-        api<{ sessions?: { threadId: string }[]; archivedThreads?: string[] }>('/sessions').catch(() => null),
-      ]);
-      if (models) {
-        const opts = (models as { options?: { value: string; label: string }[] })
-          .options;
-        if (Array.isArray(opts)) setState('modelOptions', opts);
+    void (async () => {
+      try {
+        const [, models, sessions] = await Promise.all([
+          api('/connection').catch(() => null),
+          api('/models').catch(() => null),
+          api<{ sessions?: { threadId: string }[]; archivedThreads?: string[] }>('/sessions').catch(() => null),
+        ]);
+        if (disposed) return;
+        if (models) {
+          const opts = (models as { options?: { value: string; label: string }[] }).options;
+          if (Array.isArray(opts)) setState('modelOptions', opts);
+        }
+        if (sessions) {
+          const serverThreads = Array.isArray(sessions.sessions)
+            ? sessions.sessions.map((s) => s.threadId).filter(Boolean)
+            : [];
+          syncSessionsFromServer(serverThreads, sessions.archivedThreads || []);
+        }
+      } catch {
+        /* 后端未启动也允许 UI 先渲染 */
       }
-      if (sessions) {
-        const serverThreads = Array.isArray(sessions.sessions)
-          ? sessions.sessions.map((s) => s.threadId).filter(Boolean)
-          : [];
-        syncSessionsFromServer(serverThreads, sessions.archivedThreads || []);
-      }
-    } catch {
-      /* 后端未启动也允许 UI 先渲染 */
-    }
+    })();
+
+    return () => {
+      disposed = true;
+      media.removeEventListener('change', onViewportChange);
+    };
   });
 
   return (
     <div class="app-shell">
-      <Sidebar open={sidebarOpen()} onToggle={() => setSidebarOpen(!sidebarOpen())} />
+      <Show when={isNarrow() && sidebarOpen()}>
+        <div class="sidebar-backdrop" aria-hidden="true" onClick={() => setSidebarOpen(false)} />
+      </Show>
+      <Sidebar open={sidebarOpen()} onClose={() => setSidebarOpen(false)} />
       <div class="main">
         <Topbar onToggleSidebar={() => setSidebarOpen(!sidebarOpen())} />
         <div class="content">

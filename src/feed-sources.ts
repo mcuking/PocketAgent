@@ -26,20 +26,55 @@ export interface FeedItem {
 
 /** 解析 ICS 日期时间字面量（如 20261225T090000 / 20261225T090000Z / 20261225） */
 export function parseIcsDateTime(raw: string, tzid?: string): number | null {
-  const m = raw.trim().match(/^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})(Z)?)?/);
+  const m = raw.trim().match(/^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})(Z)?)?$/);
   if (!m) return null;
   const [, y, mo, d, h, mi, s, zulu] = m;
+  const year = Number(y);
+  const month = Number(mo);
+  const day = Number(d);
+  const hour = Number(h ?? 0);
+  const minute = Number(mi ?? 0);
+  const second = Number(s ?? 0);
+  // 拒绝不存在的日期/时间，避免 Date 构造函数把 20260230 静默滚到三月。
+  const check = new Date(0);
+  check.setUTCFullYear(year, month - 1, day);
+  check.setUTCHours(hour, minute, second, 0);
+  if (
+    check.getUTCFullYear() !== year ||
+    check.getUTCMonth() !== month - 1 ||
+    check.getUTCDate() !== day ||
+    check.getUTCHours() !== hour ||
+    check.getUTCMinutes() !== minute ||
+    check.getUTCSeconds() !== second
+  ) {
+    return null;
+  }
   if (!h) {
     // DATE-only（全天事件），按本地 0 点
-    const dt = new Date(Number(y), Number(mo) - 1, Number(d), 0, 0, 0);
+    const dt = new Date(0);
+    dt.setFullYear(year, month - 1, day);
+    dt.setHours(0, 0, 0, 0);
     return dt.getTime();
   }
   if (zulu) {
-    return Date.UTC(Number(y), Number(mo) - 1, Number(d), Number(h), Number(mi), Number(s));
+    return check.getTime();
   }
   // 浮动本地时间（含 TZID 也按本地处理；完整时区映射超出范围）
   void tzid;
-  const dt = new Date(Number(y), Number(mo) - 1, Number(d), Number(h), Number(mi), Number(s));
+  const dt = new Date(0);
+  dt.setFullYear(year, month - 1, day);
+  dt.setHours(hour, minute, second, 0);
+  if (
+    dt.getFullYear() !== year ||
+    dt.getMonth() !== month - 1 ||
+    dt.getDate() !== day ||
+    dt.getHours() !== hour ||
+    dt.getMinutes() !== minute ||
+    dt.getSeconds() !== second
+  ) {
+    // 本地时区 DST 跳过的时刻不存在，也不静默挪到相邻小时。
+    return null;
+  }
   return dt.getTime();
 }
 
@@ -160,12 +195,19 @@ export function parseFeed(xml: string, limit = 10): FeedItem[] {
   const decodeEntities = (s: string): string =>
     s
       .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
+      .replace(/&#x([0-9a-f]+);/gi, (_, hex: string) => decodeCodePoint(parseInt(hex, 16)))
+      .replace(/&#(\d+);/g, (_, dec: string) => decodeCodePoint(Number(dec)))
       .replace(/&lt;/g, "<")
       .replace(/&gt;/g, ">")
       .replace(/&quot;/g, '"')
       .replace(/&#39;|&apos;/g, "'")
       .replace(/&amp;/g, "&")
       .trim();
+
+  const decodeCodePoint = (n: number): string => {
+    if (!Number.isInteger(n) || n < 0 || n > 0x10ffff || (n >= 0xd800 && n <= 0xdfff)) return "";
+    return String.fromCodePoint(n);
+  };
 
   const stripTags = (s: string): string => s.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
 
@@ -179,13 +221,24 @@ export function parseFeed(xml: string, limit = 10): FeedItem[] {
     for (const entry of entries.slice(0, limit)) {
       const title = getTag(entry, "title");
       if (!title) continue;
-      // link href="..."
-      const linkMatch = entry.match(/<link[^>]*href=["']([^"']+)["'][^>]*\/?>/i);
+      // Atom 默认 rel=alternate 才是文章地址；跳过 self/enclosure 等其它链接。
+      let link: string | undefined;
+      for (const lm of entry.matchAll(/<link\b([^>]*)\/?>/gi)) {
+        const attrs = lm[1];
+        const href = attrs.match(/\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+        if (!href) continue;
+        const rel = attrs.match(/\brel\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+        const relValue = (rel?.[1] ?? rel?.[2] ?? "alternate").trim().toLowerCase();
+        if (relValue === "alternate") {
+          link = decodeEntities(href[1] ?? href[2] ?? "");
+          break;
+        }
+      }
       const published = getTag(entry, "published") ?? getTag(entry, "updated");
       const summary = getTag(entry, "summary") ?? getTag(entry, "content");
       items.push({
         title: stripTags(title),
-        link: linkMatch?.[1],
+        link,
         published: published ? Date.parse(published) || undefined : undefined,
         summary: summary ? stripTags(summary).slice(0, 200) : undefined,
       });
@@ -195,7 +248,7 @@ export function parseFeed(xml: string, limit = 10): FeedItem[] {
     for (const item of blocks.slice(0, limit)) {
       const title = getTag(item, "title");
       if (!title) continue;
-      const link = getTag(item, "link");
+      const link = getTag(item, "link")?.trim();
       const pub = getTag(item, "pubDate") ?? getTag(item, "dc:date");
       const desc = getTag(item, "description");
       items.push({
@@ -216,6 +269,17 @@ export interface FeedFetchResult {
   events?: IcsEvent[];
   items?: FeedItem[];
   kind?: "ics" | "feed";
+}
+
+/** P23：写入 config.json `proactive.feedSources` 的只读订阅源 */
+export interface FeedSourceConfig {
+  url: string;
+  /** 可选提示；实际仍按响应内容识别 ICS / RSS / Atom */
+  kind?: "ics" | "feed";
+  /** 预留来源名：当前仅校验并随配置保存，尚未在早报段落中展示 */
+  label?: string;
+  /** 仅 RSS/Atom 生效：早报最多取前几条，缺省 8，越界夹到 1~20（ICS 按时间窗筛选） */
+  limit?: number;
 }
 
 async function fetchTextWithTimeout(url: string, timeoutMs = 4000): Promise<string> {
@@ -252,7 +316,7 @@ export async function fetchFeedSource(url: string, timeoutMs = 4000): Promise<Fe
 
 /** 并发拉取一组订阅源；任一失败不影响其它 */
 export async function fetchFeedSources(
-  sources: Array<{ url: string; kind?: "ics" | "feed" }>,
+  sources: FeedSourceConfig[],
   timeoutMs = 4000,
 ): Promise<FeedFetchResult[]> {
   return Promise.all(sources.map((s) => fetchFeedSource(s.url, timeoutMs)));

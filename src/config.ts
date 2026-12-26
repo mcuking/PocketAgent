@@ -6,6 +6,7 @@
  */
 
 import fs from "node:fs";
+import { isIP } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import type { ModelsConfig } from "./models.js";
@@ -56,8 +57,13 @@ export interface PocketConfig {
   webSearch?: WebSearchConfig;
   /** 标准 MCP 外部服务列表（P10，支持 stdio command 与 http url） */
   mcpServers?: Record<string, McpServerConfig>;
-  /** 主动式管家配置（P11：免打扰时段、早晚简报时间与限频） */
+  /** 主动式管家配置（P11 免打扰/简报；P23 外部订阅源与推送通道） */
   proactive?: ProactiveConfig;
+  /**
+   * P20：固定公网域名的 HTTPS origin（例如 https://pa.example.com）。
+   * 密钥永远不放这里；云隧道的 CLOUDFLARE_TUNNEL_TOKEN 只存状态目录的 .env（0600）。
+   */
+  publicDomain?: string;
 }
 
 export const DEFAULT_CONFIG: PocketConfig = {
@@ -146,10 +152,182 @@ export function upsertEnvSecret(envKey: string, secretValue: string, customState
   }
   const tmp = `${file}.tmp`;
   fs.writeFileSync(tmp, kept.join("\n") + (kept.length > 0 ? "\n" : ""), { mode: 0o600 });
+  try {
+    fs.chmodSync(tmp, 0o600);
+  } catch {
+    // 某些文件系统不支持 chmod；临时文件已按 0600 创建
+  }
   fs.renameSync(tmp, file);
+  try {
+    fs.chmodSync(file, 0o600);
+  } catch {
+    // 同上：不因不支持 POSIX 权限而中断密钥轮换
+  }
   if (!customStateDir) {
     if (cleanVal) process.env[key] = cleanVal;
     else delete process.env[key];
+  }
+}
+
+/**
+ * P20：校验并归一化固定公网域名。只接受带主机名的 HTTPS origin，
+ * 拒绝 userinfo、路径、查询串、fragment，避免把配置误当成可拼接的任意 URL。
+ * 空值表示未配置（回退 Quick Tunnel）。
+ */
+export function normalizePublicDomain(value: string | null | undefined): string | null {
+  const raw = (value ?? "").trim();
+  if (!raw) return null;
+  if (raw.length > 2048) throw new Error("固定域名过长");
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new Error("固定域名格式无效，请填写 https://pa.example.com 这样的地址");
+  }
+  if (parsed.protocol !== "https:") throw new Error("固定域名必须使用 https://");
+  if (parsed.username || parsed.password) throw new Error("固定域名不能包含用户名或密码");
+  if (parsed.search || parsed.hash) throw new Error("固定域名不能包含查询串或 #fragment");
+  if ((parsed.pathname !== "/" && parsed.pathname !== "") || raw.includes("?") || raw.includes("#")) {
+    throw new Error("固定域名只能是 origin（例如 https://pa.example.com），不能带路径");
+  }
+  const host = parsed.hostname;
+  const bareHost = host.replace(/^\[|\]$/g, "").toLowerCase();
+  if (
+    !host ||
+    host.startsWith(".") ||
+    host.endsWith(".") ||
+    !host.includes(".") ||
+    isIP(bareHost) !== 0 ||
+    bareHost === "localhost" ||
+    bareHost.endsWith(".localhost")
+  ) {
+    throw new Error("固定域名需要是完整公网主机名（例如 pa.example.com）");
+  }
+  return parsed.origin;
+}
+
+/**
+ * P20：原子更新状态目录 config.json 的 publicDomain（保留其他全部用户字段）。
+ * 传 null / 空串会删除该字段，使服务回到零配置 Quick Tunnel。
+ */
+export function savePublicDomainToDisk(
+  publicDomain: string | null | undefined,
+  customStateDir?: string,
+): string {
+  const normalized = normalizePublicDomain(publicDomain);
+  const dir = customStateDir ?? ensureStateDir();
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, "config.json");
+  let current: Record<string, unknown> = {};
+  if (fs.existsSync(file)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        current = parsed as Record<string, unknown>;
+      } else {
+        current = { ...DEFAULT_CONFIG };
+      }
+    } catch {
+      current = { ...DEFAULT_CONFIG };
+    }
+  } else {
+    current = { ...DEFAULT_CONFIG };
+  }
+  if (normalized) current.publicDomain = normalized;
+  else delete current.publicDomain;
+  const tmp = `${file}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(current, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
+  try {
+    fs.chmodSync(tmp, 0o600);
+  } catch {
+    // 非 POSIX 文件系统
+  }
+  fs.renameSync(tmp, file);
+  try {
+    fs.chmodSync(file, 0o600);
+  } catch {
+    // 非 POSIX 文件系统
+  }
+  return file;
+}
+
+export type TunnelConfigSaveStage = "domain" | "token" | "rollback";
+
+/** 状态目录 .env 中保存 Cloudflare Named Tunnel Token 的键（由 tunnel.ts 再导出）。 */
+export const CLOUDFLARE_TUNNEL_TOKEN_KEY = "CLOUDFLARE_TUNNEL_TOKEN";
+
+/** 固定隧道双文件写入的失败阶段；不携带路径、用户输入或底层错误文本。 */
+export class TunnelConfigSaveError extends Error {
+  constructor(readonly stage: TunnelConfigSaveStage) {
+    super(
+      stage === "domain"
+        ? "保存固定域名配置失败"
+        : stage === "token"
+          ? "保存 Cloudflare 隧道令牌失败"
+          : "固定域名配置回滚失败",
+    );
+    this.name = "TunnelConfigSaveError";
+  }
+}
+
+/**
+ * P20：保存固定域名与（可选的）Cloudflare Token。
+ * config.json 与 .env 无法组成跨文件原子事务：先对 config.json 做字节快照，
+ * 若随后 .env 写入失败则原子恢复原配置（原本不存在则删除新建文件）。
+ * 进程在两次 rename 之间被强杀、或回滚本身也失败时仍可能需要人工处理；
+ * 后者以 stage="rollback" 明确报告，绝不让调用方误以为域名设置没有变化。
+ */
+export function saveTunnelConfigToDisk(
+  publicDomain: string | null | undefined,
+  tokenUpdate: { provided: boolean; value: string | null },
+  customStateDir?: string,
+): void {
+  const normalized = normalizePublicDomain(publicDomain);
+  const dir = customStateDir ?? ensureStateDir();
+  const file = path.join(dir, "config.json");
+  let previous: { bytes: Buffer; mode: number } | null = null;
+  try {
+    const stat = fs.statSync(file);
+    if (!stat.isFile()) throw new Error("config.json is not a regular file");
+    previous = { bytes: fs.readFileSync(file), mode: stat.mode & 0o777 };
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+      throw new TunnelConfigSaveError("domain");
+    }
+  }
+
+  try {
+    savePublicDomainToDisk(normalized, dir);
+  } catch {
+    throw new TunnelConfigSaveError("domain");
+  }
+  if (!tokenUpdate.provided) return;
+
+  try {
+    upsertEnvSecret(CLOUDFLARE_TUNNEL_TOKEN_KEY, tokenUpdate.value ?? "", dir);
+  } catch {
+    try {
+      if (previous) {
+        const tmp = `${file}.rollback.tmp`;
+        fs.writeFileSync(tmp, previous.bytes, { mode: previous.mode });
+        try {
+          fs.chmodSync(tmp, previous.mode);
+        } catch {
+          // 非 POSIX 文件系统
+        }
+        fs.renameSync(tmp, file);
+        try {
+          fs.chmodSync(file, previous.mode);
+        } catch {
+          // 非 POSIX 文件系统
+        }
+      } else {
+        fs.rmSync(file, { force: true });
+      }
+    } catch {
+      throw new TunnelConfigSaveError("rollback");
+    }
+    throw new TunnelConfigSaveError("token");
   }
 }
 
@@ -217,6 +395,44 @@ export function saveMcpConfigToDisk(
   const tmp = `${file}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(current, null, 2) + "\n", "utf8");
   fs.renameSync(tmp, file);
+}
+
+/**
+ * P23：把主动式管家配置（含可能带密钥的订阅/推送 webhook）写回 config.json。
+ * 仅运行期 ~/.pocketagent/config.json 持有；保留其它字段，临时文件 0600 原子替换。
+ */
+export function saveProactiveConfigToDisk(
+  proactive: ProactiveConfig,
+  customStateDir?: string,
+): string {
+  const dir = customStateDir ?? ensureStateDir();
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, "config.json");
+  let current: Record<string, unknown> = {};
+  if (fs.existsSync(file)) {
+    try {
+      current = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
+    } catch {
+      current = { ...DEFAULT_CONFIG };
+    }
+  } else {
+    current = { ...DEFAULT_CONFIG };
+  }
+  const prior =
+    current.proactive && typeof current.proactive === "object"
+      ? (current.proactive as Record<string, unknown>)
+      : {};
+  current.proactive = { ...prior, ...proactive };
+  const tmp = `${file}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(current, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
+  fs.chmodSync(tmp, 0o600);
+  fs.renameSync(tmp, file);
+  try {
+    fs.chmodSync(file, 0o600);
+  } catch {
+    // 某些文件系统不支持 chmod；临时文件已按 0600 创建
+  }
+  return file;
 }
 
 export function historyPath(): string {

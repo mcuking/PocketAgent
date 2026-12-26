@@ -139,6 +139,57 @@ function normalizeChain(raw: string | string[] | undefined): string[] {
   return list.map((s) => s.trim()).filter(Boolean);
 }
 
+const INVALID_MODEL_CODES = new Set([
+  "model_not_found",
+  "model_not_exist",
+  "model_does_not_exist",
+  "model_not_supported",
+  "unknown_model",
+  "unsupported_model",
+  "unrecognized_model",
+  "invalid_model",
+  "invalid_model_id",
+  "invalid_model_name",
+  "model_deprecated",
+  "model_retired",
+]);
+
+const INVALID_MODEL_PATTERNS = [
+  // 英文：明确指向模型标识本身不存在/无效，而不是 tools、参数或协议不被支持
+  /\b(?:model_not_found|model_not_exist|model_not_supported|invalid_model(?:_id|_name)?|unknown_model|unsupported_model|unrecognized_model)\b/,
+  /\b(?:unknown|invalid|unsupported|unrecognized)\s+(?:[a-z0-9_-]+\s+){0,2}model\b(?!\s+(?:output|outputs|response|responses|reply|replies|result|results|generation|content|message|messages|format|formats|feature|features|capabilit(?:y|ies)|behavio(?:u)?rs?|parameter|parameters|argument|arguments|option|options|tool|tools|schema|schemas|config|configuration|request|requests|payload|payloads|reasoning|thinking|streaming|temperature|tool_choice)\b)/,
+  /\bno\s+such\s+model\b/,
+  /\bmodels?\s+(?:does\s+not\s+exist|doesn't\s+exist|not\s+found|not\s+supported|is\s+not\s+valid|isn't\s+valid|is\s+not\s+recognized|isn't\s+recognized|is\s+not\s+allowed|isn't\s+allowed|is\s+unknown|not\s+exist)\b/,
+  /\bmodels?(?:\s+(?:name|id|identifier))?\s*[:/-]?\s*[`'"“]?(?!(?:are|is|was|were|do|does|not|have|has|outputs?|responses?|repl(?:y|ies)|results?|generations?|content|messages?|formats?|features?|capabilit(?:y|ies)|behavio(?:u)?rs?|parameters?|arguments?|options?|tools?|schemas?|configs?|configuration|requests?|payloads?|reasoning|thinking|streaming|temperature|tool_choice)\b)[a-z0-9][a-z0-9._:/-]*[`'"”]?\s+(?:does\s+not\s+exist|doesn't\s+exist|not\s+found|not\s+supported|is\s+not\s+supported|isn't\s+supported|is\s+not\s+valid|isn't\s+valid|is\s+not\s+recognized|isn't\s+recognized|is\s+not\s+allowed|isn't\s+allowed|is\s+unknown|is\s+invalid|is\s+unsupported)\b(?!\s+(?:for|with|in|on)\s+(?:tools?|tool[_\s]calling|functions?|function[_\s]calling|json|schemas?|structured|images?|vision|reasoning|thinking|streaming|embeddings?)\b)/,
+  /\bnot\s+(?:a\s+)?(?:supported|valid|known|recognized)\s+model\b/,
+  /\bnot\s+in\s+(?:the\s+)?(?:list\s+of\s+)?(?:supported|available|allowed)\s+models\b/,
+  // 中文：事故中的“模型 X 不在 Codex 支持列表”，以及常见的模型不存在/无效表述
+  /(?:模型|\bmodels?\b)[^。；;！？!?\n]{0,160}?(?:不在|未在)[^。；;！？!?\n]{0,40}?(?:支持列表|支持的模型|可用模型|可用列表|允许列表|白名单)/,
+  /模型(?:名称|名|ID|id)?[^。；;！？!?\n]{0,160}?(?:不存在|未找到|未注册|未被识别|无法识别|无效(?!的?(?:JSON|json|参数|工具|输出|响应|格式|配置|能力|返回|回复|请求|协议|选项|设置|特性|功能|调用|类型|结果))|不受支持)/,
+  /(?:无效|未知|非法|不受支持|不支持)的?模型(?!参数|工具|输出|响应|格式|配置|能力|返回|回复|请求|协议|选项|设置|特性|功能|调用|类型)/,
+  /不存在(?:的|该|此)?模型/,
+];
+
+/**
+ * 是否为“请求的模型本身无效”的 HTTP 400。
+ * 这类错误重试备用模型只会掩盖真实配置错误；参数/工具不被某模型支持不属于此类。
+ */
+export function isInvalidModelRequestError(err: LLMHttpError): boolean {
+  if (err.status !== 400) return false;
+  const identifiers = [err.upstreamCode, err.upstreamType]
+    .filter((v): v is string => Boolean(v))
+    .map((v) => v.toLowerCase().replace(/[\s-]+/g, "_"));
+  if (
+    identifiers.some(
+      (id) => INVALID_MODEL_CODES.has(id) || id.startsWith("invalid_model_") || id.startsWith("model_not_found"),
+    )
+  ) {
+    return true;
+  }
+  const text = (err.upstreamMessage ?? err.message).toLowerCase();
+  return INVALID_MODEL_PATTERNS.some((pattern) => pattern.test(text));
+}
+
 /** 判断错误是否属于上游瞬时故障（值得切备选模型重试） */
 export function isRetriableModelError(err: unknown, callerSignal?: AbortSignal): boolean {
   // 用户或 Watchdog 主动取消时绝不重试备选模型
@@ -153,17 +204,20 @@ export function isRetriableModelError(err: unknown, callerSignal?: AbortSignal):
     ) {
       return true;
     }
-    // 许多聚合网关在某个模型下线/容量耗尽/不在路由白名单时返回 400 而非 404
+    // 无效模型/不存在的模型是永久配置错误，立即暴露，绝不拿备用模型掩盖
+    if (isInvalidModelRequestError(err)) return false;
+    // 其余业务 400 保留既有容灾语义：容量耗尽、不可用或模型能力不匹配时可尝试其他模型
     if (err.status === 400) {
-      const m = err.message.toLowerCase();
+      const diagnostic = err.upstreamMessage ?? err.message;
+      const m = diagnostic.toLowerCase();
       return (
         m.includes("model_not_found") ||
         m.includes("does not exist") ||
         m.includes("not supported") ||
         m.includes("unavailable") ||
         m.includes("capacity") ||
-        err.message.includes("不在") ||
-        err.message.includes("不可用")
+        diagnostic.includes("不在") ||
+        diagnostic.includes("不可用")
       );
     }
     return false;
@@ -678,28 +732,46 @@ export class ModelHub {
    */
   forRole(role: ModelRole): LLM {
     const self = this;
+    // 每次 resolve/forRole 都返回独立视图，Router 按任务持有，避免不同任务的实际模型回执串台
+    let lastAttempted: string | undefined;
+    const run = async <T>(invoke: (inner: LLM) => Promise<T>): Promise<T> => {
+      let inner: LLM | undefined;
+      try {
+        inner = self.buildChainLLM(self.resolveChainForRole(role));
+        return await invoke(inner);
+      } finally {
+        const attempted = inner?.lastAttemptedModel;
+        if (attempted) lastAttempted = attempted;
+      }
+    };
     return {
       get modelName(): string {
         return self.resolveChainForRole(role)[0] ?? self.mock.modelName;
       },
+      get lastAttemptedModel(): string | undefined {
+        return lastAttempted;
+      },
       complete(messages) {
-        return self.buildChainLLM(self.resolveChainForRole(role)).complete(messages);
+        return run((inner) => inner.complete(messages));
       },
       stream(messages, onDelta) {
-        const inner = self.buildChainLLM(self.resolveChainForRole(role));
-        return inner.stream ? inner.stream(messages, onDelta) : inner.complete(messages);
+        return run((inner) =>
+          inner.stream ? inner.stream(messages, onDelta) : inner.complete(messages),
+        );
       },
       chat(messages, opts) {
-        const inner = self.buildChainLLM(self.resolveChainForRole(role));
-        return inner.chat
-          ? inner.chat(messages, opts)
-          : inner.complete(messages).then((content) => ({ content, toolCalls: [] }));
+        return run((inner) =>
+          inner.chat
+            ? inner.chat(messages, opts)
+            : inner.complete(messages).then((content) => ({ content, toolCalls: [] })),
+        );
       },
       streamChat(messages, opts, onDelta) {
-        const inner = self.buildChainLLM(self.resolveChainForRole(role));
-        if (inner.streamChat) return inner.streamChat(messages, opts, onDelta);
-        if (inner.chat) return inner.chat(messages, opts);
-        return inner.complete(messages).then((content) => ({ content, toolCalls: [] }));
+        return run((inner) => {
+          if (inner.streamChat) return inner.streamChat(messages, opts, onDelta);
+          if (inner.chat) return inner.chat(messages, opts);
+          return inner.complete(messages).then((content) => ({ content, toolCalls: [] }));
+        });
       },
     };
   }
@@ -833,7 +905,9 @@ export class ModelHub {
   }
 
   private wrapMetered(spec: string, inner: LLM): LLM {
+    let attempted = false;
     const meteredChat = async (messages: ChatMessage[], opts?: ChatOptions): Promise<ChatResponse> => {
+      attempted = true;
       const t0 = Date.now();
       try {
         const res = inner.chat
@@ -852,6 +926,7 @@ export class ModelHub {
       opts: ChatOptions,
       onDelta: (delta: string) => void,
     ): Promise<ChatResponse> => {
+      attempted = true;
       const t0 = Date.now();
       try {
         const res = inner.streamChat
@@ -869,8 +944,12 @@ export class ModelHub {
 
     return {
       modelName: spec,
+      get lastAttemptedModel(): string | undefined {
+        return attempted ? spec : undefined;
+      },
       complete: async (messages) => {
         if (inner.chat) return (await meteredChat(messages)).content;
+        attempted = true;
         const t0 = Date.now();
         try {
           const text = await inner.complete(messages);
@@ -892,6 +971,7 @@ export class ModelHub {
     if (chain.length === 1) return this.getSingleLLM(chain[0]);
 
     const primary = chain[0];
+    let lastAttempted: string | undefined;
     const runWithFallback = async <T>(
       signal: AbortSignal | undefined,
       invoke: (llm: LLM, spec: string) => Promise<T>,
@@ -901,6 +981,7 @@ export class ModelHub {
       for (let i = 0; i < chain.length; i++) {
         const spec = chain[i];
         const llm = this.getSingleLLM(spec);
+        lastAttempted = spec;
         try {
           return await invoke(llm, spec);
         } catch (err) {
@@ -921,6 +1002,9 @@ export class ModelHub {
 
     return {
       modelName: primary,
+      get lastAttemptedModel(): string | undefined {
+        return lastAttempted;
+      },
       complete: (messages) =>
         runWithFallback(undefined, (llm) => llm.complete(messages)),
       chat: (messages, opts) =>

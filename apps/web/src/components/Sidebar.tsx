@@ -11,8 +11,11 @@ const VIEW_TITLES: Record<ViewName, string> = {
   settings: '⚡ 模型与连接',
 };
 
-const Sidebar: Component<{ open: boolean; onToggle: () => void }> = (props) => {
+const Sidebar: Component<{ open: boolean; onClose: () => void }> = (props) => {
   const [showArchived, setShowArchived] = createSignal(false);
+  const closeOnNarrow = () => {
+    if (window.matchMedia('(max-width: 768px)').matches) props.onClose();
+  };
 
   const visibleThreads = () =>
     state.threads.filter((t) => !state.archivedThreads.includes(t));
@@ -21,11 +24,13 @@ const Sidebar: Component<{ open: boolean; onToggle: () => void }> = (props) => {
 
   const switchView = (v: ViewName) => {
     setState('view', v);
+    closeOnNarrow();
   };
 
   const selectThread = (t: string) => {
     setActiveThread(t);
     setState('view', 'chat');
+    closeOnNarrow();
   };
 
   const createThread = async () => {

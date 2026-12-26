@@ -79,6 +79,11 @@ export interface ChatResponse {
 export interface LLM {
   /** 可选的模型标识（如 `openai/gpt-5` 或 `deepseek-chat`），供日志与统计展示 */
   readonly modelName?: string;
+  /**
+   * 最近一次真正发往上游的模型标识；执行前为 undefined，切换备选后更新为最后尝试者。
+   * 与 `modelName` 的“计划/链首”语义区分，供任务回执使用。
+   */
+  readonly lastAttemptedModel?: string;
   complete(messages: ChatMessage[]): Promise<string>;
   /** 流式生成；onDelta 收到增量文本片段 */
   stream?(messages: ChatMessage[], onDelta: (delta: string) => void): Promise<string>;
@@ -115,13 +120,74 @@ export interface ProviderLLMConfig {
 export class LLMHttpError extends Error {
   readonly status: number;
   readonly providerLabel: string;
+  /** 从结构化错误响应中提取的有限诊断字段，不保留完整响应体 */
+  readonly upstreamCode?: string;
+  readonly upstreamType?: string;
+  readonly upstreamMessage?: string;
 
   constructor(providerLabel: string, status: number, detail: string) {
     super(`模型接口 [${providerLabel}] ${status}: ${detail.slice(0, 300)}`);
     this.name = "LLMHttpError";
     this.status = status;
     this.providerLabel = providerLabel;
+    const fields = extractUpstreamError(detail);
+    this.upstreamCode = fields.code;
+    this.upstreamType = fields.type;
+    this.upstreamMessage = fields.message;
   }
+}
+
+function shortErrorField(value: unknown, maxLength: number): string | undefined {
+  if (typeof value === "number") return String(value);
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed ? trimmed.slice(0, maxLength) : undefined;
+}
+
+function asErrorRecord(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+/**
+ * 提取上游 HTTP 错误里的 code/type/message。分类时不能依赖被截断到 300 字的展示文案，
+ * 也不应把整个业务响应体长期挂在 Error 上。
+ */
+function extractUpstreamError(detail: string): {
+  code?: string;
+  type?: string;
+  message?: string;
+} {
+  const raw = detail.trim();
+  if (!raw) return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { message: raw.slice(0, 1200) };
+  }
+  const root = asErrorRecord(parsed);
+  if (!root) return { message: raw.slice(0, 1200) };
+
+  const errorRecord = asErrorRecord(root.error);
+  const detailRecord = asErrorRecord(root.detail);
+  const body = errorRecord ?? (detailRecord && asErrorRecord(detailRecord.error)) ?? detailRecord ?? root;
+  const nestedError = asErrorRecord(body.error);
+  const source = nestedError ?? body;
+  return {
+    code: shortErrorField(source.code ?? errorRecord?.code ?? root.code, 100),
+    type: shortErrorField(source.type ?? errorRecord?.type ?? root.type, 100),
+    message:
+      shortErrorField(source.message, 1200) ??
+      shortErrorField(errorRecord?.message, 1200) ??
+      shortErrorField(root.error, 1200) ??
+      shortErrorField(detailRecord?.error, 1200) ??
+      shortErrorField(body.error, 1200) ??
+      shortErrorField(root.message, 1200) ??
+      shortErrorField(root.detail, 1200) ??
+      raw.slice(0, 1200),
+  };
 }
 
 function toImageDataUrl(img: ImageAttachment): string | null {
