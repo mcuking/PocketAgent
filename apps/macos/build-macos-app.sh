@@ -28,7 +28,7 @@ fi
 
 echo "▸ [1/5] 编译 PocketAgent TypeScript 核心与 Web 前端…"
 node "${ROOT_DIR}/node_modules/typescript/bin/tsc" -p "${ROOT_DIR}/tsconfig.json"
-# 桌面窗口加载的是后端托管的最新 SolidJS 前端；每次打包都必须重新构建并随 .app 分发，
+# 桌面窗口加载的是后端托管的前端构建产物（apps/web 现役入口为 src/legacy 单页）；每次打包都必须重新构建并随 .app 分发，
 # 否则安装后的应用会继续显示旧界面（或误连仍在旧进程中运行的后端）。
 if [[ ! -f "${WEB_DIR}/node_modules/vite/bin/vite.js" ]]; then
   echo "✗ 未找到 Web 本地构建依赖，请先执行：npm --prefix apps/web install" >&2
@@ -64,7 +64,7 @@ echo "▸ [4/5] 封装内置后端资源与 Info.plist…"
 cp -R "${ROOT_DIR}/dist" "${BACKEND_DIR}/dist"
 rm -rf "${BACKEND_DIR}/dist/${APP_NAME}.app"
 # server.ts 以自身 dist 目录为基准解析 ../apps/web/dist。
-# 将最新前端放到同一相对位置，确保 .app 脱离仓库运行时也能显示完整的新界面。
+# 将最新前端放到同一相对位置，确保 .app 脱离仓库运行时也能加载对应版本的界面资源。
 mkdir -p "${BACKEND_DIR}/apps/web"
 rm -rf "${BACKEND_DIR}/apps/web/dist"
 cp -R "${WEB_DIR}/dist" "${BACKEND_DIR}/apps/web/dist"

@@ -615,7 +615,7 @@ Agent 接的是真实文件和真实命令，这是它区别于聊天机器人�
 
 ### 前端
 
-`apps/web/src/views/SettingsView.tsx` 在「⚡ 模型与连接」连接卡后显示固定域名隧道卡：读取 `GET /connection` 的脱敏状态，域名用 `type="url"`、Token 用 `type="password"` 且 `autocomplete="new-password"`，不落 localStorage/URL/日志。保存时若输入框非空才带 `token`（留空保留）；成功或 `saved: true` 的 502 后清空明文输入并显示状态提示，失败保留输入供修正。清除按钮二次确认后发送 `token: null` 并保留域名。配置提示与运行状态位于逻辑/样式 `.tunnel-config`、`.tunnel-notice`；未做真实浏览器或移动端视口验收。
+上述 P20 设置交互是历史验收记录；P20 的隧道设置界面位于当前现役前端 `apps/web/src/legacy/`（`app.html` / `controller.js` / `legacy.css`），P23 的主动管家设置同样在此单页中实现，不再对应已移除的 `apps/web/src/views/SettingsView.tsx`。
 
 ### 容器
 
@@ -669,6 +669,17 @@ Agent 接的是真实文件和真实命令，这是它区别于聊天机器人�
 - `test/node-bridge-p21.test.ts`（21 条）在同一进程启动真实 `startServer` 与真实 `NodeConnector`，经真实 loopback HTTP 完成注册、SSE 派发、结果回传、断线重连、短命 SSE 指数退避、超时、重复调用幂等、恶意权限返回拒绝、真实 `PermissionManager` 审计、真实 `VaultManager` 读取与符号链接逃逸拦截，以及离线调用立即返回精确中文提示的毫秒级测量。`test/node-bridge-cli-p21.test.ts`（9 条）覆盖参数/环境/口令文件优先级、脱敏、URL 校验、帮助文案与确定性退避计算。全套 `npx vitest run` 在本次改动后为 **35 个文件、330 条通过、2 条跳过**；`npx tsc -p tsconfig.json --noEmit` 通过。
 - 服务关闭先关闭节点 hub、通知并结束客户端 SSE，再停止接收新连接与回收空闲 keep-alive；若 250ms 内仍有不配合的套接字则强制关闭，避免对端不结束连接拖住进程退出。这里的强制回收意味着极慢的普通请求在服务明确关闭时也可能被截断，不保证优雅排空全部在途业务。
 - **未执行的真实环境验收**：真实 Cloudflare 固定域名/隧道上的长连接与代理超时、Docker 镜像及容器重启后的 Mac 节点重连、家中 Mac 与云主机的跨公网 NAT/休眠唤醒实测，以及真实 macOS 日历/提醒 `osascript` 授权与写入。自动化测试只证明源码协议、真实回环 HTTP、真实权限/知识库沙箱与降级路径；不能据此宣称生产云部署或原生端到端已验收。P21 路线状态与限制同样以 [ROADMAP.md](ROADMAP.md) 为准。
+
+## P23：主动管家的外部信息源、推送与故障隔离
+
+主动管家不只是一个按时间生成文本的函数：它同时要读日程/待办/记忆、拉取外部 ICS/RSS、生成早报或晚复盘，并把提醒排入外部通道。外部网络慢、单个目标数据损坏或模型不可用都不应让整个节律停摆，也不应把「已经尝试」误报成「已经送达」。
+
+- **两个闸门，语义不同**：`AttentionGate` 管内部提醒的静默与冷却。静默时段 normal/high 通知进入有界 deferred 队列并拒绝发送，critical 可以穿过内部闸门；`dispatchExternal` 则对所有级别严格执行夜间静默，夜间不发起任何外推。早报只有生成过程成功后才确认生成开始时快照到的 deferred 条目；生成中途异常则保留。并发早报各自持有快照，可能都纳入同一通知，不做跨请求去重。
+- **有界外推与诚实回执**：`feed-sources.ts` 对每个来源独立设置超时和 3 MiB 响应上限，坏源返回空内容而不使早报失败；`outbound-notifier.ts` 四类通道分别组装协议，每通道独立捕获错误且响应有界。推送回执里的 `dispatched`、成功 HTTP 或队列完成只说明流程推进到相应节点，不证明第三方服务最终展示给用户。错误信息脱敏，不回显完整 webhook 或带凭据 URL。
+- **出站安全是预检而非完整隔离**：`network-safety.ts` 校验协议、凭据与地址，生产模式解析域名并拒绝解析到私网的目标；NAT64、6to4、Teredo 等特殊前缀直接拒绝。重定向为 `manual`，不会自动跟随。DNS 解析与实际连接之间未固定 IP，因此不能防御 DNS rebinding；特殊地址分类和真实网络代理仍可能在部署环境产生差异。
+- **节律可控且可恢复**：`tick` 有运行中标志，重叠调用立即返回空数组，外层 `finally` 释放标志；早晚节律各自隔离，心跳逐目标捕获读取、格式化、持久化后判定与通知异常，健康目标继续。回调 `onNotify` 抛错不阻断外推，单通道失败不阻断其他通道；后台外推可在测试中通过 `flushOutbound` 等待。API 在独立的目标心跳路径只返回截断并脱敏后的通知，不暴露 webhook。
+- **设置写入全有或全无**：`proactive-admin.ts` 严格解析部分更新，GET/保存回执不返回真实 webhook；省略 secret 保留旧值，掩码回写被拒绝。`config.ts` 对损坏的磁盘配置拒绝覆盖，使用 `0600` 临时文件与 `rename` 保存；POST 保存失败时恢复请求前内存快照。前端编辑/离开/重读的未保存确认和保存中禁用是交互层防线，不是后端事务的替代。
+- **验证范围**：P23 回归通过真实 `ProactiveButler`、真实内存 SQLite、真实回环 HTTP 假服务和真实服务 API 验证；前端交互通过本地无头 Chrome 与 dummy 假响应验证。真实公网订阅源、真实第三方推送收件端、公网 SSRF/DNS rebinding、双端真机、休眠后投递均未执行端到端验收；完整状态与测试数量见 [ROADMAP.md](ROADMAP.md)。
 
 ## 延伸阅读
 

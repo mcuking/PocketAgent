@@ -34,7 +34,7 @@ flowchart TB
         AndroidApp["Android 原生移动端<br/>apps/android/.../MainActivity.java<br/>原生全屏连接页 · 剪贴板智能配网<br/>相机/相册识图上传 · 原生通知通道"]
         ExtHook["外部事件源<br/>Webhook / CI / 脚本回调"]
         Tunnel["Cloudflare 反向安全隧道<br/>src/tunnel.ts (QuickTunnelManager)<br/>出站 QUIC/HTTP2 穿透 NAT 与公司隔离<br/>tunnel.json 跨重启持久化复用"]
-        Server["HTTP / SSE / Sync 统一网关<br/>src/server.ts · src/serve.ts · src/web-ui.ts<br/>Bearer 口令鉴权 · 2KB 垫片无缓冲 SSE<br/>GET /sync 聚合状态同步 · 共享响应式 UI"]
+        Server["HTTP / SSE / Sync 统一网关<br/>src/server.ts · src/serve.ts · apps/web/src/legacy<br/>Bearer 口令鉴权 · 2KB 垫片无缓冲 SSE<br/>GET /sync 聚合状态同步 · 共享前端界面"]
     end
 
     %% ==================== 2. 准入闸、账本与事件总线层 ====================
@@ -258,7 +258,7 @@ flowchart LR
 2. **与厂商解耦的多模型分层路由（`ModelHub`）**：原生 `fetch` 适配 `openai-completions`、`openai-responses`、`anthropic-messages` 三大协议（支持多模态图片与思考流 `reasoning`），按 `fast` / `smart` / `reasoning` / `vision` / `local` 五个角色槽位自动选模，支持 `[主模型, 备选模型]` 429/5xx/断连无感容灾切换。
 3. **无感沉淀、100% 透明可控的三层个人记忆**：基于内置 `node:sqlite`（中英双字 FTS5 全文索引 + 本地特征向量相似度 + 时间衰减），日常闲聊后由后台轻量 `fast` 模型自动提炼画像与人物关系；习惯改变时自动触发 `superseded_by` 演化链归档旧习惯；你的每次中途纠偏（`steer`）自动沉淀为长期偏好；所有记忆均可查看演变历史或一键彻底遗忘。
 4. **覆盖生活与工作的完整手脚**：内置持久化自然语言排程（支持 `工作日 9:00`、`每周五 16:30`、`每月 15号`、5 段 Cron，重启不丢且离线错过自动补报）、GTD 待办与长期目标、随手记账/健康汇总、带内网 SSRF 防护的联网搜索与网页净化提取、多本地笔记库白名单挂载（Vault Mounts）、Markdown 个人技能包（Skills）以及标准 `stdio` / `Streamable HTTP` **MCP 客户端**。
-5. **有分寸的主动式管家**：支持每日早间简报、晚间轻复盘与跨周长期目标巡检心跳；内置 `AttentionGate` 免打扰时段（默认 `23:00–08:00`），深夜非紧急通知静默归入收件箱，次日随早报合并送达。
+5. **有分寸的主动式管家**：支持每日早间简报、晚间轻复盘与跨周长期目标巡检心跳；内置 `AttentionGate` 免打扰时段（默认 `23:00–08:00`），深夜非紧急通知静默归入收件箱，次日随早报合并送达。P23 增加只读 ICS/RSS 外部信息源、Bark/飞书/企微/Telegram 推送、定时提醒与设置页脱敏管理；真实公网源与第三方收件端尚未验收。
 6. **超轻量自有双端 + 公网安全穿透**：
    - **macOS 桌面端**：原生 Swift（`AppKit` + `WKWebView` + `Carbon` 全局热键），外壳二进制仅 ~150KB，菜单栏常驻、`⌥ + Space` 随手唤起、粘贴剪贴板截图直传视觉模型、联动系统日历与提醒事项；
    - **Android 移动端**：原生轻量安装包（~25KB），支持一键剪贴板粘贴配网、拍照识图上传、系统通知与**远程权限审批卡片**（电脑端跑任务遇到敏感操作，手机上点一下「允许」即刻放行）。
@@ -437,26 +437,27 @@ src/
   llm.ts / models.ts             # 三大协议原生适配（OpenAI / Responses / Anthropic）与分层容灾 ModelHub
   memory-store.ts / memory-extractor.ts # SQLite 三层个人记忆库（FTS5+向量混合检索、演化链、无感提炼）
   scheduler.ts / todos.ts        # 持久化日程排程器（Cron/工作日/离线补报）与待办/目标/随手记存储
-  proactive.ts                   # 主动式管家（早晚简报、长期目标心跳、免打扰时段与冷却配额）
+  proactive.ts / proactive-reminders.ts / proactive-admin.ts # 主动式管家（早晚简报、目标心跳、定时提醒、免打扰/冷却、脱敏设置校验）
+  feed-sources.ts / outbound-notifier.ts / network-safety.ts # ICS/RSS 有界拉取、四通道 Webhook 推送与出站安全预检
   doc-reader.ts / web-tools.ts / vaults.ts / skills.ts / mcp.ts / macos-tools.ts # Office/PDF 直读、联网、多知识库、技能包、MCP、macOS 桥接
-  approvals.ts / tunnel.ts / server.ts / web-ui.ts # 远程审批票据、Cloudflare 隧道、HTTP/SSE/Sync 服务与双端共享 UI
+  approvals.ts / tunnel.ts / server.ts / serve.ts # 远程审批票据、Cloudflare 隧道、HTTP/SSE/Sync 服务与双端共享前端托管
   intake.ts / watchdog.ts / watchdog-judge.ts / permissions.ts   # 准入凭据、模型巡检判官与权限护栏
 apps/
   macos/    # 原生 Swift 桌面端（菜单栏常驻、⌥Space Spotlight 悬浮条、截屏提问、LaunchAgent 开机自启与打包脚本）
   android/  # 原生 Android 客户端（配网面板、锁屏后台守护推送、系统级分享接收、语音/TTS 桥接与一键 APK 签名脚本）
 docs/
-  ROADMAP.md         # P0–P18 完整已实现演进记录 + 第三阶段（P19–P23）待开发详细规格与 AI 交接工程基线
+  ROADMAP.md         # P0–P18 演进记录 + 第三阶段（P19–P23）实现状态、验证证据与未验收边界
   IMPLEMENTATION.md  # 核心机制逐章源码导读
   P20-DEPLOYMENT.md  # P20 固定域名 Named Tunnel、Docker 常驻部署、备份与安全边界
   ALIGNMENT.md       # 与两篇公开 Super-agent 架构文章的逐条对照与工程取舍
   BATCH.md           # 并发与批处理分摊实测数据（可由 scripts/batch-probe.mjs 复算）
-test/                # 26 个测试文件 / 238 条自动化单测（离线 100% 可复现）
+test/                # 37 个测试文件 / 345 条通过、2 条跳过（离线自动化；不代表真实外网/真机验收）
 ```
 
 ## 开发与验收基线
 
 ```bash
 pnpm typecheck                  # TypeScript 严格类型检查
-pnpm test                       # 运行全部 26 个测试文件（238 条单测）
+pnpm test                       # 运行全部 37 个测试文件（345 条通过、2 条跳过）
 node scripts/batch-probe.mjs    # 验证单会话零重叠串行、Worker 池满载并发与批处理分摊曲线
 ```

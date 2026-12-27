@@ -33,7 +33,7 @@
 
 ## 三、第一阶段分期计划：Super-agent 运行时内核（P0–P7）
 
-进度：第一阶段（P0–P7 运行时内核）与第二阶段（P8–P18 全场景个人助理、可视化配置及 macOS / Android 双端系统级体验）均已完成（`v0.8.0`，26 个测试文件 / 238 条单测全绿）；第三阶段中 P19 语义向量接入与 P22 Android 富媒体分享+弱网缓存已完成模拟器 release 验证（`v0.8.0`，28 个测试文件 / 246 条单测全绿；真机未验证，有效图片分享预览的可见性存在已知边界），Web 前端已重写为 SolidJS（`apps/web/`，`v0.9.0-alpha`），P20 固定域名隧道与 Docker 部署已完成源码实现及离线验证、待真实云端/Docker 验收，P21 端云协同执行节点协议已完成源码实现与同进程真实回环 HTTP 自动化验证，**真实 Cloudflare/Docker/家用 Mac 原生验收尚未执行**，P23 ICS/RSS 订阅与 Webhook 推送待开发。
+进度：第一阶段（P0–P7 运行时内核）与第二阶段（P8–P18 全场景个人助理、可视化配置及 macOS / Android 双端系统级体验）均已完成（`v0.8.0`，26 个测试文件 / 238 条单测全绿）；第三阶段中 P19 语义向量接入与 P22 Android 富媒体分享+弱网缓存已完成模拟器 release 验证（`v0.8.0`，28 个测试文件 / 246 条单测全绿；真机未验证，有效图片分享预览的可见性存在已知边界），Web 前端构建位于 `apps/web/`（当前由 `apps/web/src/legacy/` 单页提供界面），P20 固定域名隧道与 Docker 部署已完成源码实现及离线验证、待真实云端/Docker 验收，P21 端云协同执行节点协议已完成源码实现与同进程真实回环 HTTP 自动化验证，**真实 Cloudflare/Docker/家用 Mac 原生验收尚未执行**；P23 ICS/RSS 订阅、外部推送与主动管家设置已完成源码实现和离线自动化验证，**真实公网订阅源/第三方推送通道与双端真机尚未验收**（详见 P23 章节）。
 
 ### P0 工具系统与权限（阻塞项，最先做）
 
@@ -418,7 +418,7 @@ P0–P7 把「可靠的并发异步运行时内核」立住了，但此时的 Ag
 
 验收：单测验证 `POST /upload-doc` 解析 `.docx`/`.xlsx`/`.pdf` 准确且零临时文件残留；Android 模拟器通过 `adb` 发送 `image/png` 分享 Intent 验证自动进入输入框预览栏。
 
-**状态：已完成模拟器 release 验证（服务端与 Web 单测全绿；真机未验证；存在已知边界，非全场景/全分支通过）**。`src/server.ts` 新增 `POST /upload-doc`（接收 base64 + filename，复用 `doc-reader` 的 docx/xlsx/pptx/pdf 解析，临时文件用唯一 `pa-upload-*` 目录并 `fs.rmSync` 强删，单文档 8MB 上限，readBody 超限返回 413）；附件按钮扩展到 `.pdf/.docx/.xlsx/.pptx`，新增文档上传与 Android 分享接收桥（现代码在 `apps/web/src/lib/native.ts`、`apps/web/src/index.tsx`；原 `src/web-ui.ts` 已由 SolidJS 重写替代）；`AndroidManifest` 增加 `image/*` 与 `application/pdf` / `msword` / `vnd.openxmlformats-*` MIME；`MainActivity.java` 处理 `EXTRA_STREAM`（图片按 EXIF 摆正、压缩至长边 1600px、文档限 8MB）+ `PREF_CACHED_HTML` 弱网快照（`onPageFinished` 后 1.5s 快照顶层 HTML，启动 2.5s 未响应先渲染缓存并置顶「弱网缓存页面」横条）；`readBody` 改为超限 reject + `req.resume()` 吞数据避免 ECONNRESET。`test/p22-upload-doc.test.ts` 手工构造最小 docx/xlsx 验证提取、类型拒绝、空文件拒绝、超大文件拒绝、临时目录零残留。
+**状态：已完成模拟器 release 验证（服务端与 Web 单测全绿；真机未验证；存在已知边界，非全场景/非全分支通过）**。`src/server.ts` 新增 `POST /upload-doc`（接收 base64 + filename，复用 `doc-reader` 的 docx/xlsx/pptx/pdf 解析，临时文件用唯一 `pa-upload-*` 目录并 `fs.rmSync` 强删，单文档 8MB 上限，readBody 超限返回 413）；附件按钮扩展到 `.pdf/.docx/.xlsx/.pptx`，新增文档上传与 Android 分享接收桥（当前前端位于 `apps/web/src/legacy/`，由后端托管其构建产物；原 `src/web-ui.ts` 不再存在）；`AndroidManifest` 增加 `image/*` 与 `application/pdf` / `msword` / `vnd.openxmlformats-*` MIME；`MainActivity.java` 处理 `EXTRA_STREAM`（图片按 EXIF 摆正、压缩至长边 1600px、文档限 8MB）+ `PREF_CACHED_HTML` 弱网快照（`onPageFinished` 后 1.5s 快照顶层 HTML，启动 2.5s 未响应先渲染缓存并置顶「弱网缓存页面」横条）；`readBody` 改为超限 reject + `req.resume()` 吞数据避免 ECONNRESET。`test/p22-upload-doc.test.ts` 手工构造最小 docx/xlsx 验证提取、类型拒绝、空文件拒绝、超大文件拒绝、临时目录零残留。
 
 **本轮收尾（v0.8.0，2026-12-25，仅本机 Android 模拟器 `emulator-5554`，未做真机验证）**：
 - **构建与静态校验**：`pnpm app:android` 退出码 0，产物 `dist/PocketAgent-v0.8.0-android.apk`（约 37KB，versionCode 14 / versionName 0.8.0，minSdk 26 / targetSdk 35）；`apksigner` 校验 v2/v3 通过，证书 SHA-256 `65f0df4a8ead6f77f63e277eb5924090c0e9349b086a40b47d26a9867c37943f`；包内无 `application-debuggable`、无 `P22TRACE`/`setWebContentsDebuggingEnabled`/`webview_devtools_remote` 调试痕迹。`pnpm typecheck` 退出码 0；`pnpm test` 退出码 0：28 个测试文件全部通过，246 passed / 2 skipped。
@@ -435,14 +435,13 @@ P0–P7 把「可靠的并发异步运行时内核」立住了，但此时的 Ag
 
 解决的问题：让每日早间简报能够一并聚合用户的外部工作/个人日历（只读 ICS 链接）和关注的技术/行业资讯源（RSS/Atom），并支持将重要提醒同步推送到 iOS Bark、飞书、企微或 Telegram。
 
-- **零依赖 ICS 与 RSS 只读聚合**（扩展 `src/proactive.ts`、`src/config.ts`）：
-  - 解析标准 `.ics`（`VEVENT` 当日日程）与 RSS/Atom XML 最新条目，在生成早报时并发拉取（单源 4 秒超时，失败静默跳过不阻塞早报）。
-- **外部推送通道（Outbound Notifier）**（扩展 `src/proactive.ts`、`src/server.ts`、`src/web-ui.ts`）：
-  - 设置页支持配置可选推送 Webhook（内置 Bark、飞书/企微机器人、Telegram Bot 模板），当 `AttentionGate` 放行定时提醒或主动简报时同步触发外部通知。
+- **外部信息源**：`src/proactive.ts` 零依赖解析 `.ics` 的 `VEVENT` 与 RSS/Atom 条目；`src/feed-sources.ts` 并发拉取并设超时与 3 MiB 响应上限，坏源、HTTP 错误或超时跳过该源，不阻断其他源与早报。配置支持数量/条数上限及 `normal | high | critical` 最低推送级别。
+- **外部推送**：`src/outbound-notifier.ts` 支持 Bark、飞书、企微机器人与 Telegram Bot；`src/proactive.ts` 的 `dispatchExternal` 对所有级别执行夜间免打扰，先于任何网络调用静默返回。单个通道失败只记录该通道失败，不阻断其他通道；`dispatched`、已排队或测试回环成功都不等于真实第三方收件端送达。
+- **设置与凭据**：`src/proactive-admin.ts` 对 GET 状态和接口回执脱敏，只暴露掩码地址与不透明通道 ID；PATCH 严格校验，保留省略的旧 secret、拒绝掩码回写，支持显式替换/删除。`src/config.ts` 以 `0600` 原子写保存配置；损坏的磁盘配置不被覆盖，POST 失败回滚内存状态。
+- **调度与可靠性**：`src/proactive-reminders.ts`、`src/serve.ts` 与 `src/cli.ts` 接通定时/周期提醒；`AttentionGate` 负责静默与冷却。`tick` 运行中跳过重叠周期并在 `finally` 解锁；早间/晚间节律与逐目标心跳相互隔离，通知回调或单通道外推失败不阻断其他目标。早报生成成功后才确认本次快照中的 deferred 通知，生成失败保留待下次早报。
+- **出站安全基线**：`src/network-safety.ts` 仅允许 http(s)、拒绝内嵌凭据、私网/回环/链路本地/组播字面量与解析到这些地址的域名，并拒绝 NAT64、6to4、Teredo 等嵌入式转换前缀；重定向不自动跟随，响应大小有界。这只是预检：不固定 DNS 解析后的连接 IP，未覆盖 DNS rebinding、全部特殊地址段或真实代理环境，不能视为完整 SSRF 防护。并发早报共享同一 deferred 快照时未做跨请求去重，可能重复纳入同一条通知。
 
-验收：使用本地 Mock ICS/RSS 与 Mock Webhook 服务单测验证早报合并外部日程，且夜间免打扰时段严格静默不误推外部通道。
-
-**状态：待开发**。
+自动化验证（本轮实测）：`test/proactive-p23.test.ts`（4）、`proactive-p23-output.test.ts`（14）、`proactive-p23-security.test.ts`（10）、`proactive-p23-reliability.test.ts`（5）覆盖真实 `ProactiveButler`、真实 `:memory:` SQLite、真实回环 HTTP 假 ICS/RSS/Webhook 与 API、安全拒绝、重入锁、故障隔离和 deferred 确认时机。全套 `npx vitest run` 为 **37 个文件、345 条通过、2 条跳过**。前端控制器通过静态检查、类型检查、构建和本地无头 Chrome 的假接口交互验证；保存慢/失败使用 dummy HTTP 500 模拟，不是慢保存成功或真实送达。**真实公网订阅源、真实 Bark/飞书/企微/Telegram 收件端、真实公网 SSRF、macOS/Android 真机与休眠唤醒后的投递均未验收。**
 
 ---
 
