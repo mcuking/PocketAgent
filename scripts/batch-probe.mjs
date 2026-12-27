@@ -13,7 +13,11 @@
  *   B 6 会话 × 4 条      → 3 个 Worker 是否被占满、是否越过上限
  *   C 60 条突发          → 积压上限与总吞吐，看有没有一条被静默丢弃
  *
- * 用法：pnpm build && node scripts/batch-probe.mjs
+ * 用法：pnpm build && node scripts/batch-probe.mjs [--out <path>]
+ *
+ * 报告默认只打印到 stdout，不写仓库文件；需要留档时显式传 --out <path>。
+ * 历史实测数据已并入 spec/issues/verifications/VER-0004-batch-probe-historical-evidence.md，
+ * 本脚本不再改写 docs/BATCH.md。
  */
 
 import path from "node:path";
@@ -33,6 +37,13 @@ const log = (s = "") => {
   REPORT.push(s);
   console.log(s);
 };
+
+const outFlag = process.argv.indexOf("--out");
+const outArg = outFlag === -1 ? null : process.argv[outFlag + 1];
+if (outFlag !== -1 && (!outArg || outArg.startsWith("--"))) {
+  console.error("usage: node scripts/batch-probe.mjs [--out <path>]");
+  process.exit(2);
+}
 
 /** 假模型：每次返回一句纯文本，耗时可控 */
 class StubLLM {
@@ -325,9 +336,12 @@ log("阻塞式入口 `ingest` 直接调 `runTask` 绕过了它。修法与回归
 log("与 `test/serial.test.ts`。");
 log("");
 
-const out = path.join(BASE, "docs", "BATCH.md");
-fs.writeFileSync(out, REPORT.join("\n") + "\n", "utf8");
-log(`已写入 ${path.relative(BASE, out)}`);
+if (outArg) {
+  const out = path.resolve(outArg);
+  fs.mkdirSync(path.dirname(out), { recursive: true });
+  fs.writeFileSync(out, REPORT.join("\n") + "\n", "utf8");
+  log(`已写入 ${outArg}`);
+}
 
 const failed = results.filter((r) => r.ok === false);
 process.exit(failed.length === 0 ? 0 : 1);

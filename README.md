@@ -310,7 +310,7 @@ docker compose up -d --build
 - **Docker/常驻边界**：入口以 root 启动时会对专用状态目录递归 `chown` 到 UID/GID 10001，再用 gosu 降权运行；只能挂载专用卷，不要指向 `/`、系统/家目录或混用目录，不会完全规范化 `..`/符号链接，SELinux、只读卷及非 root 启动等未验证。`restart: unless-stopped`、`init: true`、30 秒 grace 依赖 Docker 守护进程持续运行，不保证桌面主机或手机常驻；`/health` 只反映 Node HTTP 存活，不代表隧道或模型就绪。
 - **构建与凭据字符限制**：默认下载 cloudflared `latest`，无 checksum/签名校验，生产应固定 `CLOUDFLARED_VERSION` 并增加校验。Node 加载 `.env` 时可能截断含 `#` 或整值外层成对引号的值（影响访问口令、模型 Key 等）；Cloudflare Token 由服务直接读取，整值外层成对引号也可能导致首次生效值与重启读回值不一致，请使用控制台原始 Token、勿加引号。
 
-完整步骤、备份迁移、双文件回滚与未验证清单见 **[docs/P20-DEPLOYMENT.md](docs/P20-DEPLOYMENT.md)**；`/health` 免鉴权，其他保护接口沿用访问口令。
+完整步骤、备份迁移、双文件回滚与未验证清单见 **[SPEC-0006：固定域名隧道、Docker 部署与端云节点](spec/specs/SPEC-0006-tunnel-docker-and-cloud-node.md)**；`/health` 免鉴权，其他保护接口沿用访问口令。
 
 ### 端云协同：Cloud Brain + Mac 本机执行节点（P21，源码与回环自动化验证完成）
 
@@ -329,7 +329,7 @@ node dist/cli.js node --connect https://pa.example.com --token-file ~/.pocketage
 
 - **口令与 argv**：节点接口只接受与云端 API 相同的 `Authorization: Bearer` 请求头，不接受 URL 查询串；云端未配置口令时节点通道禁用。`--token <值>` 虽受支持，但会出现在本机进程 argv 中；生产更推荐 `POCKETAGENT_TOKEN` 或 `--token-file`，并自行 `chmod 600` 保护文件。状态、错误与连接 URL 不回显口令。
 - **离线降级**：Mac 离线/合盖或中途断线时，云端对话、记忆、待办、日程与联网搜索不依赖节点；只有调用四项本机工具会立即返回 `Mac 本地节点当前离线/合盖，请开盖后再读取本机文件`。日历/提醒默认仍为 `ask`，非交互 TTY 没有审批时会安全拒绝；知识库搜索/读取默认 `allow`，但不允许越过挂载根目录或只读限制。
-- **重连与验证边界**：断网后按约 500ms 起步、封顶 30 秒的带抖动指数退避重连，稳定在线 5 秒才清零失败计数。自动化测试已在**同一进程通过真实回环 HTTP** 验证注册、SSE 下发、结果回传、权限拒绝、沙箱逃逸拦截与毫秒级离线提示；**真实 Cloudflare/Docker/家用 Mac 原生验收尚未执行**，真实 `osascript`、公网长连接和合盖休眠未实测。机制、上限与未验证清单见 [IMPLEMENTATION.md 附录 E](docs/IMPLEMENTATION.md#附录-ep21-端云协同执行节点协议)。
+- **重连与验证边界**：断网后按约 500ms 起步、封顶 30 秒的带抖动指数退避重连，稳定在线 5 秒才清零失败计数。自动化测试已在**同一进程通过真实回环 HTTP** 验证注册、SSE 下发、结果回传、权限拒绝、沙箱逃逸拦截与毫秒级离线提示；**真实 Cloudflare/Docker/家用 Mac 原生验收尚未执行**，真实 `osascript`、公网长连接和合盖休眠未实测。机制、上限与未验证清单见 [SPEC-0006：固定域名隧道、Docker 部署与端云节点](spec/specs/SPEC-0006-tunnel-docker-and-cloud-node.md) 与待验证 [IDEA-0002](spec/issues/ideas/IDEA-0002-real-environment-acceptance-p20-p21.md)。
 
 ---
 
@@ -446,33 +446,34 @@ apps/
   web/      # 共享 Web UI 的当前源码入口（原生弹窗/选择器契约、SSE 实时推送与 GET /sync 快照）
   macos/    # 原生 Swift 桌面端（菜单栏常驻、⌥Space Spotlight 悬浮条、截屏提问、LaunchAgent 开机自启与打包脚本）
   android/  # 原生 Android 客户端（配网面板、锁屏后台守护推送、系统级分享接收、语音/TTS 桥接与一键 APK 签名脚本）
-docs/
-  ROADMAP.md         # P0–P18 演进记录 + 第三阶段（P19–P23）实现状态、验证证据与未验收边界
-  IMPLEMENTATION.md  # 核心机制逐章源码导读
-  P20-DEPLOYMENT.md  # P20 固定域名 Named Tunnel、Docker 常驻部署、备份与安全边界
-  ALIGNMENT.md       # 与两篇公开 Super-agent 架构文章的逐条对照与工程取舍
-  BATCH.md           # 并发与批处理分摊实测数据（可由 scripts/batch-probe.mjs 复算）
 spec/
   README.md          # 规格站使用说明：唯一真源、记录类型、状态流转与 Agent 接力
   INDEX.md           # 由 pnpm spec:index 确定性生成的只读全量索引
-  architecture/BLUEPRINT.md # 当前架构地图、职责边界、不变量与验证矩阵
-  issues/<type>/     # 独立 IDEA / ADR / BUG / TEST 记录；templates/ 仅模板不计入索引
+  architecture/overview.md  # 当前架构地图、职责边界、不变量、已知缺口与验证矩阵
+  specs/             # SPEC-NNNN-kebab-slug.md 当前行为契约
+  decisions/         # ADR-NNNN-kebab-slug.md 架构决定
+  issues/ideas|incidents|verifications/ # 独立 IDEA / INC / VER 记录
+  _templates/        # 五类空白骨架，不计入索引
 scripts/spec.mjs     # 零第三方依赖的规格索引生成与只读校验器
 test/                # 离线自动化回归（含治理校验器测试；不代表真实外网/真机验收）
 ```
+
+原 `docs/` 五篇长文（实现原理、路线与验收、文章对齐、批处理实测、P20 部署说明）已并入 `spec/` 的 SPEC、架构蓝图、ADR、VER 与 IDEA 后删除；旧路径不再维护，需要旧全文时查 Git 历史。
 
 ## 工程治理与规格
 
 本仓库采用 **规格锚定（Spec-Anchored）** 的工程治理方式：代码与仓库内的伴生工程记录共同组成公共黑板，让决策、缺陷与验证证据能跨会话、跨模型被检索和审查。
 
 - [项目宪法 AGENTS.md](AGENTS.md)：安全与隐私、程序化约束、一致性与响应性、极简依赖、真实证据与显式记录，以及提交推送纪律。
-- [规格站说明](spec/README.md)与[全量索引](spec/INDEX.md)：IDEA / ADR / BUG / TEST 的状态机、双向关联与回写流程。Git 管理的 Markdown 是唯一真源，INDEX 由命令派生，只读不手改。
-- [系统架构蓝图](spec/architecture/BLUEPRINT.md)：系统定位、源码地图、职责域、关键流、不变量、验证矩阵和恢复限制。
-- 当前治理决策 [ADR-0001](spec/issues/adr/ADR-0001-adopt-spec-anchored-governance.md) 与本次验证报告 [TEST-0001](spec/issues/test/TEST-0001-verify-spec-anchored-governance.md)：计划、实跑证据与未验收边界分开记录。校验通过只证明结构、状态、关系、本地链接与索引一致，不代替语义审阅和真实运行验收。
+- [规格站说明](spec/README.md)与[全量索引](spec/INDEX.md)：SPEC / ADR / IDEA / INC / VER 五类记录的状态机、ADR 取代链与回写流程。Git 管理的 Markdown 是唯一真源，INDEX 由命令派生，只读不手改。
+- [系统架构蓝图](spec/architecture/overview.md)：系统定位、源码地图、职责域、关键流、不变量、已知缺口、验证矩阵和恢复限制。
+- 现行行为契约：[SPEC-0001…SPEC-0006](spec/specs/)；长期取舍：[ADR-0003…ADR-0007](spec/decisions/)；当前记录模型迁移决策 [ADR-0002](spec/decisions/ADR-0002-align-spec-governance-with-interactive-studio.md) 取代旧版 [ADR-0001](spec/decisions/ADR-0001-adopt-spec-anchored-governance.md)。
+- 本轮实际验证报告 [VER-0002](spec/issues/verifications/VER-0002-spec-model-migration-and-regression.md)；旧版治理历史验证 [VER-0001](spec/issues/verifications/VER-0001-spec-anchored-governance-baseline.md)；从旧文档合并的历史阶段验收与批处理实测见 [VER-0003](spec/issues/verifications/VER-0003-historical-phase-acceptance-and-gaps.md) 与 [VER-0004](spec/issues/verifications/VER-0004-batch-probe-historical-evidence.md)（历史证据，非本轮执行）。校验通过只证明结构、引用、本地链接与索引一致，不代替语义审阅和真实运行验收。
 
 ```bash
 pnpm spec:index                  # 校验成功后确定性重写 spec/INDEX.md
-pnpm spec:check                  # 只读校验记录、关系、链接与索引新鲜度
+pnpm spec:check                  # 只读校验记录、引用、链接与索引新鲜度
+pnpm exec vitest run test/spec-governance.test.ts  # 校验器自身回归（临时目录夹具）
 git diff --check                 # 空白与冲突标记检查
 ```
 
@@ -484,4 +485,4 @@ pnpm test                       # 运行全量离线测试
 node scripts/batch-probe.mjs    # 验证单会话零重叠串行、Worker 池满载并发与批处理分摊曲线
 ```
 
-**本次治理交付实测（2026-12-27，macOS arm64 / Node.js v22.19.0 / pnpm 12.26.0，基线 `9fb1289`）：** `pnpm typecheck` 退出 0（墙钟 2.10s）；全量 `pnpm test` 退出 0，实跑 **38 个测试文件、404 条通过、2 条跳过（共 406 条）**，Vitest 报告耗时 13.35s（墙钟 13.73s）；其中治理回归 `test/spec-governance.test.ts` 为 **55 条通过**。详细命令、耗时、失败/重试与未覆盖边界见 [TEST-0001](spec/issues/test/TEST-0001-verify-spec-anchored-governance.md)。此前 README 中的“37 个测试文件 / 345 条通过、2 条跳过”是历史基线记录，不代表本次执行结果；本次未改运行时源码，治理测试通过也不等于产品端到端验收。
+**本轮规格迁移实测（2026-12-27，macOS 27.3.1 arm64 / Node.js v22.19.0 / pnpm 12.26.0，基线 `b7d102c`）：** `pnpm spec:index` 与 `pnpm spec:check` 退出 0，实跑 **22 条记录（SPEC 6、ADR 7、IDEA 4、INC 1、VER 4）**、扫描 32 个 Markdown 文件；重写后的治理回归 `test/spec-governance.test.ts` **42 条通过**；`pnpm typecheck` 退出 0（墙钟 1.93s）；全量 `pnpm test` 退出 0，**38 个测试文件、391 条通过、2 条既有跳过（共 393 条）**，Vitest 报告耗时 7.21s（墙钟 7.52s）；`node scripts/batch-probe.mjs --out <临时文件>` 退出 0 且不再写 `docs/`。详细命令、耗时、首次索引失败与修复、未覆盖边界见 [VER-0002：规格模型迁移、文档合并与回归基线](spec/issues/verifications/VER-0002-spec-model-migration-and-regression.md)。旧版治理交付（38 个测试文件、404 条通过、2 条跳过，其中旧治理回归 55 条通过）与历史阶段验收数字是历史证据，分别见 [VER-0001](spec/issues/verifications/VER-0001-spec-anchored-governance-baseline.md)、[VER-0003](spec/issues/verifications/VER-0003-historical-phase-acceptance-and-gaps.md) 与 [VER-0004](spec/issues/verifications/VER-0004-batch-probe-historical-evidence.md)，不代表本次执行结果；本次未改运行时源码，治理测试通过也不等于产品端到端验收。

@@ -9,24 +9,25 @@ evolution engine**, **life & work tools (schedules, GTD todos, vaults, web, MCP)
 **proactive morning/evening briefings**, and native **macOS Desktop (`.app`)** &
 **Android (`.apk`)** clients.
 
-> Primary documentation is maintained in Simplified Chinese: see **[README.md](README.md)**, **[docs/ROADMAP.md](docs/ROADMAP.md)**, and **[docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md)**.
+> Primary documentation is maintained in Simplified Chinese: see **[README.md](README.md)** and the **[engineering context guide](spec/README.md)**. The former `docs/` long-form documents have been merged into `spec/` and removed.
 
 ## Engineering Governance & Specifications
 
 PocketAgent uses **Spec-Anchored** engineering governance: code and versioned, in-repository engineering records form a shared blackboard that outlives chats, agent handoffs and model context compaction.
 
 - **[AGENTS.md](AGENTS.md)** is the project constitution: safety and privacy, constraints enforced in code, consistency and responsiveness, minimal dependencies, honest evidence, and explicit records.
-- **[spec/README.md](spec/README.md)** explains the single source of truth and workflow for IDEA / ADR / BUG / TEST records. Git-managed Markdown is authoritative; **[spec/INDEX.md](spec/INDEX.md)** is only a deterministic derived view and must not be edited by hand.
-- **[spec/architecture/BLUEPRINT.md](spec/architecture/BLUEPRINT.md)** maps the current architecture, responsibility boundaries, invariants, verification matrix and recovery limits.
-- **[ADR-0001](spec/issues/adr/ADR-0001-adopt-spec-anchored-governance.md)** records the accepted governance decision; **[TEST-0001](spec/issues/test/TEST-0001-verify-spec-anchored-governance.md)** records the verification plan and actual evidence. Static checks validate structure, status, relationships, local links and index freshness; they do not prove semantic correctness or replace real runtime and manual review.
+- **[spec/README.md](spec/README.md)** explains the single source of truth and workflow for SPEC / ADR / IDEA / INC / VER records. Git-managed Markdown is authoritative; **[spec/INDEX.md](spec/INDEX.md)** is only a deterministic derived view and must not be edited by hand.
+- **[spec/architecture/overview.md](spec/architecture/overview.md)** maps the current architecture, responsibility boundaries, invariants, known gaps, verification matrix and recovery limits.
+- **[ADR-0002](spec/decisions/ADR-0002-align-spec-governance-with-interactive-studio.md)** records the accepted migration to the five-type model and supersedes **[ADR-0001](spec/decisions/ADR-0001-adopt-spec-anchored-governance.md)** (historical); **[VER-0002](spec/issues/verifications/VER-0002-spec-model-migration-and-regression.md)** records the actual verification for this migration, while **[VER-0001](spec/issues/verifications/VER-0001-spec-anchored-governance-baseline.md)** preserves the earlier governance run as history. Static checks validate structure, status, references, local links and index freshness; they do not prove semantic correctness or replace real runtime and manual review.
 
 ```bash
 pnpm spec:index                  # validate, then deterministically rebuild spec/INDEX.md
-pnpm spec:check                  # read-only validation of records, links and index freshness
+pnpm spec:check                  # read-only validation of records, references, links and index freshness
+pnpm exec vitest run test/spec-governance.test.ts  # validator self-regression on temp-dir fixtures
 git diff --check                 # whitespace and conflict-marker check
 ```
 
-**Observed for this governance delivery on 2026-12-27** (macOS arm64, Node.js v22.19.0, pnpm 12.26.0, base commit `9fb1289`): `pnpm typecheck` exited 0 in 2.10s wall time; `pnpm test` exited 0 with **38 test files passed, 404 tests passed and 2 skipped (406 total)**, Vitest duration 13.35s (13.73s wall time). The new governance suite `test/spec-governance.test.ts` passed all 55 tests. See **[TEST-0001](spec/issues/test/TEST-0001-verify-spec-anchored-governance.md)** for exact commands, timings, retries and out-of-scope boundaries. Earlier counts in historical documents are historical; the runtime was not changed by this governance delivery, and these offline checks are not product or real-device acceptance.
+**Observed for this spec-model migration on 2026-12-27** (macOS 27.3.1 arm64, Node.js v22.19.0, pnpm 12.26.0, base commit `b7d102c`): `pnpm spec:index` and `pnpm spec:check` exited 0 with **22 records (SPEC 6, ADR 7, IDEA 4, INC 1, VER 4)** across 32 Markdown files; the rewritten governance suite `test/spec-governance.test.ts` passed **42/42**; `pnpm typecheck` exited 0 (1.93s wall time); `pnpm test` exited 0 with **38 test files passed, 391 tests passed and 2 skipped (393 total)**, Vitest duration 7.21s (7.52s wall time); `node scripts/batch-probe.mjs --out <temp-file>` exited 0 without writing `docs/`. See **[VER-0002](spec/issues/verifications/VER-0002-spec-model-migration-and-regression.md)** for exact commands, timings, the one initial index failure and fix, and out-of-scope boundaries. The earlier governance delivery (38 files, 404 passed, 2 skipped, 55 legacy governance tests) and historical acceptance counts are historical evidence in **[VER-0001](spec/issues/verifications/VER-0001-spec-anchored-governance-baseline.md)**, **[VER-0003](spec/issues/verifications/VER-0003-historical-phase-acceptance-and-gaps.md)** and **[VER-0004](spec/issues/verifications/VER-0004-batch-probe-historical-evidence.md)**, not this run. The runtime was not changed by this migration, and these offline checks are not product or real-device acceptance.
 
 ## Architecture Overview
 
@@ -81,4 +82,4 @@ docker compose up -d --build
 - **Container limits:** started as root, the entrypoint recursively `chown`s the dedicated state directory to UID/GID 10001 and drops privileges via gosu. Never point it at `/`, system/home or shared directories; `..` and symlinks are not fully canonicalized, and SELinux, read-only or non-root volumes remain unverified. `restart: unless-stopped`, `init: true` and a 30-second grace period depend on a continuously running Docker daemon and do not guarantee uptime on desktop hosts or phones.
 - **Build limits:** the image fetches cloudflared `latest` by default without checksum/signature verification; pin `CLOUDFLARED_VERSION` and add verification for production. Registry access and platform-specific build/runtime behavior are unverified.
 
-See **[docs/P20-DEPLOYMENT.md](docs/P20-DEPLOYMENT.md)** (Simplified Chinese) for the full procedure, rollback semantics, backup/migration and limitations.
+See **[SPEC-0006: named tunnel, Docker deployment and cloud-node bridge](spec/specs/SPEC-0006-tunnel-docker-and-cloud-node.md)** (Simplified Chinese) for the full procedure, rollback semantics, backup/migration and limitations.

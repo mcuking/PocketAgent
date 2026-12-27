@@ -1,27 +1,54 @@
-# 工程记录索引
+# PocketAgent 工程记录索引
 
-本文件由 `pnpm spec:index` 生成，请勿手工编辑；使用 `pnpm spec:check` 校验漂移。
+> 本文件由 `node scripts/spec.mjs --write` 确定性生成，请勿手动编辑。运行 `pnpm spec:check` 校验记录、链接与本索引。
 
-入口：[规格站说明](README.md) · [系统架构蓝图](architecture/BLUEPRINT.md)
+共 22 条有效记录；`spec/_templates/` 下的空白模板不是记录，不参与编号、引用或本索引。日期为记录日期，不代表历史决定或测试发生日期。权威说明与生命周期见 [工程上下文指南](README.md)。
 
-当前记录：2 条（ADR 1 · IDEA 0 · BUG 0 · TEST 1）。
+## 现行规格
 
-### ADR — 架构决策 (1)
-
-| ID | 状态 | 标题 | 更新 | 关联 |
+| 编号 | 状态 | 日期 | 标题 | 摘要 |
 | --- | --- | --- | --- | --- |
-| [ADR-0001](issues/adr/ADR-0001-adopt-spec-anchored-governance.md) | accepted | Adopt spec-anchored engineering governance for PocketAgent | 2026-12-27 | [TEST-0001](issues/test/TEST-0001-verify-spec-anchored-governance.md) |
+| [SPEC-0001](specs/SPEC-0001-intake-routing-and-session-serial-execution.md) | `current` | 2026-12-27 | 准入、协调调度与同会话串行 | 当前已实现的准入闸、幂等与授权续接、常驻会话批处理、任务拆单、同会话串行与只读投机草稿边界。 |
+| [SPEC-0002](specs/SPEC-0002-worker-jobs-and-supervision.md) | `current` | 2026-12-27 | 隔离 Worker、全双工后台作业与模型化监督 | ReAct 执行、步数与输出预算、后台作业等待与归属、阶段视图、Watchdog 判官与硬阈值兜底。 |
+| [SPEC-0003](specs/SPEC-0003-context-memory-models-and-persistence.md) | `current` | 2026-12-27 | 上下文压缩、个人记忆、模型路由与持久化 | 按体积压缩、三层个人记忆与检索、模型分层与容灾、任务/会话原子快照及可选状态后端边界。 |
+| [SPEC-0004](specs/SPEC-0004-proactive-butler-and-external-integrations.md) | `current` | 2026-12-27 | 主动管家、外部信息源与推送 | 早晚简报、目标心跳、免打扰与冷却、ICS/RSS 有界拉取、四通道外推及设置写入与失败隔离边界。 |
+| [SPEC-0005](specs/SPEC-0005-clients-sync-and-tools.md) | `current` | 2026-12-27 | 多端接入、双轨同步与工具权限 | HTTP/SSE 与 /sync 双轨、远程审批、Web 与双端能力、工具权限沙箱、知识库/MCP/文档读取及分享上传。 |
+| [SPEC-0006](specs/SPEC-0006-tunnel-docker-and-cloud-node.md) | `current` | 2026-12-27 | 固定域名隧道、Docker 部署与端云节点 | Named/Quick 隧道与配置保存语义、Token 限制、容器入口与部署边界、Mac 出站节点协议及离线降级。 |
 
-### IDEA — 想法与探索 (0)
+<a id="adr"></a>
 
-暂无记录；新增时复制 `templates/idea.md`。
+## 架构决定（ADR）
 
-### BUG — 缺陷与修复 (0)
-
-暂无记录；新增时复制 `templates/bug.md`。
-
-### TEST — 验证与证据 (1)
-
-| ID | 状态 | 标题 | 更新 | 关联 |
+| 编号 | 状态 | 日期 | 标题 | 摘要 |
 | --- | --- | --- | --- | --- |
-| [TEST-0001](issues/test/TEST-0001-verify-spec-anchored-governance.md) | passed | Verify spec-anchored governance, deterministic checks, and repository baseline | 2026-12-27 | [ADR-0001](issues/adr/ADR-0001-adopt-spec-anchored-governance.md) |
+| [ADR-0001](decisions/ADR-0001-adopt-spec-anchored-governance.md) | `superseded` | 2026-12-27 | 采用规格锚定的轻量工程治理（旧版四类记录） | 建立旧版四类记录与严格校验器；后被 ADR-0002 取代，原文保留供追溯。 |
+| [ADR-0002](decisions/ADR-0002-align-spec-governance-with-interactive-studio.md) | `accepted` | 2026-12-27 | 对齐 Interactive Studio 的五类记录与校验模型 | 采用 SPEC/ADR/IDEA/INC/VER 五类记录、_templates 与零依赖校验器，将旧 ADR/TEST 迁移并把 docs 内容并入 spec。 |
+| [ADR-0003](decisions/ADR-0003-programmatic-guardrails-for-intake-and-execution.md) | `accepted` | 2026-12-27 | 用程序护栏约束准入、幂等、串行与投机边界 | 准入强度、幂等与同会话串行由程序强制，模型只做语义判断；只读投机目前靠规则约定与草稿隔离而非工具白名单强制，且不自动猜测 replyTo。 |
+| [ADR-0004](decisions/ADR-0004-full-duplex-jobs-with-model-watchdog-and-hard-thresholds.md) | `accepted` | 2026-12-27 | 全双工后台作业配模型判官与硬阈值兜底 | 长命令后台化并异步回注；Watchdog 只在有界取证下给出 continue/steer/abort，硬超时不交给模型。 |
+| [ADR-0005](decisions/ADR-0005-local-first-state-backends-without-distributed-locks.md) | `accepted` | 2026-12-27 | 本地优先状态后端接口，不承诺分布式锁或事务 | 以原子文件为默认、可选 HTTP 状态后端承载任务快照；不提供跨进程锁、分布式事务或历史/记忆远端迁移。 |
+| [ADR-0006](decisions/ADR-0006-cloud-node-proxies-local-capabilities-without-cloud-execution.md) | `accepted` | 2026-12-27 | 云端只代理本机能力，由本地节点出站执行 | macOS 原生工具只在本地权限与沙箱内执行，云端仅保留代理；离线立即失败不排队，不保证跨重启恰好一次。 |
+| [ADR-0007](decisions/ADR-0007-bounded-outbound-integrations-with-preflight-only-safety.md) | `accepted` | 2026-12-27 | 外部订阅与推送有界降级，出站安全只做预检 | 单源/单通道失败隔离、请求响应有界、回执只证流程推进；网络预检不宣传为完整 SSRF 隔离。 |
+
+## Idea 与可行性推演
+
+| 编号 | 状态 | 日期 | 标题 | 摘要 |
+| --- | --- | --- | --- | --- |
+| [IDEA-0001](issues/ideas/IDEA-0001-state-backend-daemon-and-remote-memory-history.md) | `inbox` | 2026-12-27 | 端侧 daemon 与历史/记忆迁入远端状态后端 | 评估把状态后端扩展为端侧常驻与历史/记忆远端化的收益、成本与信任边界；当前仅 inbox，未推进。 |
+| [IDEA-0002](issues/ideas/IDEA-0002-real-environment-acceptance-p20-p21.md) | `inbox` | 2026-12-27 | P20/P21 真实云主机、隧道与家用 Mac 原生验收 | 用真实 Docker 构建、Cloudflare Named Tunnel、跨公网 Mac 节点与 osascript 验证离线/回环测试覆盖不到的部署与原生路径。 |
+| [IDEA-0003](issues/ideas/IDEA-0003-real-third-party-delivery-and-outbound-safety.md) | `inbox` | 2026-12-27 | 真实订阅源、第三方推送送达与出站安全边界验证 | 验证真实 ICS/RSS、Bark/飞书/企微/Telegram 收件端、真实 embedding 供应商与 DNS rebinding/代理环境；现有证据仅注入或回环。 |
+| [IDEA-0004](issues/ideas/IDEA-0004-android-real-device-and-p22-remaining-branches.md) | `inbox` | 2026-12-27 | Android 真机与 P22 其余分享、缓存分支验收 | 当前只有模拟器与四视口浏览器回归；真机 Gradle 构建、完整分享分支、缓存失效与真实坐标点按仍未验证。 |
+
+## Incident 与根因闭环
+
+| 编号 | 状态 | 日期 | 标题 | 摘要 |
+| --- | --- | --- | --- | --- |
+| [INC-0001](issues/incidents/INC-0001-same-session-overlap-after-ingest-bypassed-run-task.md) | `resolved` | 2026-12-27 | ingest 绕过队列导致同会话任务重叠执行 | 历史批处理探针发现同会话三任务并行覆盖历史，根因是串行闸只在 pump 而 ingest 直调 runTask；已收敛到唯一入口并有时间线回归，本轮迁移复跑通过但仍保留 resolved 而非 closed。 |
+
+## Verification 与测试证据
+
+| 编号 | 状态 | 日期 | 标题 | 摘要 |
+| --- | --- | --- | --- | --- |
+| [VER-0001](issues/verifications/VER-0001-spec-anchored-governance-baseline.md) | `passed` | 2026-12-27 | 旧版规格锚定治理落地与仓库基线（历史） | 2026-12-27 历史执行旧四类记录体系的治理回归、类型检查与全量测试；该体系已由 ADR-0002 迁移，数字仅属当时。 |
+| [VER-0002](issues/verifications/VER-0002-spec-model-migration-and-regression.md) | `passed` | 2026-12-27 | 规格模型迁移、文档合并与回归基线 | 记录五类记录迁移与 docs 合并删除后的校验器、本地链接、类型检查与全量测试实跑结果及未覆盖边界。 |
+| [VER-0003](issues/verifications/VER-0003-historical-phase-acceptance-and-gaps.md) | `inconclusive` | 2026-12-27 | P0–P23 历史阶段验收与未验收边界汇总 | 合并自已删除的 ROADMAP 等历史文档：离线与模拟器范围有实测记录，真实云、真机、第三方送达与安全边界未验收，整体证据不能当作本轮结果。 |
+| [VER-0004](issues/verifications/VER-0004-batch-probe-historical-evidence.md) | `passed` | 2026-12-27 | 批处理与同会话串行探针实测（历史证据） | 迁移 BATCH 历史实测：假模型下单会话零重叠、6 会话并发峰值 3/3、60 条突发零丢弃及 llm 批处理分摊曲线；非本轮执行。 |

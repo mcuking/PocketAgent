@@ -1,16 +1,18 @@
 ---
 id: ADR-0001
 type: adr
-title: "Adopt spec-anchored engineering governance for PocketAgent"
-status: accepted
-created: 2026-12-27
-updated: 2026-12-27
-related: [TEST-0001]
-supersedes: []
-superseded_by: null
+title: 采用规格锚定的轻量工程治理（旧版四类记录）
+status: superseded
+date: 2026-12-27
+summary: 建立旧版四类记录与严格校验器；后被 ADR-0002 取代，原文保留供追溯。
+related: [ADR-0002, VER-0001]
+supersededBy: [ADR-0002]
 ---
 
-# ADR-0001: 采用规格锚定的轻量工程治理
+# ADR-0001：采用规格锚定的轻量工程治理
+
+> **历史记录（已被取代）**：本决定建立的旧版四类记录（IDEA / ADR / BUG / TEST）与严格校验器已由 [ADR-0002](ADR-0002-align-spec-governance-with-interactive-studio.md) 取代；状态改为 `superseded`，原文保留供追溯。下文只把失效路径更新为当前命名（旧 `TEST-0001` 迁移为 [VER-0001](../issues/verifications/VER-0001-spec-anchored-governance-baseline.md)，旧蓝图迁移为[架构蓝图](../architecture/overview.md)），历史验证仅作当时证据，不代表现行校验器。
+
 
 ## 背景与问题
 
@@ -29,8 +31,8 @@ PocketAgent 是一个单体代码库中持续演进的多人/多 Agent 协作项
 
 为 PocketAgent 建立一套 **轻量、Git 原生、规格锚定** 的工程治理基线，让代码与伴生文档组成所有参与者和编码 Agent 共享的公共黑板：
 
-- 将根 [`AGENTS.md`](../../../AGENTS.md) 从仅有的提交推送说明升级为精炼的项目宪法，完整保留原提交信息与推送纪律，并写入工程红线、规格锚定工作契约、权威关系、记录状态机与完成定义。
-- 在 `spec/` 下建立[系统架构蓝图](../../architecture/BLUEPRINT.md)、四类单文件记录（Idea、ADR、Bug、Test）及对应模板。每条记录有稳定的四位编号、受控 front matter、状态、关联与必需的正文栏目；只登记真实需要承载的知识，不为凑齐类型创建空洞记录。
+- 将根 [`AGENTS.md`](../../AGENTS.md) 从仅有的提交推送说明升级为精炼的项目宪法，完整保留原提交信息与推送纪律，并写入工程红线、规格锚定工作契约、权威关系、记录状态机与完成定义。
+- 在 `spec/` 下建立[系统架构蓝图](../architecture/overview.md)、四类单文件记录（Idea、ADR、Bug、Test）及对应模板。每条记录有稳定的四位编号、受控 front matter、状态、关联与必需的正文栏目；只登记真实需要承载的知识，不为凑齐类型创建空洞记录。
 - 以零第三方依赖的 Node ESM 脚本 `scripts/spec.mjs` 承担确定性索引生成与只读一致性校验，通过 `pnpm spec:index` / `pnpm spec:check` 调用；用 Vitest 黑盒回归覆盖正反例与隔离性。
 - 把校验接入常规开发与完成定义：记录、索引、相关证据必须在交付中与实现同步回写；静态门禁只能证明结构/链接/状态一致，不能代替内容审查、根因分析、真实测试或部署验收。
 - 本次只建立治理机制、文档与校验测试，**不修改 PocketAgent 运行时、不增加生产或开发依赖、不引入站点、数据库、常驻服务或强制调度器**。Git 中的明文 Markdown 与脚本是唯一真源，`spec/INDEX.md` 是只读派生视图。
@@ -71,12 +73,12 @@ PocketAgent 是一个单体代码库中持续演进的多人/多 Agent 协作项
 
 ## 验证与回访
 
-本决策的落地证据由关联的 [TEST-0001](../test/TEST-0001-verify-spec-anchored-governance.md) 承载。2026-12-27 先写验收计划，随后在同一主机、基线与工作树实际执行并回写：`node --check scripts/spec.mjs`、`pnpm spec:index`、`pnpm spec:check` 均退出 0，索引报告 2 条记录（ADR 1、TEST 1）；治理回归回写前 **55/55 通过**（12.30s），最终文件复跑仍 **55/55 通过**（13.05s）；`pnpm typecheck` 退出 0（墙钟 2.10s）；全量 `pnpm test` 退出 0，**38 个测试文件、404 条通过、2 条既有 skip（共 406 条）**，Vitest 耗时 13.35s；`git diff --check` 与暂存后 `git diff --cached --check` 退出 0，白名单仅含治理文档、脚本、测试与两个 package 入口。实现、偏差、未覆盖边界和最终复核均记录在 TEST-0001。基于这些真实证据，本 ADR 从提议态更新为 `accepted`；它只批准治理机制落地，不将静态校验冒充为产品、运行时或真实外网验收。
+本决策的落地证据由关联的 [VER-0001](../issues/verifications/VER-0001-spec-anchored-governance-baseline.md) 承载。2026-12-27 先写验收计划，随后在同一主机、基线与工作树实际执行并回写：`node --check scripts/spec.mjs`、`pnpm spec:index`、`pnpm spec:check` 均退出 0，索引报告 2 条记录（ADR 1、TEST 1）；治理回归回写前 **55/55 通过**（12.30s），最终文件复跑仍 **55/55 通过**（13.05s）；`pnpm typecheck` 退出 0（墙钟 2.10s）；全量 `pnpm test` 退出 0，**38 个测试文件、404 条通过、2 条既有 skip（共 406 条）**，Vitest 耗时 13.35s；`git diff --check` 与暂存后 `git diff --cached --check` 退出 0，白名单仅含治理文档、脚本、测试与两个 package 入口。实现、偏差、未覆盖边界和最终复核均记录在 VER-0001。基于这些真实证据，本 ADR 从提议态更新为 `accepted`；它只批准治理机制落地，不将静态校验冒充为产品、运行时或真实外网验收。
 
 回访触发条件：记录数量或维护成本显著上升；反复出现工具无法表达的合法边界；需要跨仓库远程协作、权限分级或自动派生站点；或连续出现文档与代码漂移而现有门禁未能发现。回访应基于实际使用证据，而不是仅因“更多工具看起来更专业”。
 
 ## 替代与关联
 
-- 本 ADR 是新体系的第一条决策，`supersedes: []`，没有前驱，也没有继任者。
-- 与 [TEST-0001](../test/TEST-0001-verify-spec-anchored-governance.md) 双向关联，它是本决策当前唯一直接执行证据；后续补充验证可另建 TEST 并在此处或新 ADR 中追溯。
-- 蓝图 [`spec/architecture/BLUEPRINT.md`](../../architecture/BLUEPRINT.md) 负责描述当前系统结构；它不因本 ADR 被改写为对运行时行为的验证承诺。
+- 本 ADR 是新体系的第一条决策，`supersedes: []`，没有前驱；当时没有继任者，2026-12-27 迁移交付中由 [ADR-0002](ADR-0002-align-spec-governance-with-interactive-studio.md) 取代（`supersededBy: [ADR-0002]`）。
+- 与 [VER-0001](../issues/verifications/VER-0001-spec-anchored-governance-baseline.md) 双向关联，它是本决策当时的直接执行证据；历史记录中的“TEST”是旧类型名，迁移后为 VER。后续补充验证见 [VER-0002](../issues/verifications/VER-0002-spec-model-migration-and-regression.md)。
+- 蓝图 [`spec/architecture/overview.md`](../architecture/overview.md) 负责描述当前系统结构；它不因本 ADR 被改写为对运行时行为的验证承诺。

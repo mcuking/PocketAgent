@@ -21,8 +21,8 @@
     "build:web": "cd apps/web && npm install --no-audit --no-fund && npm run build",
     "typecheck": "tsc --noEmit -p tsconfig.json && (cd apps/web && npx tsc --noEmit || exit 1)",
     "test": "vitest run",
-    "spec:index": "node scripts/spec.mjs index",
-    "spec:check": "node scripts/spec.mjs check",
+    "spec:index": "node scripts/spec.mjs --write",
+    "spec:check": "node scripts/spec.mjs --check",
     "test:mobile-share": "node scripts/mobile-share-browser.mjs"
   },
   "engines": {

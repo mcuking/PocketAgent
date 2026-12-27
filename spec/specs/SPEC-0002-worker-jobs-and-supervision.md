@@ -1,0 +1,295 @@
+---
+id: SPEC-0002
+type: spec
+title: 隔离 Worker、全双工后台作业与模型化监督
+status: current
+date: 2026-12-27
+summary: ReAct 执行、步数与输出预算、后台作业等待与归属、阶段视图、Watchdog 判官与硬阈值兜底。
+related: [ADR-0003, ADR-0004, VER-0003]
+---
+
+# 隔离 Worker、全双工后台作业与模型化监督
+
+本文是 PocketAgent 中**Worker 执行、后台作业、阶段视图与 Watchdog 监督**的当前行为契约：它描述源码中已经存在、并有测试或历史证据锚定的行为；源码、可运行测试与实跑结果才是可执行证据。系统模块关系见[架构蓝图](../architecture/overview.md)，长期取舍见 [ADR-0004](../decisions/ADR-0004-full-duplex-jobs-with-model-watchdog-and-hard-thresholds.md)，调度侧准入/串行/投机见 [SPEC-0001](SPEC-0001-intake-routing-and-session-serial-execution.md)，工具权限与沙箱见 [SPEC-0005](SPEC-0005-clients-sync-and-tools.md)。迁移前 `docs/IMPLEMENTATION.md` 第二、六章、`docs/ROADMAP.md` P7 与附录 A/B/C 的正文已并入本文件与 ADR-0004；凡旧文档与当前源码不一致处，以当前源码为准，并在文末“源码核对边界”列出。
+
+## 范围与目标用户结果
+
+目标用户与场景：
+
+- **派发长任务的用户**：一次任务里需要跑构建、测试、抓取或等待；期望会话不被三分钟的命令按住，期间还能继续读文件、补充说明或回复“已开始”，命令结束后结果自动回注并收尾。
+- **同时跟进多个任务的用户**：并行任务各自的命令结束只能唤醒自己的执行者，不能把别人的任务叫醒后误判“命令没结束”；任务收尾时仍未读完的作业结果也不能失踪。
+- **需要知道“现在在等谁”的用户**：`/tasks` 不只有 `done/running`，还要区分叫停、失败、排队、主体已完成但后台命令仍在收尾、在跑、可续待命与隐藏子任务；`/cancel`、`/steer` 的序号与面板一致。
+- **无人值守时的操作者**：任务长时间没有**实质进展**时，由一个只做取证的模型判官决定 `continue`/`steer`/`abort`；硬阈值兜底，判官不可用或输出不可解析时不误杀任务；纠偏要抢在下一步决策前生效。
+- **调度层自己动手的场景**：Router 的 `run_shell` 也只能“看一眼”——拒绝明确长时间等待、预算 30 秒、同样过权限闸门、同样作为后台作业不阻塞调度轮。
+
+非目标与前置条件：
+
+- **Worker 隔离是进程内执行单元隔离，不是操作系统或安全沙箱**：每个 Worker 是一次 `ReActWorker.run()` 调用，每次运行有独立的消息数组与 `AbortController`；`registry`、`permissions`、`toolContext` 由 Router 注入并由多个任务共享（`PermissionManager` 的会话级 `always` 在共享实例内生效，不是每任务独立授权域）。工具权限、危险命令筛选、文件沙箱与审计归 [SPEC-0005](SPEC-0005-clients-sync-and-tools.md)。`JobManager` 子进程以当前用户权限运行 `/bin/bash`，不是受限 shell。
+- **作业是内存态**：`JobManager` 的作业、输出、等待者、`orphanJobs`、`traces` 均不落盘；进程重启后不恢复、不补投，运行中的子进程是否存活取决于操作系统与父进程退出行为，不在本规格保证内。任务/会话持久化见 [SPEC-0003](SPEC-0003-context-memory-models-and-persistence.md)。
+- **不提供强杀/抢占**：中止是协作式的（`AbortSignal` 在步与步之间检查）；`SIGKILL` 只发给 `spawn` 的直接子进程，不保证其后代进程被清理；也不保证崩溃后临时资源全部回收。
+- **模型判官需要模型**：判官的判决质量、延迟与成本未在本规格中验收；本规格保证的是判官可见材料、可用工具、结论解析、限频限量与失败降级路径。
+- CLI 与 `serve` 各创建 3 个 `ReActWorker`（`w1`–`w3`），共享同一个 `JobManager`；`serve` 的 Worker 池与 `maxActiveThreads` 等构造见 [SPEC-0001](SPEC-0001-intake-routing-and-session-serial-execution.md) 与 [SPEC-0005](SPEC-0005-clients-sync-and-tools.md)。
+
+| 模块 | 当前职责 | 源码锚点 |
+| --- | --- | --- |
+| Worker 执行单元 | 有工具时走 `runAgent`，无工具时退化纯文本；写 `WorkingMemory` | [`src/worker.ts`](../../src/worker.ts) |
+| ReAct 循环 | 步数/迭代上限、工具调用、权限检查、输出截断、重复调用拦截、等待自身作业、收尾 | [`src/agent.ts`](../../src/agent.ts) |
+| 后台作业 | `start`/`stop`/超时/输出累计/等待者匹配/结束订阅 | [`src/jobs.ts`](../../src/jobs.ts) |
+| 阶段视图 | `deriveStage()` 从任务与作业事实现场推导“在等谁”；收尾期常量 | [`src/stage.ts`](../../src/stage.ts) |
+| 进展留痕 | `TaskTrace` 区分 `lastAt` 与 `lastProgressAt`，判重复动作 | [`src/trace.ts`](../../src/trace.ts) |
+| 立即纠偏 | `GuidanceQueue` 与 `GUIDANCE_HEADER` | [`src/guidance.ts`](../../src/guidance.ts) |
+| 巡检与判官 | 阈值/模型形态、限频限量、判决解析、取证执行 | [`src/watchdog.ts`](../../src/watchdog.ts)、[`src/watchdog-judge.ts`](../../src/watchdog-judge.ts) |
+| 归属与收尾期接管 | `handOffJobs`、`orphanJobs`、`reapBackground`、`guideTask`/`steerTask` | [`src/router.ts`](../../src/router.ts) |
+| Router 自用工具 | 拒绝长时间等待、30 秒预算、权限闸门、后台作业 | [`src/router-session.ts`](../../src/router-session.ts) |
+
+## 可观察行为契约
+
+### 1. Worker 与 ReAct 循环
+
+#### 1.1 一次运行的输入与输出
+
+`ReActWorker.run(task, llm, memory, opts)` 分两条路：
+
+- 传入 `registry`、`permissions`、`toolContext` 三者时走完整 `runAgent(task.goal, { llm, registry, permissions, toolContext: { ...toolContext, threadId: task.threadId, scope }, maxSteps: opts.maxSteps ?? 12 }, runOpts)`；`runOpts` 透传 `onDelta`、`onReasoningDelta`、`onToolEvent`、`history`、`notes`、`signal`、`jobs`、`guidance`、`ownerId`。
+- 三者不齐时退化为纯文本：系统提示 `PLAIN_PROMPT`、可选 history、user 目标；有 `llm.stream` 就流式，否则 `llm.complete`。这条路径不调用任何工具，也不注册作业工具。
+- 两条路结束后都写 `memory.set(task.threadId, "lastGoal", task.goal)` 与 `lastAnswer`。`WorkingMemory` 的会话收敛清理见 [SPEC-0001](SPEC-0001-intake-routing-and-session-serial-execution.md)。
+
+`runAgent` 组装的消息顺序：系统提示 `BASE_PROMPT`（说明工具方式、被拒绝不要重试、中文简洁、`run_shell` 是后台作业）；若有 `notes` 追加一条 `已知上下文：...` 系统消息；随后是 `history` 与 `user` 角色的任务目标。`onDelta` 缺省为空函数，`onToolEvent` 缺省为空函数；`ToolEvent` 的 `phase` 为 `request`、`allowed`、`denied`、`done`、`error`，`tool` 与 `summary` 供 CLI/前端呈现，`output` 在 denied/done/error 时给出理由或输出。
+
+若 LLM 既没有 `streamChat` 也没有 `chat`（都不支持工具调用），`runAgent` 直接退化为纯文本：有 `stream` 用 `stream(messages, onDelta)`，否则 `complete(messages)`；它不会进入下面的循环，也不会伪造工具执行。模型调用若支持 `streamChat` 则优先流式（带 `tools`、`signal`、`onReasoningDelta`、`onDelta`），否则用 `chat`。任务期间模型说出的中间文本（带工具调用的 assistant 内容、以及让出前台等作业时说的话）收集在 `interim`，最终由 `settle(final)` 用空行连接返回；只有工具调用、没有文本的轮次不产生 interim。
+
+#### 1.2 循环、步数与三道刹车
+
+循环条件是 `while (steps < maxSteps && iterations < maxSteps * 3 + 6)`；每轮 `iterations++` 后先 `ensureAlive()`，再 `guidance.drain()`（见第 5 节），然后调用模型。
+
+**无工具调用分支**（模型给出最终文本或“我要先等结果”）：
+
+- 若启用了 `jobs`，且手上已有已结束未消费的结果（`settled`）或自己的作业仍在跑（`hasRunningMine()`）：把本轮文本收进 `interim` 并写入 assistant 消息；若没有已结束结果，则 `await jobs.waitNext(opts.jobWaitMs ?? 10min, job => myJobs.has(job.id))` 只等自己的作业；随后 `drainSettled()` 注入结果；注入数大于 0 就 `continue` 回到模型；否则（等到上限仍无结果）返回 `settle("<本轮文本>\n\n（后台作业仍在运行：<仍在跑的 job id，或“无”>）")`，作业继续在后台跑。
+- 否则直接 `return settle(response.content)`。
+
+**有工具调用分支**：把 assistant 消息（`content` + `tool_calls`）压入历史；本轮文本若有则进 `interim`。`pollOnly` 为“启用了 jobs 且本轮所有工具调用都在 `JOB_MGMT_TOOLS`（`job_output`、`list_jobs`、`stop_job`）中”。逐个处理调用：
+
+1. `ensureAlive()`；
+2. 以 `工具名:原始 arguments 字符串` 为键在 `attempts` 里计数；`times > MAX_IDENTICAL_CALLS`（3）时**在权限检查与执行之前**拦下，写入一条 tool 消息：“同一次调用已经重复 3 次，已阻止再次执行。原样重试不会改变结果：换一种做法（改参数、缩小范围、分批），或者基于现有信息直接给出结论并说明卡在哪。”——即同名同参调用最多真执行 3 次，第 4 次起不再执行；
+3. 否则 `executeToolCall()`；执行前后对比 `jobs.list()` 的 id 集合，新出现的作业加入本次运行的 `myJobs`；
+4. 把返回文本作为 `role: "tool"` 消息压回历史。
+
+一轮工具调用处理完后，若 `pollOnly` 为假则 `steps++`；纯管理作业的轮次不消耗步数，只消耗 `iterations`（宽松上限 `maxSteps * 3 + 6`）。
+
+**循环退出后的收尾**（步数耗尽或迭代上限到达）：若启用了 `jobs` 且自己的作业仍在跑，先等最多 `Math.min(jobWaitMs ?? 10min, 120_000)`（即最多 2 分钟），循环里每次最多等 15 秒并 `drainSettled()`，到时后再 `drainSettled()` 一次把已有结果收进上下文；随后无论如何追加一条 user 消息“工具调用步数已达上限。请基于目前掌握的信息直接给出结论，不要再调用工具。”，并以 `toolChoice: "none"` 再调一次模型（`streamChat` 优先，否则 `chat`），返回 `settle(final.content)`。这是“到顶不是硬切断，而是让它把已知信息说出来”；若 2 分钟内作业尚未结束，收尾只基于已收进的结果与已知信息，不等待无限长。
+
+**三个上限/刹车的关系**：`maxSteps`（默认 12，来自 `config.maxToolSteps`，经 Router 的 `RunOptions.maxSteps` 传入）限制“真动手”的轮次；`iterations` 上限限制含等待/查作业在内的总模型调用轮次；`MAX_TOOL_OUTPUT = 8000` 限制单次非作业工具结果长度；`MAX_IDENTICAL_CALLS = 3` 限制同名同参重复。`ensureAlive()` 在每轮循环开始与每个工具调用之前检查 `signal.aborted`，命中即抛“任务已被中止（可能是长时间无进展，或你手动取消）”。它不在工具执行中途强制打断，也不在 `waitNext` 期间监听信号；协作式中止在下一个检查点生效。
+
+#### 1.3 工具执行与权限闸门
+
+`executeToolCall()` 的顺序：
+
+- `job_output`、`list_jobs`、`stop_job` 是运行循环内置的作业管理工具，直接走 `runJobTool()`，**不经过**注册表与 `PermissionManager`（它们只能读写本进程作业表，不能执行命令或改文件）。
+- 其他调用先在 `registry.get(name)` 查工具；未知工具返回“错误：没有名为 X 的工具”。参数不是合法 JSON 返回“错误：工具参数不是合法 JSON，请重新生成”。`summarize()` 失败时用 `工具名 + 参数前 80 字` 兜底。
+- 先 `emit({ phase: "request" })`，再 `await permissions.check({ tool, summary, args })`；`decision === "deny"` 时 `emit denied` 并返回“已被拒绝：<原因>。请不要重复调用，改用其他方式或直接说明。”，**不执行**工具。
+- `allow` 后 `emit allowed`。启用了 `jobs` 且工具名为 `run_shell` 时走 `startShellJob()`（后台作业）；否则 `await spec.run(args, toolContext)`，结果超过 `MAX_TOOL_OUTPUT = 8000` 截断并附“输出过长，已截断，共 N 字符”；空输出返回“（无输出）”。抛错时 `emit error` 并返回“工具执行失败：<message>”。
+
+**权限闸门在 Worker 与 Router 共用。** Worker 的每个非作业管理工具调用都过 `PermissionManager.check()`；Router 的本地工具（`router-session.ts::runLocalTool`）也先 `permissions.check()`，被拒时返回“已被拒绝：…不要重复调用…”，且 Router 的 `run_shell` 先 `check()` 再 `jobs.start()`；**不存在“Router 自己动手就绕过权限”的旁路**。默认策略、危险命令黑名单 `screenCommand()`、文件沙箱 `resolveInsideWorkspace()`、TTY/非 TTY 审批差异、`audit.jsonl` 记录等细节见 [SPEC-0005](SPEC-0005-clients-sync-and-tools.md)。CLI 下判官取证也传入并复用同一 `PermissionManager`（见第 5 节）。
+
+`startShellJob()` 的契约：`args.command` 为空返回“错误：command 不能为空”；`cwd` 为 `args.cwd`（缺省 `.`）经 `resolveInsideWorkspace(toolContext.workspace, ...)` 解析，越界抛错并作为工具失败回灌；`cap = toolContext.jobTimeoutMs ?? 10min`，`asked = Number(args.timeoutMs)`，`timeoutMs = Number.isFinite(asked) && asked > 0 ? Math.min(asked, cap) : cap`（模型可声明更短，但不能超过 `jobTimeoutMs`）；`jobs.start(command, { cwd, owner: ownerId ?? "worker", timeoutMs })`；返回文本以 `已启动（Started）：<job id>` 开头，附命令、`超时上限：Ns`（若请求被收敛会注明“你要求的 Ns 已按上限收敛”），并说明可以继续读文件/回复、结束后会有“后台作业结果”消息、可用 `job_output`/`stop_job`。
+
+没有启用 `jobs` 时（例如模型判官、或无作业依赖的调用方），`run_shell` 走 `src/tools.ts` 的同步实现：`exec(command, { cwd, timeout: commandTimeoutMs, maxBuffer: 4MiB, shell: "/bin/bash" })`；被超时杀死（`killed`）时抛“命令超时（Nms）已终止。不要原样重试：缩小范围、分批执行，或换一条更快的命令；也可以先给出目前掌握的部分结论。”；非零退出抛“命令退出码 N”并附截断到 2000 字的输出。这是“同步工具等人”的等待，不是后台作业预算。
+
+#### 1.4 作业管理工具的行为（`runJobTool`）
+
+- `list_jobs`：输出所有作业的 `id status command前80字`，每行一条；无作业时“当前没有后台作业”。`emit` 为 `allowed`→`done`。
+- `stop_job`：`jobs.stop(id)` 成功返回“已终止 <id>”，否则“没有在跑的作业 <id>”。
+- `job_output`：
+  - 找不到作业返回“没有找到作业 <id>”。
+  - 作业仍在跑时：`waitMs = Number(args.waitMs ?? 30_000)`；有限值夹到 `[0, 300_000]`，非有限值用默认 `30_000`；为 0 表示立刻返回。`waitMs > 0` 时 `await jobs.waitNext(waitMs, j => j.id === jobId)`，等待期间 `emit allowed`（摘要标注“等待中”）。等到结束就继续读输出；仍未结束则返回“作业 <id> 仍在运行（已等 Ns）。命令本身没出错，只是还没结束；不要反复轮询，稍后再读或用 stop_job 终止。”并以 `\n` 附 `job.output` 最后 1200 字（没有则“（暂无输出）”）。这段“命令没出错、只是还没结束”的文案是为了防止模型误判“命令挂了”另起一条。
+  - 读取输出：`offset = Math.max(0, Number(args.offset ?? 0))`；`limit = Math.max(1, Math.min(20_000, Number(args.limit ?? 4000)))`；`slice = output.slice(offset, offset + limit)`；若 `offset + limit < output.length` 附“还有 N 字，用 offset 继续读”；返回 `作业 <id> 状态=<status> 退出码=<code 或“运行中”>\n<slice 或“（无输出）”><续读提示>`。
+  - 因此默认一次读 4000 字、最多 20,000 字；一次调用等到终态/超时，而不是让模型逐轮轮询。`job_output` 按 id 读取进程内任意已知作业；归属限定只发生在 `runAgent` 的等待分支（`myJobs` 谓词），不在读取时校验。
+
+### 2. 后台作业管理器 `JobManager`
+
+`JobManager` 是 Router 与所有 Worker 共享的进程内作业表；它只做执行、状态与等待，不决定投递方式（投递归 Router/`runAgent`）。
+
+**启动。** `start(command, { cwd, owner?, threadId?, timeoutMs?, maxOutput?, onOutput? })` 立即返回 `JobInfo`，id 为 `job_<Date.now()>_<递增序号>`。用 `spawn(command, { cwd, shell: "/bin/bash", stdio: ["ignore", "pipe", "pipe"] })` 启动；`stdout`/`stderr` 的 chunk 以 UTF-8 写入 `output`（交错累计），普通输出累计到 `maxOutput`（默认 **20,000** 字符）后不再追加（`onOutput` 仍收到原始 chunk；超时/停止/启动失败的说明会继续追加到输出尾部）；`timeoutMs` 缺省 `DEFAULT_JOB_TIMEOUT_MS = 10min`；初始 `status: "running"`、`code: null`、`consumed: false`。
+
+**状态与终止。** 状态取 `running`、`done`、`failed`、`stopped`：
+
+| 事件 | 状态 | 输出/副作用 |
+| --- | --- | --- |
+| 子进程 `error` | `failed` | 追加“启动失败：<message>”，`code = null` |
+| 子进程 `close(code)` | `code === 0` 为 `done`，否则 `failed` | `code` 记录退出码；`endedAt` 记录结束时间 |
+| 超时定时器（`timeoutMs > 0`） | `failed`，`timedOut: true` | 追加“（超时 Nms，已终止）”，对子进程 `SIGKILL`；定时器 `unref()` 不拖住退出 |
+| `stop(id, reason = "已手动终止")` | `stopped` | 仅对 `running` 生效；追加“（<reason>）”，对子进程 `SIGKILL`；返回 true/false |
+
+`finish()` 只对 `running` 生效一次，避免 `close`/超时/`stop` 重复结算；结算时调用 `settle(record)`：先快照，再逐个通知 `onSettled` 监听器（每个 `try/catch`，订阅方异常不影响收尾），最后唤醒匹配的等待者。**只对直接子进程发 `SIGKILL`**；shell 之后派生的子孙进程不保证被终止，也没有进程组清理或优雅退出兜底。
+
+**等待。** `waitNext(timeoutMs?, match?)` 的语义是“等下一个**匹配**的作业结束”：
+
+- 如果没有在跑的作业（`runningCount === 0`），立即 `resolve(undefined)`；不会挂住。
+- 传入 `match` 时，`settle()` 只唤醒 `match(snapshot)` 为真的等待者，其余原样保留；`match` 缺省则匹配所有。
+- 到点只摘掉自己并 `resolve(undefined)`，不影响其他等待；定时器 `unref()`。
+- 这是“只等自己的作业”的基础：`runAgent` 传 `(job) => myJobs.has(job.id)`；`job_output` 传 `(j) => j.id === jobId`。历史事故中曾用全局等待表导致“别人的命令结束把我叫醒、醒来没有自己的结果就提前收尾”，修复与此契约的回归见 `test/jobs.test.ts` 与 [SPEC-0001](SPEC-0001-intake-routing-and-session-serial-execution.md) 的归属说明。
+
+**其他接口。** `list()`/`get(id)` 返回 `JobInfo` 快照（含输出；每次读取构造新对象）；`claim(id)` 置 `consumed = true`（表示结果已被发起方消费，避免重复汇报）；`runningCount` 统计 running；`prune(keep = 50)` 清理已结束作业、保留最近 50 条；`dispose()` 对仍在跑的作业 `SIGKILL` 并标 `stopped`、清定时器、清空作业表与等待者。**当前 `src/` 主路径未见 `prune()`、`writeJobLog()` 或 `dispose()` 的调用**：`dispose()` 在仓库内仅由测试显式调用，`prune()` 与 `writeJobLog()` 目前是未被调用的导出 API；生产入口退出时不会主动 `dispose()` 作业，未结束子进程的去留依赖进程/操作系统行为，不能写成“退出时自动清理”。`renderJobEvent(job, clip = 1200)` 生成注入会话的简讯：标题按状态/`timedOut` 区分“后台命令已完成 / 已终止 / 超时被终止（超过时间预算）/ 失败（退出码 N）”，附 `作业=<id> 目录=<cwd 的 basename>` 与正文（超过 `clip` 截断并注明“共 N 字，用 job_output 取全文”）。因此作业原始输出最多约 2 万字，注入模型的事件只带 1200 字，细节用 `job_output(offset/limit)` 分段取。
+
+### 3. 作业归属、等待与收尾期
+
+**`runAgent` 只消费自己的作业。** 进入循环前注册 `jobs.onSettled(job => { if (myJobs.has(job.id)) settled.push(job); })`，`finally` 注销；`myJobs` 只记本次运行内新启动的作业 id（每次工具执行前后对比 `jobs.list()` 的集合差）；`drainSettled()` 每次取出一条 `settled`，`jobs.claim(id)` 标已消费，并向 `messages` 注入 `user` 消息 `【后台作业结果】\n${renderJobEvent(job)}`。`settled` 与“仍在跑”两个状态都要看：作业可能在模型说最后一句话之前就结束，只判断“还有没有在跑”会丢掉已结束的结果；`drainSettled()` 返回注入条数，>0 时继续下一轮推理，否则按第 1.2 节返回“仍在运行”。
+
+**任务收尾后的作业交接（`handOffJobs`）。** 仅在 `Router` 的 `mode === "llm"` 时生效；`program` 形态直接返回，没有 orphan 接管与补投。在任务 `finally` 中，遍历 `jobs.list()`，对 `owner === task.id` 且 `!consumed` 的作业：
+
+- 仍在跑的：登记到 `orphanJobs`（`{ taskId, threadId: originThreadId ?? threadId, since: Date.now() }`）；`onSettled` 收到其结束事件时删除登记并 `deliverJobResult(job, taskId, threadId)` 补投。
+- 已经结束但没被消费的：汇总走 `deliverJobResults(done, taskId, replyThread)`。
+
+`deliverJobResults()` 先把这些作业 `claim()`（避免下一次交接重复投），用 `renderJobEvent` 拼正文，向常驻会话 `offer` 一条 `callback` 事件：“任务 `<id>` 收尾时仍有作业在跑，现已结束（共 N 个）：\n<正文>”，`meta` 带 `jobIds`/`taskId`。这样“任务标成 done、命令还在跑”的窗口里结果不会丢，用户也会在后续回调中看到结论。历史/回归锚点：`test/duplex.test.ts` 的“任务收尾了但命令还在跑：结果补投回来，不会凭空消失”。
+
+**收尾期上限 `BACKGROUND_GRACE_MS = 30min`。** `Router.reapBackground(capMs = 30min)` 在每次 `pump()` 开头被调用（调度本来就在动，不另造定时器）：遍历 `orphanJobs`，若 `now - since >= capMs`：作业仍在跑 → `jobs.stop(jobId, "收尾期后台命令超过时间上限")`（`stopped`，输出含该原因，`onSettled` 随后补投 callback）；作业已结束 → 只删除 orphan 记录（结束事件已由 `onSettled` 处理）。返回被终止的 job id 列表。`test/tasks.test.ts` 以 `reapBackground(0)` 断言“收尾”阶段后超期被掐掉并留下原因。注意：这不是独立的 30 分钟定时器；只有 `pump()` 被调用时才检查，长时间没有新提交/任务收尾的安静进程里，终止时机会晚于 30 分钟。
+
+**Router 自己的作业。** Router 的 `run_shell` 以 `owner: "router"`、`threadId: 当前批次 Thread ?? 工具上下文 threadId` 启动。其 `onSettled` 回调（`mode === "llm"` 且非 orphan）不进入 `orphanJobs`，而是直接 `offer` 一条 `callback` 事件（正文 `renderJobEvent(job)`，`meta.jobId`/`status`）给常驻会话，让它决定如何转述；因此 Router 自己起的命令也不会拖住调度轮。`program` 形态没有常驻会话，Router 的 `run_shell` 通常也不会被调用（`RouterSession` 才暴露该路径）。
+
+### 4. 阶段视图、`/tasks` 与序号
+
+`deriveStage(task, jobs)` 是**从已有事实现场推导的视图，不是新状态机**：不新增持久字段、不引入新赋值点，每次读取重算，所以不会与任务真实状态漂移。判据按固定优先级从上到下，第一行匹配即赢；`jobs` 由调用方按 `owner === task.id` 过滤（`Router.stages()` 与 `read_task` 都这样做）：
+
+| 顺序 | 条件 | `stage` | 显示标签 `label` | `waitingFor` | `needsPerson` |
+| --- | --- | --- | --- | --- | --- |
+| 1 | `task.stoppedByPerson === true` | `stopped` | 已停 | 你叫停了它 | false |
+| 2 | `task.status === "failed"` | `failed` | 失败 | 需要你看一眼失败原因 | true |
+| 3 | `task.status === "queued"` | `queued` | 排队 | 等一个空闲的执行者 | false |
+| 4 | 有运行中作业且 `task.status === "done"` | `background` | 收尾 | 主体已结束，后台命令 `<ids>` 还在跑 | false |
+| 5 | 有运行中作业（非 done，且未命中 1–3） | `working` | 在跑 | 后台命令 `<ids>` 还在跑 | false |
+| 6 | `task.status === "running"` | `working` | 在跑 | 执行者正在处理 | false |
+| 7 | `task.hidden === true` | `internal` | 内部 | 子任务的中间过程 | false |
+| 8 | 其他（结束且非隐藏、非失败/叫停） | `idle` | 待续 | 已结束，可以在这条会话里接着说 | false |
+
+`renderStageLine(index, task, jobs?)` 输出 `<index>. [<label>] <目标前48字> — <waitingFor>`。`read_task` 在返回中带 `stage: { stage, label, waitingFor }`（作业同样按 `owner === task.id` 过滤）。阶段用于 `/tasks`、`read_task` 与后续 UI；它不改写 `TaskStatus`（`queued`/`running`/`blocked`/`done`/`failed`/`interrupted`）。
+
+**`/tasks` 的序号只给正在跑的任务。** CLI 中：
+
+- 展示 `router.stages()` 中 `!task.hidden` 的条目；`runningIds = router.listTasks().filter(t => t.status === "running" && !t.hidden).map(t => t.id)`；在 `runningIds` 里的任务显示 `idx + 1`，其他（排队、失败、待续等）显示 `·`。因此面板上 1、2、3 与 `/cancel <序号>`、`/steer <序号>` 使用同一组候选。
+- `/cancel`：在 `status === "running" && !hidden` 的任务中按任务 id 或 1-based 序号匹配，缺省取第一个；调用 `router.abortTask(pick.id, "用户手动取消")`；成功“已取消 …”，否则“该任务已结束，无需取消”。
+- `/steer`：在同样列表中按 id 或序号匹配，缺省取最后一个；调用 `router.guideTask(pick.id, note)`；成功“已注入给 …（下一步生效）”，失败“该任务已结束，没赶上”。注意 `/steer` 只对正在跑的任务生效（列表不含排队任务，`guideTask` 也要求 `running`）；需要给排队任务排后续指令时使用常驻会话的 `steer_task`/`steerTask` 排队语义（见第 5 节）。
+- `/tasks` 的 `interrupted` 列表来自任务快照，与阶段无关，索引用于 `/retry`，见 [SPEC-0003](SPEC-0003-context-memory-models-and-persistence.md)。
+
+`abortTask(id, reason)` 的当前语义：若任务在跑（有 `AbortController`），置 `task.stoppedByPerson = true` 后 `controller.abort(reason)`；若任务在排队（无 controller），同样置 `stoppedByPerson`、标 `failed`、写原因、`emit`、`handOffJobs`、`maybeConvergeThread`、`pump()`；两者都没有返回 false。因此**无论 `/cancel` 还是 Watchdog/常驻会话/草稿丢弃触发的中止，都会带上 `stoppedByPerson`**：在跑任务收到 abort 后由 `runAgent` 抛错、`runTaskExclusive` 置 `failed`，但阶段视图按第 1 行优先显示“已停”，`findResumable()` 也不会自动续接（[SPEC-0001](SPEC-0001-intake-routing-and-session-serial-execution.md)）。
+
+### 5. 进展留痕、立即纠偏与 Watchdog
+
+#### 5.1 `TaskTrace`：多久没进展 ≠ 多久没动作
+
+`TaskTrace` 每个任务一份，由 Router 的 `traceFor(id)` 懒创建：
+
+- 条目字段：`at`、`kind`（`tool` / `job` / `note`）、`name`、`summary`（截到 200 字）、`output?`（截到 400 字）、`failed?`。最多保留 200 条，超出丢最早。
+- `push(entry)` 时用 `kind:name:summary` 生成 key，检查 push 之前最近 **8 条**是否出现过同 key；未出现才把 `newAt` 更新为本次 `at`。这区分了 `lastAt`（最后一条条目的时间）与 `lastProgressAt`（最后一次“新”动作的时间）：连续重试同一条失败命令不会推进 `lastProgressAt`。
+- `looksRepetitive(window = 6)`：取最近 `window` 条中的 `tool` 条目；若不足 3 条返回 false；否则把它们映射为 `name:summary`，去重数 `<= ceil(条数 / 2)` 即为“原地打转”的粗判。
+- 当前 Router 的写入点：`runTaskExclusive` 包装 `onToolEvent`，在 `done`/`error` 阶段把工具动作写成 `kind: "tool"`；`guideTask` 写入 `kind: "note"`、`name: "steer"`。`TraceKind` 的 `job` 是预留类型，当前源码未见写入点；作业的开始/结束通过工具事件与结果注入间接体现。
+- `renderTrace(trace, limit = 24)` 渲染最近条目，含失败标记、摘要与最多 200 字输出；空留痕返回“（这一轮还没有任何工具动作）”。
+
+#### 5.2 立即纠偏 `GuidanceQueue`
+
+`GuidanceQueue` 只有 `push(text)`（trim 后为空则丢弃）、`drain()`（取走全部并清空）、`pending`。`GUIDANCE_HEADER` 的固定文案为：“【中途指示（在你执行期间提出，不是新任务）】请据此调整做法；如果与已做的事冲突，以这里为准。”
+
+`runAgent` 在**每轮循环开始、调用模型之前** `guidance.drain()`，若非空则压入一条 `user` 消息 `${GUIDANCE_HEADER}\n${notes.join("\n")}`——不打断正在进行的模型调用或工具执行，但抢在下一次模型决策之前生效。`Router` 为每个在跑任务建一个 `GuidanceQueue` 存于 `guidance` Map（`runTaskExclusive` 中创建，`finally` 删除）。
+
+两种“追加要求”语义必须分清：
+
+| 方法 | 适用 | 行为 |
+| --- | --- | --- |
+| `guideTask(id, note)` | 任务正在跑、且已有 `guidance` 队列 | 把 note 压入立即指示队列；写一条 `kind: "note"` 的留痕；必要时 `memoryExtractor.scheduleSteer`；返回是否成功。不新建任务。任务已结束或不存在返回 false。 |
+| `steerTask(id, note)` | 任务 `running` 或 `queued` | 在同一 Thread 新建一个后续任务，目标为 `补充要求（在上一件事的基础上调整）：<note>`，继承原 `taskOpts`，`pump()`；返回是否成功。适合“又想到一件事”，但要等当前任务这一轮结束。 |
+
+调用关系：Watchdog 的 `steer` 判决 → `Router.guideTask()`（立即注入）；CLI `/steer` → `guideTask()`（只针对在跑列表）；常驻会话 `steer_task` → `deps.steer`，Router 注入为 `guideTask(id, note) || steerTask(id, note)`（在跑就立即注入，排队或未命中就排后续任务）；`steerTask` 不是丢弃需求——即使目标 `queued` 也能排。`guideTask` 只改下一步的上下文与留痕，不改变任务状态，也不保证模型一定服从。
+
+#### 5.3 Watchdog：阈值形态与模型形态
+
+`Watchdog` 有两种形态：不传 `judge` 时是纯阈值秒表；传了 `judge` 时阈值只决定“什么时候值得看一眼”，判决交给独立会话。构造默认值：`intervalMs = 5000`、`stuckMs = 60_000`、`abortMs = undefined`（未设则无硬中止）、`reviewCooldownMs = 120_000`、`maxReviews = 3`、`maxConcurrentReviews = 2`。CLI 的接线为：`intervalMs: 5000`、`stuckMs: 120_000`、`abortMs: 600_000`、`reviewCooldownMs: 120_000`、`maxReviews: 3`，`judge = createModelJudge({ llm: modelHub.forRole("fast"), registry: toolRegistry, permissions, toolContext: { ...toolContext, commandTimeoutMs: 20_000 } })`；`maxConcurrentReviews` 未显式覆盖，取默认 2。
+
+`start()` 用 `setInterval(() => tick(), intervalMs)`（`unref()`）；`stop()` 清定时器。`tick()` 遍历 `router.listTasks()`：
+
+1. 只处理 `status === "running"`；其他状态的任务清掉 `warned`/`reviews`/`reviewing` 记录（任务换了一轮或结束时重置）。
+2. `progressAt = Math.max(task.updatedAt, router.lastProgressAt(task.id))`；`idleMs = now - progressAt`。
+3. **硬阈值优先**：若 `abortMs !== undefined && idleMs > abortMs` → `router.abortTask(task.id, "卡住 Ns 无进展")`；成功则 `onAbort(task)` 并 `continue`（本 tick 不再请判官）。硬阈值不交给模型：判官连被调用都不会；即使判官之前一直说在推进，到点一律中止。`test/watchdog.test.ts` 用 `idleMs` 大于 `abortMs` 的夹具断言 `judgeCalls === 0`。
+4. 若 `idleMs <= stuckMs` → `continue`（只有严格超过 `stuckMs` 才触发）。
+5. 没有判官（阈值形态）：`remindOnce(task, idleMs)`——`warned` 集合去重，同一任务只提醒一次；有 `onStuck` 调它，否则 `console.warn` 诊断日志；**不修改任务状态**，不与 Router 的 Worker 记账冲突。
+6. 有判官：`maybeReview(task, idleMs, now)`。
+
+`maybeReview()` 的限频、限量、限并发与降级：
+
+- 若 `reviewing` 已含该任务 → 跳过（同时只审一次）。
+- 记录 `{ count, lastAt }`（缺省 `{ count: 0, lastAt: 0 }`）。若 `count >= maxReviews`：同一任务只处理一次（`warned` 去重）；有 `onReviewExhausted` 则调用 `onReviewExhausted(task, count, idleMs)` 并返回；没有则退回 `onStuck`（旧行为，不静默），再退回 `console.warn`。**`onReviewExhausted` 与 `onStuck` 必须分开**：审满次数仍是 `continue` 只说明任务在动、只是不再花钱复审，不该谎报“无进展”或诱导用户取消。CLI 的 `onReviewExhausted` 文案是“任务 <id> 已连续复核 N 次，判为仍在推进；不再重复巡检，有结果或真卡死会再提示（/tasks 可看状态）”，不含取消暗示；`test/watchdog.test.ts` 断言该分支只触发 `onReviewExhausted`、不触发 `onStuck`。
+- 若 `now - lastAt < reviewCooldownMs` → 跳过；若 `reviewing.size >= maxConcurrentReviews` → 跳过。
+- 通过后：加入 `reviewing`，写入 `{ count: count + 1, lastAt: now }`（**先计数再调用判官**；抛错也消耗一次复审名额），构造 `WatchdogReviewContext`：`task`、`idleMs`、`elapsedMs = now - task.createdAt`、`trace = router.getTrace(task.id)`、`jobs = router.jobs.list().filter(j => j.status === "running" && j.owner === task.id)`（只报该任务自己的在跑作业）、`repetitive = router.looksStuck(task.id)`。随后 `void judge(ctx).then(apply).catch(...)`，`finally` 中从 `reviewing` 删除。
+- **判官抛错**：不中止任务；调用 `remindOnce(task, idleMs)` 退回阈值提醒，再 `onVerdict(task, { verdict: "continue", reason: "监督者不可用：<message>" })`；不额外重试本次复审。
+- **判官返回不可解析结论**：由 `createModelJudge` 直接归一为 `{ verdict: "continue", reason: "监督者未给出可解析结论，按无异常处理" }`，不中止任务。因此“判官异常按 continue 处理”包含抛错与不可解析两条路径。
+
+`apply(task, verdict)`：先重查 `router.getTask(task.id)`，任务已结束或不再是 `running` 就忽略（判决出来时对空气下手无意义）；`abort` → `router.abortTask(task.id, verdict.reason)`，成功才 `onAbort` 与 `onVerdict`；`steer` 且带 `note` → `router.guideTask(task.id, verdict.note)`，并 `onVerdict`；其余（`continue`，或没有 note 的 `steer`）→ 仅 `onVerdict`。CLI 的 `onVerdict` 对 `continue` 直接返回不打扰，对 `steer`/`abort` 打印黄色提示（含判官理由与注入指示）；`onAbort` 打印红色中止提示；`onStuck` 打印阈值提醒（含可 `/cancel` 的旧文案，见文末边界）。
+
+#### 5.4 判官 `createModelJudge` 与 `parseVerdict`
+
+`createModelJudge({ llm, registry?, permissions?, toolContext?, maxSteps? })` 返回 `WatchdogJudge`：
+
+- **只给取证类工具**：把源 `registry`（缺省为空 `ToolRegistry`）过滤为 `read_file`、`list_dir`、`run_shell`，重新装进新的 `ToolRegistry`；没有 `write_file`、`edit_file` 及任何其他写工具。`run_shell` 是取证手段，但**不是只读沙箱**：它在判官路径里同步执行（`runAgent` 不传 `jobs`），仍经 `PermissionManager` 的 `screenCommand` 危险命令筛选与审批策略；`run_shell` 本身可以产生文件系统副作用。因此“只读取证”是工具集约定与权限闸门的组合，不是内核级只读隔离。
+- `permissions` 用传入的（CLI 传真实 `PermissionManager`）；未传时构造 `new PermissionManager({}, async () => "allow")` 的宽松兜底（缺省 ask 会由该回调放行，但危险命令仍被 `screenCommand` 拒绝），只适用于测试/自担风险的嵌入调用。
+- `toolContext` 缺省 `{ workspace: process.cwd(), commandTimeoutMs: 30_000 }`；CLI 传 `commandTimeoutMs: 20_000`（同步取证要立刻拿到结果，不在后台挂着等）。`maxSteps` 缺省 4（“监督者不该比被监督者还费钱”）。`runAgent` 的 `opts` 不传 `jobs`，所以判官的 `run_shell` 是同步的，不会产生后台作业。
+- 判官提示词 `JUDGE_PROMPT` 说明判断依据只能是事实（最近动作、产物、在跑作业），区分“在等慢构建 → continue / 重复失败或偏离 → steer 给具体纠正 / 没动作没作业产物没变 → abort”；要求只输出一行 JSON `{"verdict":"continue|steer|abort","reason":"...","note":"..."}`，`steer` 的 note 必须能直接执行（如“改用 rg 而不是 grep -r”）。`renderReviewContext(ctx, clip = 1600)` 把任务目标、会话/状态/已跑秒数、标签为“距上次动作”的秒数（数值来自 `idleMs`/`lastProgressAt`，见边界 11；含“最近动作高度重复”标记）、当前产出（截到 1600 字）、该任务在跑作业列表、最近动作留痕（`renderTrace` 默认最近 24 条）拼成“待判断的任务”上下文。
+- `parseVerdict(text)`：去掉 ```json / ``` 代码围栏，按 `/\{[\s\S]*?\}/g` 找出所有 JSON 片段，**从后往前**尝试解析；`verdict` 必须是 `continue`/`steer`/`abort` 之一，`reason` 不是字符串则用“（模型未给理由）”，`note` trim 后作为可选纠正；`steer` 缺少非空 `note` 直接跳过该片段（“steer 不给具体动作等于没纠”）。全部失败返回 `null`。回归锚点：`test/watchdog.test.ts` 的“判官输出解析”与“判官取证材料”。
+
+**硬阈值与判官的边界**：模型可以判断“这个慢是正常的”并给 `continue`，但不能豁免 `abortMs`；`abortMs` 到点先于判官执行。反过来，合法的长作业也可能因为“没有新动作”在 `abortMs` 被硬中止（默认 `abortMs` 600s 与 `jobTimeoutMs` 10min 同量级；`task.updatedAt` 不随后台作业心跳更新，`lastProgressAt` 只由新的留痕动作推进）——这是硬阈值的已知代价，不把它写成“只杀真卡死”。
+
+### 6. Router 自己动手的约束
+
+常驻会话的 `runLocalTool(name, args)` 对 `LOCAL_TOOL_NAMES` 中工具生效；`run_shell` 单独处理：
+
+- **拒绝明确的长时间等待**（`refuseWaiting(command)`）：解析 `\bsleep\s+(\d+(?:\.\d+)?)\s*([smhd])?`，换算成秒（缺省 s；m/h/d 换算）后 `>= 5` 即拒（“不要在这里等：命令里有 sleep N… 调度层一卡住，这期间进来的新事件全在排队。”）；以 `watch` 开头拒绝；`tail` 带 `-f`/`-F`（如 `tail -f`）拒绝；以 `until` 开头拒绝。返回给模型的文本追加以“要做的事派给 Worker（它有独立预算、不挡新消息），或者直接告诉用户稍等、稍后再来查。”短 `sleep 0.2 && echo ok` 照常放行（只拒明确等待形态，不一刀切）。`test/duplex.test.ts` 断言 `sleep 60` 被挡回且不产生作业、短 sleep 照跑。
+- 若没有挂载 `jobs`，退回 `spec.run(args, local.context)` 同步执行（不是生产常驻会话路径）；有 `jobs` 时：先 `local.permissions?.check(...)`，被拒返回“已被拒绝：…”，不启动；再用 `resolveInsideWorkspace(local.context.workspace, args.cwd ?? ".")` 解析 cwd；预算 `budget = Math.min(local.context.jobTimeoutMs ?? local.context.commandTimeoutMs, ROUTER_SHELL_BUDGET_MS = 30_000)`；`jobs.start(command, { cwd, owner: "router", threadId: batchThreadIds[0] ?? local.context.threadId, timeoutMs: budget })`；返回 `已启动（Started）：<id>`、命令、`预算 Ns（调度层只跑短命令）` 与“结束时会有结果事件，细节用 job_output 取，跑偏了用 stop_job”。作业结束时由 Router 的 `onSettled` 作为 `callback` 事件回到常驻会话（第 3 节）。
+- 其他本地工具（`read_file`、`list_dir`、记忆/提醒/待办/知识库只读等）：先 `local.permissions?.check`，被拒返回拒绝文案；否则 `spec.run({ ...local.context, threadId: batchThreadIds[0] ?? local.context.threadId })` 同步执行。这些工具在常驻会话里没有后台化，慢工具（如网络检索）应由模型派给 Worker；提示词亦要求“需要联网多步调研、深入检索多篇知识库文档或耗时外部 MCP 工具时派给后台 Worker”。
+- 常驻会话对 `job_output`/`list_jobs`/`stop_job` 的 `execTool` 分支直接读 `deps.jobs`：`job_output` 返回 `clip(job.output || "（无输出）", 4000)`（**直接截到 4000 字、不等待也不支持 offset/limit**，与 Worker 的 `job_output` 不同）；`list_jobs` 列全部作业；`stop_job` 调 `jobs.stop`。这是因为 Router 的作业结果主要通过结束 `callback` 回来，细节可用 `read_task` 或再次读取；差异如实记录，不混同为 Worker 作业工具行为。
+
+## 失败、并发与恢复语义
+
+- **失败与终态。** 子进程启动失败、非零退出、超时、手动停止都有确定终态（`failed`/`stopped`），`timedOut`/`code`/输出后缀说明原因；`waitNext` 到点返回 `undefined` 而非报错；`job_output` 对运行中作业的等待到期返回“只是还没结束”。Worker 的模型调用或工具异常会由 `runTaskExclusive` 捕获为任务 `failed`（`result` 为错误文本），随后释放 `workerBusy`/`threadBusy`、交接作业、收敛 Thread 并 `pump()`；不会自动重试任务。Watchdog 的 `abort`/硬阈值使任务进入中止路径；判官抛错或不可解析不中止任务。
+- **并发。** 一个任务可同时启动多个后台作业；多个任务/会话的作业共享 `JobManager`，靠 `owner` 与 `myJobs`/`waitNext(match)` 隔离等待，靠 `settle` 的监听器逐个 `try/catch` 隔离回调异常。`onSettled` 的监听器按注册顺序执行，但任一抛错不影响其他监听器与等待者唤醒。`orphanJobs` 以 job id 为键，重复接管同一作业不会发生（交接前检查 `consumed` 并 `claim`）。
+- **恢复边界。** 作业、输出、`orphanJobs`、`traces`、`guidance` 全在内存；进程重启/崩溃后不会恢复作业或补投结果，`JobManager.dispose()` 只在显式调用时终止运行中作业（当前 `src/` 主路径未调用，仅测试调用）；`tasks.json` 只负责任务状态与 `interrupted`（[SPEC-0003](SPEC-0003-context-memory-models-and-persistence.md)），不保存作业输出。30 分钟收尾期上限只在 `pump()` 中被检查，不是独立定时器；安静进程可能更晚才回收。`program` 形态没有 orphan 接管/补投。Router 队列在模型或工具慢时积压，无请求超时/优先级抢占。
+- **中止是协作式的。** `abortTask` 只 `controller.abort()`；`ensureAlive()` 在每轮循环开始与每个工具调用之前抛错。正在执行的同步工具（含未启用 jobs 的 `run_shell`、判官取证）不会被信号立即打断；正在等待 `waitNext` 的循环要等本次等待返回后才在下一轮检查；模型调用是否响应 signal 取决于 `LLM` 实现。后台作业不随任务 abort 自动终止——任务失败/结束后，未被消费且仍在跑的作业会由 `handOffJobs` 接管（仅 llm），30 分钟后由 `reapBackground` 终止；`program` 形态无人接管。要立即停掉某个后台作业，用 `stop_job`/`jobs.stop`（或 `dropDraft` 的连带中止路径）。
+- **`stoppedByPerson` 的宽语义。** `abortTask()` 被 `/cancel`、Watchdog 硬阈值、Watchdog 判官 `abort`、常驻会话 `cancel_task`、`dropDraft`、过期草稿清理等共用，且无条件置 `stoppedByPerson = true`；所以这些中止在阶段上均显示“已停”，`findResumable()` 也不会自动续接（[SPEC-0001](SPEC-0001-intake-routing-and-session-serial-execution.md)）。`/retry` 的候选只来自 `interrupted` 任务（[SPEC-0003](SPEC-0003-context-memory-models-and-persistence.md)），被中止的 `failed` 任务不在其中；CLI 的 `onStuck` 文案“可 /cancel 中止后 /retry”与该范围不一致，以源码为准。
+- **硬阈值的误杀面。** “无新动作”按 `Math.max(task.updatedAt, lastProgressAt)` 计；后台作业运行期间不会持续刷新 `task.updatedAt`，`lastProgressAt` 只由新的留痕动作（工具收尾/错误或 `guideTask` 的 `note`）推进，所以一个合法跑满十分钟的构建可能恰在 `abortMs`（CLI 600s）附近被硬中止；判官不能豁免硬阈值。反过来，纯管理轮与等待同样推进 `iterations` 而不推进 `steps`，长时间只查作业也会被 Watchdog 视为无新动作（`lastProgressAt` 停在最后一次工具动作/纠偏）。这些是当前已知边界，调参或改判据前需新验证。
+
+### 源码核对边界（与迁移前 docs 的差异）
+
+1. **“只读取证”不是只读隔离**：判官可用 `run_shell`，它在判官路径同步执行、能产生副作用；只是没有 `write_file`/`edit_file` 与权限闸门仍在。CLI 传真实权限管理器（`ask` 级会走审批），未传 `permissions` 的嵌入构造会用宽松允许回调；不要把判官描述成无法改文件的安全监督者。
+2. **`stoppedByPerson` 范围比文档宽**：迁移前 docs 称“只有本人叫停才置位”，当前 `abortTask()` 被 Watchdog 等系统路径共用并总置位；被 Watchdog 中止的任务阶段显示“已停”而非“失败”，且不会自动续接。
+3. **`maxReviews` 用尽后的行为**：CLI 提供 `onReviewExhausted`，故只发“判为仍在推进、不再重复巡检”；若嵌入方未提供该回调，Watchdog 仍退回 `onStuck` 阈值提醒（旧行为）。“审满后绝不触发 onStuck”只在提供 `onReviewExhausted` 时成立。
+4. **`stuckMs`/`abortMs` 默认值分层**：`Watchdog` 构造默认 `stuckMs = 60s`、`abortMs` 未设；CLI 显式设 `120s`/`600s`；`maxConcurrentReviews` 默认 2，CLI 未覆盖；`intervalMs` 默认 5s。迁移前附录把 120s/600s 写成通用常量，现按入口区分。
+5. **`onVerdict` 对 `continue` 也会触发**：CLI 选择不打印；嵌入方若把 `onVerdict` 当作“异常事件”会收到正常推进的 `continue`。`steer` 无 note 时 `apply()` 只调用 `onVerdict`，不注入（`parseVerdict` 已在解析层拒收无 note 的 steer）。
+6. **`job_output` 的归属与分段**：Worker 的 `job_output` 按 id 读任意已知作业并可等待/分段；`runAgent` 的自动等待只等 `myJobs`；常驻会话的 `job_output` 直接裁剪到 4000 字、不等待。迁移前文档统称“`job_output` 等 30s、上限 5min”只对 Worker 的 `runJobTool` 成立。
+7. **CLI `onStuck` 文案的 `/retry` 提示与实际 `/retry` 范围不一致**：`retry()` 只从 `interrupted` 取任务；被中止的在跑任务进入 `failed` 且 `stoppedByPerson`，不在 `/retry` 列表。
+8. **`reapBackground` 触发时机**：只在 `pump()`；不是定时器；quiet 进程可能超过 30 分钟才回收；仅在 llm 形态登记 orphan。
+9. **`traces` 的 `kind: "job"` 预留**：类型定义含 `job`，当前 Router 只写 `tool`（工具 done/error）与 `note`（`guideTask`），没有 job 留痕写入点；判官的“在跑作业”来自 `jobs.list()` 实时过滤。
+10. **`Worker` 纯文本退化**：当 `llm` 没有 `streamChat` 与 `chat` 时 `runAgent` 直接纯文本返回，不执行任何工具循环；常驻会话 `RouterSession.chat` 的降级不同（见 [SPEC-0001](SPEC-0001-intake-routing-and-session-serial-execution.md)）。不把两者混为同一退化路径。
+11. **判官上下文标签与数值**：`renderReviewContext` 的可读标签是“距上次动作：Ns”，实际传入的是 Watchdog 按 `lastProgressAt` 算出的无进展 `idleMs`（任务 `updatedAt` 与最后一次新动作的较晚者）；别把它当作“距最后一次工具调用”的时间。
+
+## 验收与未覆盖
+
+下列测试文件是**回归锚点**，按文件名列出覆盖范围；本次迁移实际运行了全量 `pnpm test`（含下表所列回归），逐条命令、退出码、计数与未覆盖边界见 [VER-0002](../issues/verifications/VER-0002-spec-model-migration-and-regression.md)；历史阶段验收、未验收边界与历史数字见 [VER-0003](../issues/verifications/VER-0003-historical-phase-acceptance-and-gaps.md)。
+
+| 验证入口 | 覆盖的契约点（按测试标题/断言范围归纳） |
+| --- | --- |
+| [`test/agent.test.ts`](../../test/agent.test.ts) | 路径沙箱与符号链接逃逸；权限三态、`always`、无审批通道拒绝、危险命令即使 allow 也拦；ReAct 写文件再读回；工具被拒原因回灌后仍收敛；同步 shell 真执行；同名命令第 3 次之后被拦；`job_output` 等到终态；后台作业不继承 60s 同步超时；纯等作业轮次不耗步数 |
+| [`test/duplex.test.ts`](../../test/duplex.test.ts) | `JobManager` 启动即返回 id、`stop` 保留输出、超时标 `timedOut`、结束事件不被别的运行串味；异步 ReAct：`run_shell` 立即 `Started`、作业结果注入后收尾；Router 一句话小事自己读文件不派 Worker；Router `run_shell` 走后台作业不阻塞；`sleep 60` 被拒且不建作业、短 sleep 照跑；30 秒预算收窄；直通事件以概要进下一轮、原文用 `read_events`；空文本/mute 不唤醒模型不建任务；订阅直投且 Router 留观测；任务收尾后仍在跑的作业结果补投回来 |
+| [`test/jobs.test.ts`](../../test/jobs.test.ts) | `waitNext` 只唤醒关心该作业的人：别人的作业结束不叫醒我；不匹配的等待者保留；超时只摘自己；没有在跑作业立即返回 |
+| [`test/watchdog.test.ts`](../../test/watchdog.test.ts) | `parseVerdict` 三种结论、代码块/解释中抠 JSON、steer 无 note 拒收、乱码/非法结论返回 null；`TaskTrace` 重复动作不推进 `lastProgressAt`、换做法算进展、`looksRepetitive`；`renderTrace` 空/含输出；`GuidanceQueue` 丢弃空白与 `GUIDANCE_HEADER`；模型化 Watchdog：`continue` 不动、`steer` 立即注入、`abort` 中止、判官抛错退回阈值提醒、复审次数封顶、复审用尽不触发 `onStuck`、硬阈值先于判官（`judgeCalls === 0`）、无判官只提醒一次且不篡改状态；`renderReviewContext` 含任务/留痕/在跑作业 |
+| [`test/stage.test.ts`](../../test/stage.test.ts) | `deriveStage` 优先级：叫停优先于一切、失败排在在跑前、done 且有命令在跑为“收尾”、结束可续为“待续”、隐藏子任务为“内部”；`renderStageLine` 含标签与 `waitingFor`；`BACKGROUND_GRACE_MS` 为具体数值（30 分钟） |
+| [`test/tasks.test.ts`](../../test/tasks.test.ts) | 收尾期：任务结束后命令还在跑 → 阶段“收尾”，`reapBackground(0)` 掐掉并写入原因；Watchdog 硬超时：`abortMs` 到点中止真实 Router 的挂住任务，状态 `failed`、触发 `onAbort` |
+| [`test/core.test.ts`](../../test/core.test.ts) | Router + Worker 最小闭环（与 [SPEC-0001](SPEC-0001-intake-routing-and-session-serial-execution.md) 共用）；不覆盖新的作业/监督分支 |
+
+`test/watchdog.test.ts` 的模型化用例使用**假 Router 与假 `WatchdogJudge`** 验证 Watchdog 的控制流；`parseVerdict`/`renderReviewContext` 是纯函数测试；`createModelJudge` 的真实 `runAgent` 取证链路与真实模型判决质量没有端到端回归，`test/duplex.test.ts` 中真实模型分支为可选（`LIVE` 条件跳过）。`test/agent.test.ts`、`test/duplex.test.ts` 使用真实本地子进程执行 `sleep`/`echo` 等短命令，但不覆盖真实长构建、真实模型长时间挂起、系统休眠或跨机器行为。
+
+**未覆盖与未验收：**
+
+- 未在本次迁移中执行真实模型下的判官决策、真实长时间任务（十分钟级构建）与硬阈值误杀/豁免边界、真实 TTY 审批与判官 `run_shell` 审批交互；这些需专门真实验收，不能用假判官单测替代。
+- 未验证 `SIGKILL` 对子进程后代、孤儿进程、进程退出/崩溃后的资源清理、`dispose()` 之外的退出路径；不保证作业结果的 exactly-once 投递——进程在作业结束前后崩溃都可能丢结果。
+- `program` 形态不提供作业收尾/补投（`handOffJobs` 直接返回、无 orphan），该形态也未单独验收；未验证多实例/跨进程共享作业表（当前仅进程内）。
+- 未验证 `createModelJudge` 在默认宽松 `permissions` 构造（未传真实权限管理器）下的安全边界；生产应传入真实 `PermissionManager`。
+- 硬阈值与 `jobTimeoutMs` 同量级导致的“合法长作业被中止”、`onStuck` 文案与实际 `/retry` 范围不一致、`stoppedByPerson` 宽语义、常驻会话 `job_output` 与 Worker 行为差异，均为当前已知边界；改动前应补回归或新 ADR。
+- 历史阶段验收中与全双工/Watchdog/阶段视图相关的“已完成”结论只作历史背景，见 [VER-0003](../issues/verifications/VER-0003-historical-phase-acceptance-and-gaps.md)；本文件自身未覆盖项以本段为准。
+
+相关决定见 [ADR-0004](../decisions/ADR-0004-full-duplex-jobs-with-model-watchdog-and-hard-thresholds.md)；调度侧串行与准入见 [ADR-0003](../decisions/ADR-0003-programmatic-guardrails-for-intake-and-execution.md) 与 [SPEC-0001](SPEC-0001-intake-routing-and-session-serial-execution.md)。

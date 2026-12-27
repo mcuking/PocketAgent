@@ -1,22 +1,25 @@
 ---
-id: TEST-0001
-type: test
-title: "Verify spec-anchored governance, deterministic checks, and repository baseline"
+id: VER-0001
+type: verification
+title: 旧版规格锚定治理落地与仓库基线（历史）
 status: passed
-created: 2026-12-27
-updated: 2026-12-27
-related: [ADR-0001]
+date: 2026-12-27
+summary: 2026-12-27 历史执行旧四类记录体系的治理回归、类型检查与全量测试；该体系已由 ADR-0002 迁移，数字仅属当时。
+related: [ADR-0001, ADR-0002]
 ---
 
-# TEST-0001: 验证规格锚定治理落地与仓库基线
+
+# VER-0001：旧版规格锚定治理落地与仓库基线（历史记录）
+
+> **历史证据（非当前治理事实，非本轮执行）**：本记录原为旧体系 `TEST-0001`，2026-12-27 按 [ADR-0002](../../decisions/ADR-0002-align-spec-governance-with-interactive-studio.md) 迁移为 `VER-0001`。正文保留当时实跑记录，仅更新路径与身份；其中的 `scripts/spec.mjs index|check` 命令行、55 条治理回归、四类记录模板与旧版蓝图均指旧实现，现已被五类记录体系、新的校验器和重写后的回归套件取代。本次迁移的实际验证见 [VER-0002](VER-0002-spec-model-migration-and-regression.md)。
 
 ## 目标与范围
 
-本测试为 [ADR-0001](../adr/ADR-0001-adopt-spec-anchored-governance.md) 提供落地证据，验证新增的宪法/蓝图/模板/记录体系、确定性索引与只读校验脚本、治理回归测试以及最终仓库工作树是否符合已写约束。它也记录本次治理改造时实际运行的常规类型检查与全量测试基线，以便区分“文档声称通过”和“本次确实运行”。
+本测试为 [ADR-0001](../../decisions/ADR-0001-adopt-spec-anchored-governance.md) 提供落地证据，验证新增的宪法/蓝图/模板/记录体系、确定性索引与只读校验脚本、治理回归测试以及最终仓库工作树是否符合已写约束。它也记录本次治理改造时实际运行的常规类型检查与全量测试基线，以便区分“文档声称通过”和“本次确实运行”。
 
 **包含：**
 
-- `AGENTS.md`、`spec/README.md`、蓝图、模板、ADR-0001 与 TEST-0001 本身的事实、结构、双向关联和本地链接。
+- `AGENTS.md`、`spec/README.md`、蓝图、模板、ADR-0001 与 VER-0001 本身的事实、结构、双向关联和本地链接。
 - `scripts/spec.mjs` 的 `index` / `check`、受控元数据、身份/状态/关系、正文栏目、本地 Markdown 链接与索引漂移校验。
 - `test/spec-governance.test.ts` 对正例、负例、确定性、只读失败不写索引和临时目录隔离的实际执行结果。
 - 实际运行语法检查、`pnpm typecheck`、`pnpm test`、重复索引与 `git diff --check` 的证据及真实计数。
@@ -59,12 +62,12 @@ related: [ADR-0001]
 
 ## 实测记录
 
-**本次执行环境与基线（2026-12-27 18:34–18:38，Asia/Shanghai）：** macOS 27.3.1（build 26C91），Darwin arm64；Node.js `v22.19.0`；pnpm `12.26.0`；Vitest `v2.1.9`；仓库根目录 `/Users/tangjianghong/Downloads/My/PocketAgent`，分支 `main`，基线／执行时 HEAD `9fb1289`（`docs(proactive): record verification evidence and recovery limits`）。依赖已存在，本次未安装新依赖、未修改锁文件。以下耗时均在仓库根目录用 `/usr/bin/time -p` 采集，包含 pnpm 启动开销；Vitest 报告耗时与墙钟耗时分别列出。
+**本次执行环境与基线（2026-12-27 18:34–18:38，Asia/Shanghai）：** macOS 27.3.1（build 26C91），Darwin arm64；Node.js `v22.19.0`；pnpm `12.26.0`；Vitest `v2.1.9`；仓库根目录（迁移前本机工作区，原记录的本机绝对路径已脱敏），分支 `main`，基线／执行时 HEAD `9fb1289`（`docs(proactive): record verification evidence and recovery limits`）。依赖已存在，本次未安装新依赖、未修改锁文件。以下耗时均在仓库根目录用 `/usr/bin/time -p` 采集，包含 pnpm 启动开销；Vitest 报告耗时与墙钟耗时分别列出。
 
 **逐项实跑结果：**
 
 1. **语法检查** — `node --check scripts/spec.mjs`：退出码 **0**，无输出。
-2. **生成索引** — `pnpm spec:index`：退出码 **0**，墙钟 **0.22s**（user 0.19s，sys 0.04s）。stdout：`spec index written: spec/INDEX.md (2 records; ADR 1, IDEA 0, BUG 0, TEST 1)`。当时记录为 ADR-0001（`proposed`）与 TEST-0001（`planned`），生成的是本次治理的第一版受控索引。
+2. **生成索引** — `pnpm spec:index`：退出码 **0**，墙钟 **0.22s**（user 0.19s，sys 0.04s）。stdout：`spec index written: spec/INDEX.md (2 records; ADR 1, IDEA 0, BUG 0, TEST 1)`。当时记录为 ADR-0001（`proposed`）与 VER-0001（`planned`），生成的是本次治理的第一版受控索引。
 3. **只读校验** — `pnpm spec:check`：退出码 **0**，墙钟 **0.21s**（user 0.18s，sys 0.03s）。stdout：`spec check passed: 2 records (ADR 1, IDEA 0, BUG 0, TEST 1)`。
 4. **治理定向回归** — `pnpm exec vitest run test/spec-governance.test.ts`：退出码 **0**；Vitest 输出 `Test Files  1 passed (1)`、`Tests  55 passed (55)`；Duration **12.30s**（transform 83ms，setup 0ms，collect 85ms，tests 12.02s，environment 0ms，prepare 39ms）。当前测试文件共 8 个 `describe`、55 条 `it`，按顺序为：索引生成与稳定基线 8 条、ADR 接受与显式取代链 11 条、Markdown 本地链接与扫描边界 6 条、受控 front matter／状态与日期 7 条、front matter 完整性与关系约束 6 条、必需文件与命令行边界 7 条、记录身份／路径与扫描边界 5 条、正文结构／必需章节与围栏边界 5 条。覆盖包括冷启动与确定性字节幂等、坏索引不改写、仅规则允许的 INDEX 预链、四类状态与真实日期、双向关联与 ADR 对称无环替代链、本地链接编码／越界／扫描忽略、重复 ID 与路径归属、非法文件名／目录错配／非常规文件、H1 唯一性与格式、HTML 注释及围栏伪标题、20 个必需 H2 的缺失／重复／空内容／仅注释或深层标题／空围栏等负例，以及加长围栏不误闭合、非空围栏与额外合法 H2 的正例。
 5. **类型检查** — `pnpm typecheck`：退出码 **0**，墙钟 **2.10s**（user 3.90s，sys 0.24s）；输出仅 pnpm 回显的类型检查命令，无诊断。核验对象包括核心 `tsconfig.json` 与 `apps/web`。
@@ -73,7 +76,7 @@ related: [ADR-0001]
 
 **最终文件复核（回写状态与双语 README 后）：**
 
-- 先重新生成索引：`pnpm spec:index` 退出码 **0**，墙钟 **0.33s**（user 0.21s，sys 0.06s），输出 `spec index written: spec/INDEX.md (2 records; ADR 1, IDEA 0, BUG 0, TEST 1)`，显示 ADR-0001 `accepted`、TEST-0001 `passed`。`pnpm spec:check` 退出码 **0**，墙钟 **0.21s**（user 0.18s，sys 0.03s），输出 `spec check passed: 2 records (ADR 1, IDEA 0, BUG 0, TEST 1)`。
+- 先重新生成索引：`pnpm spec:index` 退出码 **0**，墙钟 **0.33s**（user 0.21s，sys 0.06s），输出 `spec index written: spec/INDEX.md (2 records; ADR 1, IDEA 0, BUG 0, TEST 1)`，显示 ADR-0001 `accepted`、VER-0001 `passed`。`pnpm spec:check` 退出码 **0**，墙钟 **0.21s**（user 0.18s，sys 0.03s），输出 `spec check passed: 2 records (ADR 1, IDEA 0, BUG 0, TEST 1)`。
 - 完成回写后 `pnpm exec vitest run test/spec-governance.test.ts` 退出码 **0**：`Test Files  1 passed (1)`、`Tests  55 passed (55)`、Duration **14.11s**（transform 100ms，setup 0ms，collect 101ms，tests 13.77s，environment 0ms，prepare 39ms），墙钟 **14.62s**（user 12.38s，sys 3.46s）；包含对真实仓库的默认根 `check` 只读测试。`git diff --check` 退出码 **0**。
 - 索引复现：在最终字段不改动下再次执行 `pnpm spec:index` 退出码 **0**、输出仍为 `spec index written: spec/INDEX.md (2 records; ADR 1, IDEA 0, BUG 0, TEST 1)`；生成前后 `spec/INDEX.md` 的 SHA-256 同为 `c91fbf93c502fc91076430451aaeeca6aefaa3ea3ff3249841d7d7dd73987c89`。再次 `pnpm spec:check` 退出码 **0**，再次治理 Vitest 退出码 **0**、55 条通过、Vitest Duration **13.05s**（transform 76ms，setup 0ms，collect 81ms，tests 12.74s，environment 0ms，prepare 39ms）、墙钟 **13.48s**（user 12.03s，sys 3.14s；单独复跑，不增删用例）；最终 `git diff --cached --check` 退出码 **0**。真实暂存白名单仍为上述 15 个文件。
 - 最终记录与 README 只改变文档内容，未改治理脚本、回归测试或 TypeScript 源码；类型检查与全量 38 文件／404 通过／2 跳过仍是本次上述基线实跑结果，未伪称在每次文本回写后重跑。最终暂存检查与重复生成同哈希在回写后核对，远端提交由交付步骤另行确认。
@@ -89,6 +92,6 @@ related: [ADR-0001]
 
 ## 结论与遗留
 
-本次真实执行已满足本测试计划内的验收标准：治理脚本语法通过；索引生成与只读校验分别以精确计数退出 0，确定性、坏索引不改写、结构与关系边界由 55 条治理回归覆盖并通过；`pnpm typecheck` 与全量 `pnpm test` 均退出 0，skip 如实保留；暂存白名单与空白检查通过。**结论：TEST-0001 状态为 `passed`，并为 ADR-0001 提供本次实测证据，使该决策可标为 `accepted`。** 未发现应掩盖的失败或新增未解决阻塞。
+本次真实执行已满足本测试计划内的验收标准：治理脚本语法通过；索引生成与只读校验分别以精确计数退出 0，确定性、坏索引不改写、结构与关系边界由 55 条治理回归覆盖并通过；`pnpm typecheck` 与全量 `pnpm test` 均退出 0，skip 如实保留；暂存白名单与空白检查通过。**结论：VER-0001 状态为 `passed`，并为 ADR-0001 提供本次实测证据，使该决策可标为 `accepted`。** 未发现应掩盖的失败或新增未解决阻塞。
 
 未覆盖风险仍以目标与范围及上述边界为准：本证据只说明治理机制在本次仓库基线与主机上落地并通过，不证明 PocketAgent 产品行为或真实外网／端侧验收，也不保证内容语义正确。后续若记录规模、维护成本、跨仓库协作或规则误伤触发 ADR-0001 的回访条件，应基于真实使用证据新建或取代 ADR，并同步更新本报告之外的新证据，不静默改写历史。
