@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { assertSafeOutboundUrl, readLimitedText, UnsafeOutboundUrlError } from "../src/network-safety.js";
@@ -185,6 +186,29 @@ describe("P23 proactive HTTP API round trip", () => {
       }
       res = await fetch(`${srv.url}/proactive`, { method: "POST", body: JSON.stringify({ enabled: true, label: "x".repeat(70_000) }) });
       expect(res.status).toBe(413);
+      const head = '{"enabled":true,"label":"';
+      const tail = '"}';
+      const exact = head + "x".repeat(65_536 - Buffer.byteLength(head) - Buffer.byteLength(tail)) + tail;
+      expect(Buffer.byteLength(exact)).toBe(65_536);
+      res = await fetch(`${srv.url}/proactive`, { method: "POST", body: exact });
+      expect(res.status).toBe(400);
+      const streamed = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+        const req = http.request(`${srv.url}/proactive`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "transfer-encoding": "chunked" },
+        }, (response) => {
+          let body = "";
+          response.setEncoding("utf8");
+          response.on("data", (chunk: string) => { body += chunk; });
+          response.on("end", () => resolve({ status: response.statusCode ?? 0, body }));
+        });
+        req.on("error", reject);
+        req.write("x".repeat(65_536));
+        req.write("x");
+        req.end();
+      });
+      expect(streamed).toEqual({ status: 413, body: '{"error":"请求体过大"}' });
+      const intact = fs.readFileSync(path.join(dir, "config.json"), "utf8");
       const corrupted = '{"keep": broken';
       fs.writeFileSync(path.join(dir, "config.json"), corrupted);
       res = await post({ enabled: false, quietHours: { start: "21:00", end: "06:00" } });
@@ -192,6 +216,12 @@ describe("P23 proactive HTTP API round trip", () => {
       expect(await res.json()).toEqual({ error: "主动设置保存失败，旧配置未变" });
       expect(butler.getStatus()).toMatchObject({ enabled: true, quietHours: { start: "23:00", end: "08:00" } });
       expect(fs.readFileSync(path.join(dir, "config.json"), "utf8")).toBe(corrupted);
+      fs.writeFileSync(path.join(dir, "config.json"), intact);
+      res = await post({ enabled: false, quietHours: { start: "21:00", end: "06:00" } });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ persisted: true });
+      expect(butler.getStatus()).toMatchObject({ enabled: false, quietHours: { start: "21:00", end: "06:00" } });
+      expect(JSON.parse(fs.readFileSync(path.join(dir, "config.json"), "utf8")).proactive.enabled).toBe(false);
       res = await post({ action: "heartbeat" });
       expect(res.status).toBe(200);
       expect(await res.json()).toMatchObject({ ok: true, notices: [] });
