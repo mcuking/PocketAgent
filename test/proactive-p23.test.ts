@@ -159,7 +159,7 @@ describe("P23 外部订阅聚合与主动外推", () => {
     );
   });
 
-  it("夜间免打扰不误推外部通道：non-critical 严格静默，critical 可放行，并遵守通道 minUrgency", async () => {
+  it("夜间免打扰不误推外部通道：所有 urgency 外推严格静默，白天恢复并遵守通道 minUrgency", async () => {
     const now = new Date();
     now.setHours(2, 30, 0, 0);
     await withServer(
@@ -187,11 +187,19 @@ describe("P23 外部订阅聚合与主动外推", () => {
           assert.equal(hits.length, 0);
           assert.equal((await butler.dispatchExternal({ title: "高优但夜间", body: "x", urgency: "high" }, now)).length, 0);
           assert.equal(hits.length, 0);
-          // critical 可越过免打扰；未设阈值的通道投递，minUrgency=critical 的通道也投递
+          // critical 夜间也不得外推、不得排入 pending
           const critical = await butler.dispatchExternal({ title: "紧急告警", body: "立即处理", urgency: "critical" }, now);
-          assert.equal(critical.length, 2);
-          assert.ok(critical.every((r) => r.ok));
+          assert.equal(critical.length, 0);
+          assert.equal(hits.length, 0);
+          await butler.flushOutbound();
+          assert.equal(hits.length, 0);
+          // 白天 critical：两条通道均满足阈值
+          const daytime = new Date(now.getTime() + 12 * 3600_000);
+          const daytimeCritical = await butler.dispatchExternal({ title: "紧急告警", body: "立即处理", urgency: "critical" }, daytime);
+          assert.equal(daytimeCritical.length, 2);
+          assert.ok(daytimeCritical.every((r) => r.ok));
           assert.equal(hits.length, 2);
+          hits.length = 0;
           // high 不满足 telegram 的 minUrgency=critical，仅 bark 收到
           hits.length = 0;
           const high = await butler.dispatchExternal({ title: "高优通知", body: "白天处理", urgency: "high" }, new Date(now.getTime() + 12 * 3600_000));

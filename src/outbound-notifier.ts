@@ -13,6 +13,7 @@ import {
   safeHttpUrl,
   singleLineText,
 } from "./output-safety.js";
+import { assertSafeOutboundUrl, readLimitedText } from "./network-safety.js";
 
 export type OutboundChannelKind = "bark" | "feishu" | "wecom" | "telegram";
 
@@ -47,6 +48,7 @@ const URGENCY_RANK: Record<NonNullable<OutboundPayload["urgency"]>, number> = {
 };
 
 async function postJson(url: string, body: unknown, timeoutMs = 5000): Promise<{ ok: boolean; status: number; text: string }> {
+  await assertSafeOutboundUrl(url);
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
@@ -55,8 +57,9 @@ async function postJson(url: string, body: unknown, timeoutMs = 5000): Promise<{
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
       signal: ctrl.signal,
+      redirect: "manual",
     });
-    const text = await res.text().catch(() => "");
+    const text = await readLimitedText(res, 256 * 1024);
     return { ok: res.ok, status: res.status, text };
   } finally {
     clearTimeout(timer);
@@ -210,8 +213,9 @@ async function pushBark(channel: OutboundChannel, payload: OutboundPayload): Pro
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 5000);
   try {
-    const res = await fetch(url, { signal: ctrl.signal });
-    const text = await res.text().catch(() => "");
+    await assertSafeOutboundUrl(url);
+    const res = await fetch(url, { signal: ctrl.signal, redirect: "manual" });
+    const text = await readLimitedText(res, 256 * 1024);
     return finish(channel, res.status, res.ok, text);
   } catch (err) {
     return failed(channel, undefined, errorText(err));

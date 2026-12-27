@@ -54,6 +54,7 @@ import {
   type Task,
   type ToolEvent,
 } from "./index.js";
+import { dispatchScheduledReminder } from "./proactive-reminders.js";
 
 const useColor = process.stdout.isTTY === true;
 const wrap = (code: string) => (s: string) => (useColor ? `\x1b[${code}m${s}\x1b[0m` : s);
@@ -319,30 +320,22 @@ async function main() {
   scheduler.setDefaultFire((rm) => {
     const tag = rm.rule ? `周期提醒(${rm.spec})` : "提醒";
     const reminderTitle = rm.rule ? `⏰ 周期提醒 (${rm.spec})` : "⏰ 定时提醒";
-    const gateVerdict = butler.gate.decide(
-      `sched:${rm.id}`,
-      tag,
-      rm.text,
-      rm.rule ? "normal" : "high",
+    // P23：与 serve 共用分派器；终端展示与对话任务保持原有行为，外推在后台等待完成。
+    void dispatchScheduledReminder(
+      butler,
+      { id: rm.id, text: rm.text, routine: Boolean(rm.rule), title: reminderTitle },
+      () => {
+        printLine(C.yellow(`⏰ [${rm.threadId}] ${tag}：${rm.text}`));
+        router.post(
+          createEvent("timer", rm.text, {
+            threadId: rm.threadId,
+            meta: { channel: "terminal", sender: "定时器", routine: Boolean(rm.rule) },
+            triggerId: `timer_${rm.id}_${rm.at}`,
+          }),
+        );
+        if (!streamingTaskId) prompt();
+      },
     );
-    if (!gateVerdict.allowed) return;
-    printLine(C.yellow(`⏰ [${rm.threadId}] ${tag}：${rm.text}`));
-    // P23：放行后才外推；fire-and-forget，不影响终端提醒与对话流
-    void butler
-      .dispatchExternal({
-        title: reminderTitle,
-        body: rm.text,
-        urgency: rm.rule ? "normal" : "high",
-      })
-      .catch(() => {});
-    router.post(
-      createEvent("timer", rm.text, {
-        threadId: rm.threadId,
-        meta: { channel: "terminal", sender: "定时器", routine: Boolean(rm.rule) },
-        triggerId: `timer_${rm.id}_${rm.at}`,
-      }),
-    );
-    if (!streamingTaskId) prompt();
   });
   const missedReminders = scheduler.recover();
 

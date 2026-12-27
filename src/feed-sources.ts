@@ -7,6 +7,8 @@
  * - ICS 仅取「当日 + 未来 24h」的 VEVENT；RSS 取最新 N 条
  */
 
+import { assertSafeOutboundUrl, readLimitedText } from "./network-safety.js";
+
 export interface IcsEvent {
   uid?: string;
   summary: string;
@@ -283,12 +285,13 @@ export interface FeedSourceConfig {
 }
 
 async function fetchTextWithTimeout(url: string, timeoutMs = 4000): Promise<string> {
+  await assertSafeOutboundUrl(url);
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const res = await fetch(url, { signal: ctrl.signal, redirect: "follow" });
+    const res = await fetch(url, { signal: ctrl.signal, redirect: "manual" });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return await res.text();
+    return await readLimitedText(res, 3 * 1024 * 1024);
   } finally {
     clearTimeout(timer);
   }
@@ -310,7 +313,11 @@ export async function fetchFeedSource(url: string, timeoutMs = 4000): Promise<Fe
     return { url, ok: false, error: "无法识别的订阅格式" };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    return { url, ok: false, error: msg.includes("abort") ? "拉取超时" : msg };
+    const safe = msg.includes("abort") || (err instanceof Error && err.name === "AbortError") ? "拉取超时" : msg;
+    // 底层异常可能回显带令牌的订阅地址；只保留已知安全文案。
+    const allowed = ["拉取超时", "无法识别的订阅格式", "不允许的出站地址", "仅允许 http(s) 地址", "地址不允许包含登录凭据", "不允许访问本机地址", "不允许访问内网地址", "无法解析目标地址", "目标解析到内网地址", "响应内容过大"];
+    const error = allowed.includes(safe) || /^HTTP \d{3}$/.test(safe) ? safe : "拉取失败";
+    return { url, ok: false, error };
   }
 }
 

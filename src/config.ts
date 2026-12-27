@@ -6,6 +6,7 @@
  */
 
 import fs from "node:fs";
+import { randomBytes } from "node:crypto";
 import { isIP } from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -414,11 +415,16 @@ export function saveProactiveConfigToDisk(
   const file = path.join(dir, "config.json");
   let current: Record<string, unknown> = {};
   if (fs.existsSync(file)) {
+    let parsed: unknown;
     try {
-      current = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
+      parsed = JSON.parse(fs.readFileSync(file, "utf8"));
     } catch {
-      current = { ...DEFAULT_CONFIG };
+      throw new Error("config.json 无法解析，已拒绝覆盖损坏的配置文件");
     }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("config.json 根节点不是对象，已拒绝覆盖配置文件");
+    }
+    current = parsed as Record<string, unknown>;
   } else {
     current = { ...DEFAULT_CONFIG };
   }
@@ -427,10 +433,20 @@ export function saveProactiveConfigToDisk(
       ? (current.proactive as Record<string, unknown>)
       : {};
   current.proactive = { ...prior, ...proactive };
-  const tmp = `${file}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(current, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
-  fs.chmodSync(tmp, 0o600);
-  fs.renameSync(tmp, file);
+  // 独立临时文件避免并发保存相互截断；写入/替换失败时清理临时文件并保留旧盘。
+  const tmp = `${file}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(current, null, 2) + "\n", { encoding: "utf8", mode: 0o600, flag: "wx" });
+    fs.chmodSync(tmp, 0o600);
+    fs.renameSync(tmp, file);
+  } catch (err) {
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch {
+      // 清理失败不覆盖原始写盘错误
+    }
+    throw err;
+  }
   try {
     fs.chmodSync(file, 0o600);
   } catch {

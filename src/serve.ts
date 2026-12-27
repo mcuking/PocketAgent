@@ -39,6 +39,7 @@ import {
   loadConfig,
 } from "./index.js";
 import { startServer } from "./server.js";
+import { dispatchScheduledReminder } from "./proactive-reminders.js";
 
 function parsePort(argv: string[]): number {
   const flag = argv.find((a) => a.startsWith("--port="));
@@ -175,35 +176,27 @@ export async function runServe(argv: string[]): Promise<void> {
   });
   scheduler.setDefaultFire((rm) => {
     const reminderTitle = rm.rule ? `⏰ 周期提醒 (${rm.spec})` : "⏰ 定时提醒";
-    const gateVerdict = butler.gate.decide(
-      `sched:${rm.id}`,
-      rm.rule ? `周期提醒(${rm.spec})` : "定时提醒",
-      rm.text,
-      rm.rule ? "normal" : "high",
-    );
-    if (!gateVerdict.allowed) return;
-    line(`⏰ [${rm.threadId}] 定时触发：${rm.text}`);
-    serverHandleRef?.broadcastProactive({
-      kind: "reminder",
-      title: reminderTitle,
-      body: rm.text,
-      at: Date.now(),
-      threadId: rm.threadId,
-    });
-    // P23：仅在 AttentionGate 放行后外推；不阻塞定时提醒与定时器主流程
-    void butler
-      .dispatchExternal({
-        title: reminderTitle,
-        body: rm.text,
-        urgency: rm.rule ? "normal" : "high",
-      })
-      .catch(() => {});
-    router.post(
-      createEvent("timer", rm.text, {
-        threadId: rm.threadId,
-        meta: { channel: "http", sender: "定时器", routine: Boolean(rm.rule) },
-        triggerId: `timer_${rm.id}_${rm.at}`,
-      }),
+    // P23：统一分派器先过 AttentionGate，再触发内部提醒并等待外推；不阻塞其它定时器。
+    void dispatchScheduledReminder(
+      butler,
+      { id: rm.id, text: rm.text, routine: Boolean(rm.rule), title: reminderTitle },
+      (now) => {
+        line(`⏰ [${rm.threadId}] 定时触发：${rm.text}`);
+        serverHandleRef?.broadcastProactive({
+          kind: "reminder",
+          title: reminderTitle,
+          body: rm.text,
+          at: now.getTime(),
+          threadId: rm.threadId,
+        });
+        router.post(
+          createEvent("timer", rm.text, {
+            threadId: rm.threadId,
+            meta: { channel: "http", sender: "定时器", routine: Boolean(rm.rule) },
+            triggerId: `timer_${rm.id}_${rm.at}`,
+          }),
+        );
+      },
     );
   });
   const missed = scheduler.recover();

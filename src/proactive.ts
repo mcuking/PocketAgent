@@ -80,7 +80,7 @@ export interface ProactiveNotification {
   threadId?: string;
 }
 
-function parseClockMinutes(clock: string): number | null {
+export function parseClockMinutes(clock: string): number | null {
   const m = clock.trim().match(/^(\d{1,2}):(\d{2})$/);
   if (!m) return null;
   const h = Number(m[1]);
@@ -138,6 +138,15 @@ export class AttentionGate {
 
   drainDeferred(): DeferredNotice[] {
     return this.deferred.splice(0, this.deferred.length);
+  }
+
+  /** 只在早报成功生成后确认消费，生成失败时保留隔夜收件箱。 */
+  acknowledgeDeferred(items: DeferredNotice[]): void {
+    const consumed = new Set(items);
+    if (consumed.size === 0) return;
+    for (let i = this.deferred.length - 1; i >= 0; i -= 1) {
+      if (consumed.has(this.deferred[i])) this.deferred.splice(i, 1);
+    }
   }
 
   /**
@@ -246,6 +255,7 @@ export class ProactiveButler {
   private feedSources: FeedSourceConfig[];
   private outboundChannels: OutboundChannel[];
   private readonly pendingExternal = new Set<Promise<unknown>>();
+  private tickRunning = false;
   private morningTime: string | false;
   private eveningTime: string | false;
   private enabled: boolean;
@@ -306,14 +316,15 @@ export class ProactiveButler {
 
   /**
    * P23：外部推送的统一出口（不负责生成内容，也不绕过免打扰）。
-   * 即使调用方误传，免打扰时段内非 critical 仍直接返回空结果，绝不外发。
+   * 夜间免打扰对所有级别一视同仁地严格静默（包括 critical）：不入队、不调用
+   * 通知器、不留下 pending；critical 仅保留穿透内部 AttentionGate 的能力。
    */
   async dispatchExternal(
     payload: OutboundPayload,
     now = new Date(),
   ): Promise<OutboundResult[]> {
     const urgency = payload.urgency ?? "normal";
-    if (urgency !== "critical" && isInQuietHours(now, this.gate.getQuietHours())) return [];
+    if (isInQuietHours(now, this.gate.getQuietHours())) return [];
     try {
       return await this.outbound.send({ ...payload, urgency });
     } catch {
@@ -351,6 +362,17 @@ export class ProactiveButler {
 
   /** 单步节律推进（测试时可直接传入指定时刻驱动） */
   async tick(now = new Date()): Promise<ProactiveNotification[]> {
+    // 定时器每 60 秒触发一次；慢网络或慢模型尚未结束时跳过本轮，避免重复生成与交付。
+    if (this.tickRunning) return [];
+    this.tickRunning = true;
+    try {
+      return await this.runTick(now);
+    } finally {
+      this.tickRunning = false;
+    }
+  }
+
+  private async runTick(now: Date): Promise<ProactiveNotification[]> {
     if (!this.enabled) return [];
     const emitted: ProactiveNotification[] = [];
     const dayKey = localDateKey(now);
@@ -361,13 +383,32 @@ export class ProactiveButler {
       if (target !== null && curMinutes >= target && curMinutes <= target + 15) {
         // 免打扰时段内不生成、不投递也不占用当日名额；静默结束后仍在窗口内可补发
         if (!isInQuietHours(now, this.gate.getQuietHours())) {
-          this.lastMorningDay = dayKey;
-          const notice = await this.generateBriefing("morning", { now });
-          const verdict = this.gate.decide(`briefing:morning:${dayKey}`, notice.title, notice.body, "normal", now);
-          if (verdict.allowed) {
-            emitted.push(notice);
-            this.deps.onNotify?.(notice);
-            await this.dispatchExternal({ title: notice.title, body: notice.body, urgency: "normal" }, now);
+          let notice: ProactiveNotification | undefined;
+          try {
+            notice = await this.generateBriefing("morning", { now });
+          } catch {
+            // 生成失败不占用当日名额，也不让节律巡检整体失败
+          }
+          if (notice) {
+            this.lastMorningDay = dayKey;
+            try {
+              const verdict = this.gate.decide(`briefing:morning:${dayKey}`, notice.title, notice.body, "normal", now);
+              if (verdict.allowed) {
+                emitted.push(notice);
+                try {
+                  this.deps.onNotify?.(notice);
+                } catch {
+                  // 展示回调失败不阻断其它通道
+                }
+                try {
+                  await this.dispatchExternal({ title: notice.title, body: notice.body, urgency: "normal" }, now);
+                } catch {
+                  // 外推失败不影响已生成的早报
+                }
+              }
+            } catch {
+              // 判定异常不让其它节律环节停摆
+            }
           }
         }
       }
@@ -377,20 +418,42 @@ export class ProactiveButler {
       const target = parseClockMinutes(this.eveningTime);
       if (target !== null && curMinutes >= target && curMinutes <= target + 15) {
         if (!isInQuietHours(now, this.gate.getQuietHours())) {
-          this.lastEveningDay = dayKey;
-          const notice = await this.generateBriefing("evening", { now });
-          const verdict = this.gate.decide(`briefing:evening:${dayKey}`, notice.title, notice.body, "normal", now);
-          if (verdict.allowed) {
-            emitted.push(notice);
-            this.deps.onNotify?.(notice);
-            await this.dispatchExternal({ title: notice.title, body: notice.body, urgency: "normal" }, now);
+          let notice: ProactiveNotification | undefined;
+          try {
+            notice = await this.generateBriefing("evening", { now });
+          } catch {
+            // 同上：失败不消耗当日名额
+          }
+          if (notice) {
+            this.lastEveningDay = dayKey;
+            try {
+              const verdict = this.gate.decide(`briefing:evening:${dayKey}`, notice.title, notice.body, "normal", now);
+              if (verdict.allowed) {
+                emitted.push(notice);
+                try {
+                  this.deps.onNotify?.(notice);
+                } catch {
+                  // 展示回调失败不阻断其它通道
+                }
+                try {
+                  await this.dispatchExternal({ title: notice.title, body: notice.body, urgency: "normal" }, now);
+                } catch {
+                  // 外推失败不影响已生成的早报
+                }
+              }
+            } catch {
+              // 判定异常不让其它节律环节停摆
+            }
           }
         }
       }
     }
 
-    const heartbeats = this.checkGoalHeartbeats(now);
-    emitted.push(...heartbeats);
+    try {
+      emitted.push(...this.checkGoalHeartbeats(now));
+    } catch {
+      // 巡检存储异常不阻断已排队的后台外推
+    }
     await this.flushOutbound();
     return emitted;
   }
@@ -407,7 +470,8 @@ export class ProactiveButler {
     const dayStr = `${localDateKey(now)} ${WEEKDAY_CN[now.getDay()]}`;
 
     if (kind === "morning") {
-      const deferred = this.gate.drainDeferred();
+      // 先快照，等简报完整生成后再确认消费；任何一步失败都不会丢失隔夜通知。
+      const deferred = this.gate.listDeferred();
       // P23：外部订阅与本地聚合并发；任何单源失败/超时都在内部静默跳过，不阻塞早报
       const externalSectionsPromise = this.buildExternalSections(now);
       const openTodos = this.deps.todoStore?.listTodos({ status: "open", limit: 15 }) ?? [];
@@ -487,6 +551,7 @@ export class ProactiveButler {
       if (opts.polish && this.deps.llm) {
         body = await this.appendModelAdvice(body, "早间优先行动建议");
       }
+      this.gate.acknowledgeDeferred(deferred);
       return {
         kind: "morning_briefing",
         title: `早间简报（${dayStr}）`,
@@ -567,24 +632,43 @@ export class ProactiveButler {
       const intervalMs = Math.max(1, g.checkEveryDays) * 86_400_000;
       if (nowMs - baseline < intervalMs) continue;
 
-      store.updateGoal(g.id, { lastCheckedAt: nowMs });
-      const linkedTodos = store.listTodos({ status: "open", goalId: g.id, limit: 5 });
-      const summary = this.formatGoalHeartbeat(g, linkedTodos.map((t) => t.title));
-      const title = `长期目标跟进：${g.title}（${g.progress}%）`;
-
-      const decision = this.gate.decide(`goal:${g.id}`, title, summary, "normal", now);
-      if (decision.allowed) {
-        const notice: ProactiveNotification = {
-          kind: "goal_heartbeat",
-          title,
-          body: summary,
-          at: nowMs,
-          goalId: g.id,
-        };
-        delivered.push(notice);
-        this.deps.onNotify?.(notice);
-        // 仅在 AttentionGate 已放行后外推；同步 API 保持返回形状，由 tick / flushOutbound 等待完成
-        this.trackExternal({ title, body: summary, urgency: "normal" }, now);
+      try {
+        // 先读关联待办再占巡检名额：读取失败的下个周期还会重试，不会静默丢失一次巡检。
+        const linkedTodos = store.listTodos({ status: "open", goalId: g.id, limit: 5 });
+        const summary = this.formatGoalHeartbeat(g, linkedTodos.map((t) => t.title));
+        const title = `长期目标跟进：${g.title}（${g.progress}%）`;
+        store.updateGoal(g.id, { lastCheckedAt: nowMs });
+        let decision: ReturnType<AttentionGate["decide"]>;
+        try {
+          decision = this.gate.decide(`goal:${g.id}`, title, summary, "normal", now);
+        } catch {
+          // 判定异常只隔离当前目标
+          continue;
+        }
+        if (decision.allowed) {
+          const notice: ProactiveNotification = {
+            kind: "goal_heartbeat",
+            title,
+            body: summary,
+            at: nowMs,
+            goalId: g.id,
+          };
+          delivered.push(notice);
+          // 仅在 AttentionGate 已放行后外推；同步 API 保持返回形状，由 tick / flushOutbound 等待完成
+          try {
+            this.trackExternal({ title, body: summary, urgency: "normal" }, now);
+          } catch {
+            // 外推排队失败不阻止本地展示与后续目标
+          }
+          try {
+            this.deps.onNotify?.(notice);
+          } catch {
+            // 展示回调失败不影响已排队的后台外推与后续目标
+          }
+        }
+      } catch {
+        // 单个目标的存储异常不中断其它目标的巡检
+        continue;
       }
     }
 

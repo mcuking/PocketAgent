@@ -49,6 +49,14 @@ import type { PermissionManager } from "./permissions.js";
 import type { Task } from "./types.js";
 import { createEvent } from "./events.js";
 import { NodeBridgeError, NodeBridgeHub } from "./node-bridge.js";
+import {
+  maskedEndpoint,
+  parseProactivePatch,
+  ProactiveRequestError,
+  restoreProactiveSnapshot,
+  sanitizeHeartbeatNotices,
+  sanitizeProactiveStatus,
+} from "./proactive-admin.js";
 
 // 应用图标与 PWA manifest（原 web-ui.ts 随 SolidJS 重写删除后，由 server 自持有）
 const APP_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
@@ -149,6 +157,32 @@ function readBody(req: http.IncomingMessage): Promise<string> {
         return;
       }
       chunks.push(c);
+    });
+    req.on("end", () => {
+      if (!rejected) resolve(Buffer.concat(chunks).toString("utf8"));
+    });
+    req.on("error", (err) => {
+      if (!rejected) reject(err);
+    });
+  });
+}
+
+/** P23 设置体有独立小限额，避免用 10MB 上传通道承载凭据配置。 */
+function readSmallBody(req: http.IncomingMessage, limit = 64 * 1024): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    let rejected = false;
+    req.on("data", (chunk: Buffer) => {
+      if (rejected) return;
+      size += chunk.length;
+      if (size > limit) {
+        rejected = true;
+        reject(new ProactiveRequestError(413, "请求体过大"));
+        req.resume();
+        return;
+      }
+      chunks.push(chunk);
     });
     req.on("end", () => {
       if (!rejected) resolve(Buffer.concat(chunks).toString("utf8"));
@@ -1756,21 +1790,31 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
         }
         const kind = url.searchParams.get("kind") === "evening" ? "evening" : "morning";
         const polish = url.searchParams.get("polish") === "1";
-        const briefing = await butler.generateBriefing(kind, { polish });
-        json(res, 200, { ok: true, briefing });
+        try {
+          const briefing = await butler.generateBriefing(kind, { polish });
+          json(res, 200, { ok: true, briefing });
+        } catch {
+          json(res, 500, { error: "简报生成失败，请稍后重试" });
+        }
         return;
       }
 
       if (path === "/proactive" && req.method === "GET") {
         const butler = router.getButler();
         if (!butler) {
-          json(res, 200, { enabled: false, deferred: [] });
+          json(res, 200, {
+            enabled: false,
+            quietHours: { start: "23:00", end: "08:00" },
+            morningBriefingTime: "08:30",
+            eveningReviewTime: "21:30",
+            deferredCount: 0,
+            feedSources: [],
+            outboundChannels: [],
+            deferred: [],
+          });
           return;
         }
-        json(res, 200, {
-          ...butler.getStatus(),
-          deferred: butler.gate.listDeferred(),
-        });
+        json(res, 200, sanitizeProactiveStatus(butler));
         return;
       }
 
@@ -1780,55 +1824,72 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
           json(res, 400, { error: "当前实例未接入 ProactiveButler" });
           return;
         }
-        const body = JSON.parse((await readBody(req)) || "{}") as Record<string, unknown>;
-        if (body.action === "heartbeat") {
-          const notices = butler.checkGoalHeartbeats();
-          json(res, 200, { ok: true, notices });
+        let body: Record<string, unknown>;
+        try {
+          let raw: unknown;
+          try {
+            raw = JSON.parse((await readSmallBody(req)) || "{}");
+          } catch (err) {
+            if (err instanceof ProactiveRequestError) throw err;
+            throw new ProactiveRequestError(400, "请求体必须是合法 JSON");
+          }
+          if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+            throw new ProactiveRequestError(400, "请求体必须是 JSON 对象");
+          }
+          body = raw as Record<string, unknown>;
+        } catch (err) {
+          json(res, err instanceof ProactiveRequestError ? err.status : 400, {
+            error: err instanceof ProactiveRequestError ? err.message : "请求体不合法",
+          });
           return;
         }
-        butler.configure({
-          enabled: typeof body.enabled === "boolean" ? body.enabled : undefined,
-          quietHours:
-            body.quietHours === false
-              ? false
-              : body.quietHours && typeof body.quietHours === "object"
-                ? (body.quietHours as { start: string; end: string })
-                : undefined,
-          morningBriefingTime:
-            body.morningBriefingTime === false || typeof body.morningBriefingTime === "string"
-              ? (body.morningBriefingTime as string | false)
-              : undefined,
-          eveningReviewTime:
-            body.eveningReviewTime === false || typeof body.eveningReviewTime === "string"
-              ? (body.eveningReviewTime as string | false)
-              : undefined,
-          feedSources:
-            body.feedSources !== undefined
-              ? (body.feedSources as ProactiveConfig["feedSources"])
-              : undefined,
-          outboundChannels:
-            body.outboundChannels !== undefined
-              ? (body.outboundChannels as ProactiveConfig["outboundChannels"])
-              : undefined,
-        });
-        const status = butler.getStatus();
-        let persisted = false;
-        if (opts.stateDir && (body.feedSources !== undefined || body.outboundChannels !== undefined)) {
-          // webhook 含密钥：只写运行期 config.json（0600），不写日志/响应之外的位置
-          saveProactiveConfigToDisk(
-            {
-              enabled: status.enabled,
-              quietHours: status.quietHours,
-              morningBriefingTime: status.morningBriefingTime,
-              eveningReviewTime: status.eveningReviewTime,
-              feedSources: status.feedSources,
-              outboundChannels: status.outboundChannels,
-            },
-            opts.stateDir,
-          );
-          persisted = true;
+        if ("action" in body) {
+          if (body.action !== "heartbeat" || Object.keys(body).length !== 1) {
+            json(res, 400, { error: "不支持的主动管家动作" });
+            return;
+          }
+          try {
+            const notices = await butler.checkGoalHeartbeats();
+            json(res, 200, { ok: true, notices: sanitizeHeartbeatNotices(notices) });
+          } catch {
+            json(res, 500, { error: "目标心跳检查失败" });
+          }
+          return;
         }
-        json(res, 200, { ok: true, status, persisted });
+        const snapshot = butler.getStatus();
+        try {
+          const patch = parseProactivePatch(body, butler);
+          butler.configure(patch);
+          const status = butler.getStatus();
+          let persisted = false;
+          if (opts.stateDir) {
+            // webhook 含密钥：只写运行期 config.json（0600），绝不写日志或响应。
+            saveProactiveConfigToDisk(
+              {
+                enabled: status.enabled,
+                quietHours: status.quietHours,
+                morningBriefingTime: status.morningBriefingTime,
+                eveningReviewTime: status.eveningReviewTime,
+                feedSources: status.feedSources,
+                outboundChannels: status.outboundChannels,
+              },
+              opts.stateDir,
+            );
+            persisted = true;
+          }
+          json(res, 200, { ok: true, status: sanitizeProactiveStatus(butler), persisted });
+        } catch (err) {
+          try {
+            restoreProactiveSnapshot(butler, snapshot);
+          } catch {
+            // 校验失败前尚未配置；恢复仅针对已应用的内存修改
+          }
+          if (err instanceof ProactiveRequestError) {
+            json(res, err.status, { error: err.message });
+          } else {
+            json(res, 500, { error: "主动设置保存失败，旧配置未变" });
+          }
+        }
         return;
       }
 
