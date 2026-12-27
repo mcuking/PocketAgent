@@ -139,6 +139,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     func applicationDidFinishLaunching(_ notification: Notification) {
         let silentBoot = CommandLine.arguments.contains("--hidden")
         NSApp.setActivationPolicy(.regular)
+        // 旧版界面以暗色为默认观感；不让系统浅色外观把旧 CSS 切到白底主题。
+        NSApp.appearance = NSAppearance(named: .darkAqua)
         setupMainMenu()
         setupStatusBar()
         setupMainWindow(showImmediately: !silentBoot)
@@ -779,12 +781,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         checkHealth { [weak self] alreadyUp in
             guard let self = self else { return }
             if alreadyUp {
-                self.webView.load(URLRequest(url: self.uiURL))
+                self.loadUIFresh()
                 return
             }
             self.startDaemon(manifest: manifest)
             self.pollUntilReady(attemptsLeft: 40)
         }
+    }
+
+    /// 每次从启动壳或手动刷新回到应用，都重新验证页面与资源，不复用可能仍属于旧前端的 WebKit 缓存。
+    private func loadUIFresh() {
+        let request = URLRequest(
+            url: uiURL,
+            cachePolicy: .reloadIgnoringLocalAndRemoteCacheData,
+            timeoutInterval: 30
+        )
+        webView.load(request)
     }
 
     private func readPocketEnv() -> [String: String] {
@@ -908,7 +920,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         checkHealth { [weak self] ok in
             guard let self = self else { return }
             if ok {
-                self.webView.load(URLRequest(url: self.uiURL))
+                self.loadUIFresh()
             } else {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
                     self.pollUntilReady(attemptsLeft: attemptsLeft - 1)
@@ -947,7 +959,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     }
 
     @objc private func reloadWebView() {
-        webView.reload()
+        loadUIFresh()
     }
 
     @objc private func openMorningBriefing() {

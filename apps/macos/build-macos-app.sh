@@ -18,6 +18,7 @@ CONTENTS="${OUT_APP}/Contents"
 MACOS_DIR="${CONTENTS}/MacOS"
 RES_DIR="${CONTENTS}/Resources"
 BACKEND_DIR="${RES_DIR}/backend"
+WEB_DIR="${ROOT_DIR}/apps/web"
 
 # 清理历史遗留在 dist/ 下的旧 .app 副本并注销 LaunchServices 记录
 if [[ -d "${ROOT_DIR}/dist/${APP_NAME}.app" ]]; then
@@ -25,8 +26,19 @@ if [[ -d "${ROOT_DIR}/dist/${APP_NAME}.app" ]]; then
   rm -rf "${ROOT_DIR}/dist/${APP_NAME}.app"
 fi
 
-echo "▸ [1/5] 编译 PocketAgent TypeScript 核心与共享前端…"
+echo "▸ [1/5] 编译 PocketAgent TypeScript 核心与 Web 前端…"
 node "${ROOT_DIR}/node_modules/typescript/bin/tsc" -p "${ROOT_DIR}/tsconfig.json"
+# 桌面窗口加载的是后端托管的最新 SolidJS 前端；每次打包都必须重新构建并随 .app 分发，
+# 否则安装后的应用会继续显示旧界面（或误连仍在旧进程中运行的后端）。
+if [[ ! -f "${WEB_DIR}/node_modules/vite/bin/vite.js" ]]; then
+  echo "✗ 未找到 Web 本地构建依赖，请先执行：npm --prefix apps/web install" >&2
+  exit 1
+fi
+(cd "${WEB_DIR}" && node "${WEB_DIR}/node_modules/vite/bin/vite.js" build)
+if [[ ! -f "${WEB_DIR}/dist/index.html" ]]; then
+  echo "✗ Web 前端构建产物缺失：${WEB_DIR}/dist/index.html" >&2
+  exit 1
+fi
 
 NODE_REAL="$(node -e 'const fs = require("fs"); console.log(fs.realpathSync(process.execPath));')"
 echo "▸ 解析到持久化 Node.js 路径：${NODE_REAL}"
@@ -51,6 +63,11 @@ rm -rf "$(dirname "${TMP_ICONSET}")"
 echo "▸ [4/5] 封装内置后端资源与 Info.plist…"
 cp -R "${ROOT_DIR}/dist" "${BACKEND_DIR}/dist"
 rm -rf "${BACKEND_DIR}/dist/${APP_NAME}.app"
+# server.ts 以自身 dist 目录为基准解析 ../apps/web/dist。
+# 将最新前端放到同一相对位置，确保 .app 脱离仓库运行时也能显示完整的新界面。
+mkdir -p "${BACKEND_DIR}/apps/web"
+rm -rf "${BACKEND_DIR}/apps/web/dist"
+cp -R "${WEB_DIR}/dist" "${BACKEND_DIR}/apps/web/dist"
 cp "${ROOT_DIR}/package.json" "${BACKEND_DIR}/package.json"
 # zod 是唯一的轻量运行时依赖，直接实拷贝进去使 .app 脱离仓库也能独立运行
 mkdir -p "${BACKEND_DIR}/node_modules"

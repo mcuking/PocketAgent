@@ -92,6 +92,10 @@ public class MainActivity extends Activity {
     /** P22：弱网本地缓存快照（首次成功加载后写入） */
     private static final String PREF_CACHED_HTML = "cached_html_snapshot";
     private static final String PREF_CACHED_HTML_URL = "cached_html_url";
+    /** 前端壳版本；更换后旧快照与旧 HTTP 资源都不得再展示。只清理 WebView 缓存，保留连接地址与口令。 */
+    private static final String PREF_WEB_CACHE_REVISION = "web_cache_revision";
+    private static final int WEB_CACHE_REVISION = 2;
+    private boolean forceFreshUiLoad = false;
     private static final long OFFLINE_SHELL_TIMEOUT_MS = 2500L;
     private static final long RECONNECT_INTERVAL_MS = 3000L;
     private static final long SNAPSHOT_DELAY_MS = 1500L;
@@ -170,6 +174,11 @@ public class MainActivity extends Activity {
                 showingCachedShell = false;
                 shellRendered = false;
                 mainFrameFailed = false;
+                if (forceFreshUiLoad) {
+                    // 首次真实页面已绕过旧 HTTP 缓存，后续恢复正常缓存（含资源加载与弱网壳）。
+                    forceFreshUiLoad = false;
+                    ws.setCacheMode(WebSettings.LOAD_DEFAULT);
+                }
                 flushPendingNativeDispatch();
                 // P22：页面加载成功后异步快照，供下次弱网启动秒开
                 view.postDelayed(() -> cacheHtmlSnapshot(url), SNAPSHOT_DELAY_MS);
@@ -218,6 +227,8 @@ public class MainActivity extends Activity {
                     realLoadPending = false;
                     mainFrameFailed = true;
                     if (showingCachedShell) {
+                        // 重连失败时 WebView 会把缓存壳替换成内置错误页；重新铺回旧版快照再排期重试。
+                        renderCachedShell(activeTarget);
                         scheduleReconnect();
                     } else if (!pageReady && tryShowCachedShell(connectGeneration.get())) {
                         scheduleReconnect();
@@ -273,6 +284,21 @@ public class MainActivity extends Activity {
 
         setContentView(root);
         captureIncomingIntent(getIntent(), false);
+
+        // 旧版 Solid 页面及其 P22 DOM 快照不属于这里的命名空间；升级后一次性失效它们，
+        // 避免真实页面或弱网壳继续显示已经回滚掉的暖灰/蓝主题。server_url/server_token 原样保留。
+        if (prefs().getInt(PREF_WEB_CACHE_REVISION, 0) != WEB_CACHE_REVISION) {
+            prefs().edit()
+                .remove(PREF_CACHED_HTML)
+                .remove(PREF_CACHED_HTML_URL)
+                .putInt(PREF_WEB_CACHE_REVISION, WEB_CACHE_REVISION)
+                .apply();
+            webView.clearCache(true);
+            ws.setCacheMode(WebSettings.LOAD_NO_CACHE);
+            forceFreshUiLoad = true;
+        } else {
+            ws.setCacheMode(WebSettings.LOAD_DEFAULT);
+        }
 
         String savedUrl = prefs().getString("server_url", "");
         String savedTok = prefs().getString("server_token", "");

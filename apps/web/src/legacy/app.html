@@ -1,0 +1,433 @@
+<div class="app">
+  <div class="backdrop" id="backdrop" onclick="toggleSidebar(false)"></div>
+
+  <aside class="sidebar" id="sidebar">
+    <div class="brand">
+      <img src="/icon.svg" alt="PocketAgent" />
+      <div style="min-width:0">
+        <div class="brand-title">PocketAgent</div>
+        <div class="brand-sub"><span class="dot" id="connDot"></span><span id="connText">实时连接中</span></div>
+      </div>
+    </div>
+
+    <div class="nav-group">
+      <button class="nav-btn active" data-view="chat" onclick="switchView('chat')">
+        <span>💬 对话与任务</span>
+        <span class="badge warn" id="approvalBadge" style="display:none">0</span>
+      </button>
+      <button class="nav-btn" data-view="butler" onclick="switchView('butler')">
+        <span>🌅 今日管家</span>
+        <span class="badge" id="todoBadge">0</span>
+      </button>
+      <button class="nav-btn" data-view="persona" onclick="switchView('persona')">
+        <span>🧠 懂我的画像</span>
+        <span class="badge" id="memBadge">0</span>
+      </button>
+      <button class="nav-btn" data-view="settings" onclick="switchView('settings')">
+        <span>⚡ 模型与连接</span>
+      </button>
+    </div>
+
+    <div class="section-head">
+      <span>会话列表（并发隔离）</span>
+      <button class="icon-btn" onclick="createNewThread()">+ 新建</button>
+    </div>
+    <div class="thread-list" id="threadList"></div>
+    <div class="archive-section" id="archiveSection" style="display:none">
+      <button class="archive-toggle" onclick="toggleArchivedList()">
+        <span id="archiveToggleLabel">📦 已归档会话 (0)</span>
+        <span id="archiveChevron">▸</span>
+      </button>
+      <div class="archive-list" id="archivedThreadList" style="display:none"></div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button class="menu-toggle" onclick="toggleSidebar()" aria-label="菜单">☰</button>
+        <div class="topbar-title" id="topTitle"># default</div>
+        <span class="topbar-status" id="topThinkingBadge">
+          <span class="pulse" style="width:6px;height:6px"></span>
+          <span class="topbar-status-text" id="topThinkingText">思考中</span>
+        </span>
+      </div>
+      <div class="topbar-right" id="topbarChatControls">
+        <button class="icon-btn" onclick="exportSessionMarkdownUI()" title="导出当前会话为 Markdown 文档">📥</button>
+        <div class="model-dropdown" id="modelDropdown">
+          <button class="pill-btn" id="modelPillBtn" onclick="toggleModelMenu(event)" title="切换当前会话模型">
+            <span id="modelPillLabel">✨ 默认</span>
+            <span style="opacity:.65;font-size:10px;flex-shrink:0">▾</span>
+          </button>
+          <div class="model-menu" id="modelMenu"></div>
+        </div>
+      </div>
+    </header>
+
+    <!-- 1. 对话视图（任务条与授权卡片严格归属在对话视图内部，切其他 Tab 不残留） -->
+    <section class="view active" id="view-chat">
+      <div class="approval-stack" id="approvalStack"></div>
+      <div class="task-strip" id="taskStrip"></div>
+      <div class="messages" id="messages"></div>
+      <div class="composer-wrap">
+        <div class="img-previews" id="imgPreviews"></div>
+        <div class="composer">
+          <input type="file" id="imgInput" accept="image/*,.pdf,.docx,.xlsx,.pptx" multiple style="display:none" onchange="handleFiles(this.files)" />
+          <button class="icon-btn" onclick="document.getElementById('imgInput').click()" title="上传图片或文档（PDF/Word/Excel/PPT）">📎</button>
+          <button class="icon-btn" id="voiceBtn" onclick="toggleVoiceInput()" title="语音输入转文字">🎤</button>
+          <textarea id="chatInput" rows="1" placeholder="输入问题或交代事务…"></textarea>
+          <button class="btn primary" id="sendBtn" onclick="sendMessage()">发送</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. 今日管家视图 -->
+    <section class="view" id="view-butler">
+      <div class="page">
+        <div class="grid">
+          <div class="card full">
+            <div class="card-head">
+              <h3 class="card-title">🌅 早间简报与晚间复盘</h3>
+              <div style="display:flex;gap:6px;flex-wrap:wrap">
+                <button class="btn primary" onclick="loadBriefing('morning')">生成早报</button>
+                <button class="btn" onclick="loadBriefing('evening')">晚间复盘</button>
+                <button class="btn" id="speakBriefBtn" onclick="toggleSpeakBriefing()" style="display:none">🔊 朗读</button>
+              </div>
+            </div>
+            <div id="briefingBox" style="font-size:13.5px;line-height:1.65;color:var(--muted)">
+              点击上方按钮，汇总你的当前主线、今日日程、待办优先级与长期目标进展。
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head"><h3 class="card-title">✅ 待办清单（GTD）</h3></div>
+            <div class="row">
+              <input class="input" id="newTodoTitle" placeholder="新增待办事项…" onkeydown="if(event.key==='Enter')addTodoUI()" />
+            </div>
+            <div class="row" style="justify-content:space-between">
+              <select class="select-sm" id="newTodoPri">
+                <option value="high">🔥 高优</option>
+                <option value="medium" selected>📌 普通</option>
+                <option value="low">🌱 低优</option>
+              </select>
+              <button class="btn primary" onclick="addTodoUI()">添加待办</button>
+            </div>
+            <div id="todoListBox"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head"><h3 class="card-title">🎯 长期个人目标</h3></div>
+            <div class="row">
+              <input class="input" id="newGoalTitle" placeholder="立一个跨周/跨月长期目标…" onkeydown="if(event.key==='Enter')addGoalUI()" />
+              <button class="btn primary" onclick="addGoalUI()">立项</button>
+            </div>
+            <div id="goalListBox"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head"><h3 class="card-title">⏰ 持久化定时提醒</h3></div>
+            <div class="row">
+              <input class="input" id="newSchedWhen" placeholder="触发时间：如 每周五 16:30 / 明天 09:00" />
+            </div>
+            <div class="row">
+              <input class="input" id="newSchedText" placeholder="提醒事项内容…" onkeydown="if(event.key==='Enter')addSchedUI()" />
+              <button class="btn primary" onclick="addSchedUI()">排定</button>
+            </div>
+            <div id="schedListBox"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head"><h3 class="card-title">📒 随手记（开销 / 健康 / 灵感）</h3></div>
+            <div class="row">
+              <select class="select-sm" id="newLogCat">
+                <option value="expense">💰 记账</option>
+                <option value="health">🏃 健康</option>
+                <option value="idea">💡 灵感</option>
+              </select>
+              <input class="input" id="newLogAmt" type="number" step="0.01" placeholder="金额/数值（可选）" />
+            </div>
+            <div class="row">
+              <input class="input" id="newLogSummary" placeholder="摘要：如 午餐牛肉面 / 跑步 5 公里" onkeydown="if(event.key==='Enter')addLogUI()" />
+              <button class="btn primary" onclick="addLogUI()">记一笔</button>
+            </div>
+            <div id="logListBox"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. 个人画像与记忆视图 -->
+    <section class="view" id="view-persona">
+      <div class="page">
+        <div class="grid">
+          <div class="card full">
+            <div class="card-head">
+              <h3 class="card-title">🧠 它眼中的你（个人记忆库）</h3>
+              <span class="tag" id="personaStatsTag">加载中…</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:4px 0 10px;font-size:12.5px;color:var(--muted)">
+              <span>语义向量引擎：<code id="embedSpecTag" style="font-size:12px">加载中…</code></span>
+              <button class="icon-btn" id="reindexBtn" onclick="reindexEmbeddingsUI()" title="切换或升级向量模型后，用当前引擎重算全部记忆的语义向量">🔄 重建语义索引</button>
+            </div>
+            <div class="filter-pills" id="memLayerPills">
+              <button class="filter-pill active" data-layer="" onclick="setMemLayerFilter('')">全部记忆</button>
+              <button class="filter-pill" data-layer="persona" onclick="setMemLayerFilter('persona')">L1 核心画像</button>
+              <button class="filter-pill" data-layer="episodic" onclick="setMemLayerFilter('episodic')">L2 情景经历</button>
+              <button class="filter-pill" data-layer="semantic" onclick="setMemLayerFilter('semantic')">L3 人物与偏好</button>
+            </div>
+            <div class="row">
+              <input class="input" id="memSearchInput" placeholder="搜索记忆关键词（如：老周、咖啡、汇报习惯）…" oninput="loadMemoriesUI()" />
+            </div>
+            <details style="margin:6px 0 12px;border:1px solid var(--border);border-radius:10px;padding:9px 12px;background:var(--panel-subtle)">
+              <summary style="cursor:pointer;font-size:13px;font-weight:600;color:var(--accent)">+ 手动补充或覆写一条长期记忆</summary>
+              <div style="margin-top:10px">
+                <div class="row">
+                  <select class="select-sm" id="newMemLayer">
+                    <option value="persona">L1 核心画像</option>
+                    <option value="semantic">L3 人物/偏好</option>
+                    <option value="episodic">L2 重要经历</option>
+                  </select>
+                  <input class="input" id="newMemKey" placeholder="主题键（如 style/tone 或 person/老王）" />
+                </div>
+                <div class="row" style="margin-bottom:0">
+                  <input class="input" id="newMemContent" placeholder="希望助理长期记住的事实、边界或习惯…" />
+                  <button class="btn primary" onclick="addMemoryUI()">保存记忆</button>
+                </div>
+              </div>
+            </details>
+            <div id="memoryListBox"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. 模型与设置视图 -->
+    <section class="view" id="view-settings">
+      <div class="page">
+        <div class="grid">
+          <div class="card full">
+            <div class="card-head">
+              <h3 class="card-title">📱 跨端连接与访问口令</h3>
+              <span class="tag" id="lanStatusTag">检测中…</span>
+            </div>
+            <div id="connInfoBox" style="font-size:13.5px;line-height:1.65">加载中…</div>
+          </div>
+
+          <div class="card full" id="namedTunnelCard">
+            <div class="card-head">
+              <h3 class="card-title">🌐 固定域名隧道（Named Tunnel）</h3>
+              <div class="tunnel-tags">
+                <span class="tag" id="namedTunnelModeBadge">检测中…</span>
+                <span class="tag" id="namedTunnelRunBadge">检测中…</span>
+              </div>
+            </div>
+            <div class="tunnel-summary">
+              <div class="tunnel-summary-item">
+                <span class="tunnel-label">固定域名</span>
+                <span class="tunnel-value" id="namedTunnelDomainValue">加载中…</span>
+              </div>
+              <div class="tunnel-summary-item">
+                <span class="tunnel-label">Cloudflare Token</span>
+                <span class="tunnel-value" id="namedTunnelTokenValue">加载中…</span>
+              </div>
+            </div>
+            <div id="namedTunnelStatusNotices" aria-live="polite"></div>
+            <div class="tunnel-field">
+              <label for="tunnel-public-domain">固定公网域名</label>
+              <input class="input" id="tunnel-public-domain" type="url" value="" placeholder="https://pa.example.com" autocomplete="off" autocapitalize="off" spellcheck="false" disabled>
+              <div class="tunnel-hint">仅支持 https 公网 origin，不含端口、路径、查询参数或账号密码。留空保存可关闭固定域名。</div>
+            </div>
+            <div class="tunnel-field">
+              <label for="tunnel-cloudflare-token">Cloudflare Tunnel Token</label>
+              <input class="input" id="tunnel-cloudflare-token" type="password" value="" placeholder="粘贴 Named Tunnel 的 Token" autocomplete="new-password" autocapitalize="off" spellcheck="false" disabled>
+              <div class="tunnel-hint">留空保存会保留已有 Token，不会把掩码写回。Token 只写入状态目录的受保护文件，不回显、不存入浏览器存储或任务日志；但会出现在本机 cloudflared 进程参数中，同机进程可见。此处的访问口令与 Cloudflare Token 是两套凭据。</div>
+            </div>
+            <div class="row tunnel-actions">
+              <button class="btn primary" id="saveNamedTunnelBtn" type="button" onclick="saveTunnelConfigUI()" disabled>保存并应用</button>
+              <button class="btn danger" id="clearNamedTokenBtn" type="button" onclick="clearTunnelTokenUI()" hidden disabled>清除 Token</button>
+            </div>
+            <div class="tunnel-notice" id="namedTunnelNotice" role="status" aria-live="polite" hidden></div>
+            <div class="tunnel-hint">在 Cloudflare 侧创建 Named Tunnel 并配置公共主机名的 DNS 路由后，在这里填写该主机名与 Tunnel Token。保存后立即热生效并写入状态目录，容器重启后会继续使用同一固定域名。公网部署请务必设置访问口令 POCKETAGENT_TOKEN。</div>
+          </div>
+
+          <div class="card full">
+            <div class="card-head">
+              <h3 class="card-title">🔑 模型提供商与 API Key</h3>
+              <button class="btn primary" onclick="toggleProviderForm()">+ 配置 Key</button>
+            </div>
+            <div id="providerFormWrap" style="display:none;margin-bottom:14px;padding:13px;border-radius:12px;border:1px solid var(--border);background:var(--panel-subtle)">
+              <div style="font-size:12px;color:var(--muted);margin-bottom:8px">一键填入常用厂商模板（密钥将加密权限写入本机 <code>~/.pocketagent/.env</code>，绝不进代码库）：</div>
+              <div class="filter-pills" style="margin-bottom:10px">
+                <button class="filter-pill" onclick="fillProviderPreset('deepseek')">DeepSeek 官方</button>
+                <button class="filter-pill" onclick="fillProviderPreset('claude')">Anthropic Claude</button>
+                <button class="filter-pill" onclick="fillProviderPreset('openai')">OpenAI 官方</button>
+                <button class="filter-pill" onclick="fillProviderPreset('siliconflow')">硅基流动 (含 bge/Qwen)</button>
+                <button class="filter-pill" onclick="fillProviderPreset('ollama')">本地 Ollama (免 Key)</button>
+              </div>
+              <div class="row">
+                <input class="input" id="provName" placeholder="提供商标识（如 deepseek / claude）" />
+                <select class="select-sm" id="provProto">
+                  <option value="openai-completions">OpenAI 兼容 (/chat)</option>
+                  <option value="openai-responses">OpenAI Responses</option>
+                  <option value="anthropic-messages">Anthropic 原生</option>
+                </select>
+              </div>
+              <div class="row">
+                <input class="input" id="provBaseUrl" placeholder="接口 Base URL（如 https://api.deepseek.com/v1）" />
+              </div>
+              <div class="row">
+                <input class="input" id="provKeyEnv" placeholder="环境变量名（如 DEEPSEEK_API_KEY）" />
+                <input class="input" id="provApiKey" type="password" placeholder="填入个人 API Key（留空保留原密钥）" />
+              </div>
+              <div class="row">
+                <input class="input" id="provModels" placeholder="可用模型 ID（逗号分隔，如 deepseek-chat, deepseek-reasoner）" />
+              </div>
+              <div class="row" style="justify-content:space-between;margin-bottom:4px">
+                <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;cursor:pointer">
+                  <input type="checkbox" id="provApplyRoles" checked />
+                  <span>同时设为默认主力模型（自动绑定 smart / fast / reasoning 槽位）</span>
+                </label>
+                <div style="display:flex;gap:8px;flex-wrap:wrap">
+                  <button class="btn" onclick="testProviderUI()">⚡ 测试连通性</button>
+                  <button class="btn primary" onclick="saveProviderUI()">保存并立即生效</button>
+                </div>
+              </div>
+              <div id="provTestStatus" style="font-size:12px;margin-top:6px"></div>
+            </div>
+            <div id="providersListBox">加载中…</div>
+          </div>
+
+          <div class="card full">
+            <div class="card-head">
+              <h3 class="card-title">📂 本地知识库挂载</h3>
+              <button class="btn primary" onclick="toggleVaultForm()">+ 挂载目录</button>
+            </div>
+            <div style="font-size:12px;color:var(--muted);margin:-6px 0 10px">支持直接检索阅读 Markdown、Word (.docx)、Excel (.xlsx)、PPT 与 PDF</div>
+            <div id="vaultFormWrap" style="display:none;margin-bottom:14px;padding:13px;border-radius:12px;border:1px solid var(--border);background:var(--panel-subtle)">
+              <div class="row">
+                <input class="input" id="vaultName" placeholder="短名（如 notes / interview）" />
+                <select class="select-sm" id="vaultMode">
+                  <option value="readonly">🔒 只读模式 (安全)</option>
+                  <option value="readwrite">✏️ 允许读写归档</option>
+                </select>
+              </div>
+              <div class="row">
+                <input class="input" id="vaultPath" placeholder="本地目录路径（可点右侧直接浏览选择）" />
+                <button type="button" class="btn" onclick="openDirPickerUI()">📂 选择目录</button>
+              </div>
+              <div class="row" style="margin-bottom:0">
+                <input class="input" id="vaultDesc" placeholder="用途说明（可选，如：个人面试笔记与简历库）" />
+                <button class="btn primary" onclick="saveVaultUI()">保存挂载</button>
+              </div>
+            </div>
+            <div id="vaultsListBox">加载中…</div>
+          </div>
+
+          <div class="card full">
+            <div class="card-head">
+              <h3 class="card-title">🔌 MCP 外部工具服务管理</h3>
+              <button class="btn primary" onclick="toggleMcpForm()">+ 添加 MCP</button>
+            </div>
+            <div id="mcpFormWrap" style="display:none;margin-bottom:14px;padding:13px;border-radius:12px;border:1px solid var(--border);background:var(--panel-subtle)">
+              <div class="row">
+                <input class="input" id="mcpName" placeholder="服务名（如 github / filesystem）" />
+                <select class="select-sm" id="mcpTransport" onchange="onChangeMcpTransport()">
+                  <option value="stdio">本地命令 (stdio)</option>
+                  <option value="http">远端 HTTP</option>
+                </select>
+                <select class="select-sm" id="mcpTrust">
+                  <option value="ask">🔒 每次询问</option>
+                  <option value="allow">✅ 自动放行</option>
+                </select>
+              </div>
+              <div class="row" id="mcpStdioRow">
+                <input class="input" id="mcpCommand" placeholder="启动命令（如 npx）" style="flex:0 1 130px" />
+                <input class="input" id="mcpArgs" placeholder="参数（空格分隔，如 -y @modelcontextprotocol/server-memory）" />
+              </div>
+              <div class="row" id="mcpHttpRow" style="display:none">
+                <input class="input" id="mcpUrl" placeholder="HTTP MCP 地址（如 http://127.0.0.1:8080/mcp）" />
+              </div>
+              <div class="row" style="justify-content:flex-end;margin-bottom:0">
+                <button class="btn primary" onclick="saveMcpUI()">连接并保存</button>
+              </div>
+            </div>
+            <div id="mcpListBox">加载中…</div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h3 class="card-title">⚡ 多模型角色分层路由</h3>
+              <button class="icon-btn" onclick="refreshModelsUI(true)">刷新模型目录</button>
+            </div>
+            <div id="rolesBox"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head"><h3 class="card-title">📊 Token 与自动容灾统计</h3></div>
+            <div id="usageBox"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head"><h3 class="card-title">🌙 夜间免打扰与安全口令</h3></div>
+            <div class="row">
+              <input class="input" id="quietStart" placeholder="23:00" value="23:00" style="flex:1 1 80px" />
+              <span style="color:var(--muted);font-size:13px">至</span>
+              <input class="input" id="quietEnd" placeholder="08:00" value="08:00" style="flex:1 1 80px" />
+              <button class="btn primary" onclick="saveQuietUI()">保存时段</button>
+            </div>
+            <div class="row" style="margin-top:10px;margin-bottom:4px">
+              <input class="input" id="tokenInput" type="password" placeholder="当前浏览器口令（Bearer Token）" />
+              <button class="btn" onclick="saveTokenUI()">更新</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <nav class="bottom-nav">
+      <button class="active" data-bview="chat" onclick="switchView('chat')">
+        <span class="bnav-dot" id="bnavApprDot"></span>
+        <span>💬</span><span>对话</span>
+      </button>
+      <button data-bview="butler" onclick="switchView('butler')"><span>🌅</span><span>管家</span></button>
+      <button data-bview="persona" onclick="switchView('persona')"><span>🧠</span><span>画像</span></button>
+      <button data-bview="settings" onclick="switchView('settings')"><span>⚡</span><span>设置</span></button>
+    </nav>
+  </main>
+</div>
+
+<div class="pa-modal-mask" id="paModalMask" onclick="if(event.target===this)closePaModal(null)">
+  <div class="pa-modal">
+    <div class="pa-modal-title" id="paModalTitle"></div>
+    <div class="pa-modal-desc" id="paModalDesc"></div>
+    <input class="input" id="paModalInput" />
+    <div class="pa-modal-actions">
+      <button class="btn" id="paModalCancelBtn" onclick="closePaModal(null)">取消</button>
+      <button class="btn primary" id="paModalOkBtn" onclick="confirmPaModal()">确定</button>
+    </div>
+  </div>
+</div>
+
+<div class="ui-select-mask" id="uiSelectMask" onclick="if(event.target===this)closeUiSelect()">
+  <div class="ui-select-pop" id="uiSelectPop"></div>
+</div>
+
+<div class="pa-modal-mask" id="dirPickerMask" onclick="if(event.target===this)closeDirPickerUI()">
+  <div class="dir-modal">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px">
+      <div class="pa-modal-title" style="margin:0">📂 选择服务器文件夹</div>
+      <button type="button" class="icon-btn" id="macNativeDirBtn" style="display:none;color:var(--accent)" onclick="triggerMacFinderPicker()">🖥 用访达选…</button>
+    </div>
+    <div class="filter-pills" id="dirShortcutsBox" style="margin-bottom:8px"></div>
+    <div class="dir-path-bar">
+      <span class="dir-path-text" id="dirCurrentPath">~</span>
+      <button type="button" class="icon-btn" id="dirUpBtn" onclick="browseDirUp()">⬆️ 上级</button>
+    </div>
+    <div class="dir-list" id="dirListBox">加载目录中…</div>
+    <div class="pa-modal-actions" style="margin-top:12px">
+      <button type="button" class="btn" onclick="closeDirPickerUI()">取消</button>
+      <button type="button" class="btn primary" onclick="confirmDirPickerUI()">✓ 选择当前目录</button>
+    </div>
+  </div>
+</div>
+<div class="pa-toast" id="paToast"></div>

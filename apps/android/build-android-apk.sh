@@ -56,7 +56,7 @@ echo "▸ [1/4] 编译 Android 资源与自适应桌面图标…"
   --java "${WORK}/gen" \
   --min-sdk-version 26 \
   --target-sdk-version 35 \
-  --version-code 14 \
+  --version-code 15 \
   --version-name "0.8.0" \
   -o "${WORK}/unaligned.apk" \
   "${WORK}/compiled_res/res.zip"
