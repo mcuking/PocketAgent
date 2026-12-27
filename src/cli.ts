@@ -1559,6 +1559,9 @@ const command = process.argv[2];
 if (command === "serve") {
   const { runServe } = await import("./serve.js");
   await runServe(process.argv.slice(3));
+} else if (command === "node") {
+  const { runNodeCommand } = await import("./node-bridge.js");
+  await runNodeCommand(process.argv.slice(3));
 } else {
   await main();
 }

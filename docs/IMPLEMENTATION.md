@@ -624,6 +624,52 @@ Agent 接的是真实文件和真实命令，这是它区别于聊天机器人�
 - `docker-compose.yml`：`init: true` 使用 tini，`restart: unless-stopped`，30 秒停止宽限，仅宿主 `127.0.0.1:4318` 发布，绑定专用 `./pocketagent-data` 卷。容器内环境为生产模式、状态根 `/data/.pocketagent`、监听 `0.0.0.0:4318`。Docker 守护进程和宿主状态仍决定真实可用性，不保证桌面/手机常驻。
 - Node 环境文件解析的 raw 限制：`#` 可截断值、整值首尾成对引号会被剥一层。访问口令/模型 Key 经 Node 加载，Cloudflare Token 由管理器直接读状态文件，但后者重启读回也可能与首次保存值不一致；这是未改动共享 `.env` 格式的已知限制，应使用控制台原始 Token 与 URL-safe 访问口令。启动日志含带访问口令的登录链接，需保护日志。
 
+## 附录 E：P21 端云协同执行节点协议
+
+**实现状态：源码与同进程真实回环 HTTP 自动化验证完成；真实 Cloudflare 隧道、Docker 部署、家用 Mac 原生日历/提醒（真实 `osascript`）以及合盖休眠/唤醒场景均未验收。** 测试里的原生工具是本地替身，知识库沙箱与本地权限管理使用真实实现。
+
+### 为什么云端只保留代理
+
+云主机无法读取家里 Mac 的笔记库，也不应该保存 Mac 的 AppleScript 执行能力。因此 `src/tools.ts` 把同一组工具名分成两侧：云端 `createRemoteNodeTools(hub)` 只生成 `macos_calendar`、`macos_reminders`、`mac_vault_search`、`mac_vault_read` 四个代理，`serve.ts` 只把这些代理注册到云端 `ToolRegistry`；Mac 侧 `getNodeLocalTools()` 才持有真实实现。云端的原生工具不可用时只补本地化的占位元数据，不会调用 `osascript`。真正的调用必须经云端 `NodeBridgeHub.invoke()` 写入 SSE，由 Mac 的 `NodeConnector` 在同一进程的 `PermissionManager`、真实工作区与 `VaultManager` 内执行，再把结果回传。
+
+`ServerOptions.nodeBridge?: NodeBridgeHub` 允许测试或调用方注入节点中心；`ServerHandle.nodeBridge` 返回实际使用的实例，省略时由 `startServer` 创建默认实例 `NodeBridgeHub`。不论实例由谁创建，服务关闭时都会调用它的 `close()`。`serve.ts` 自己创建 hub、注册四个代理，并把 hub 与真实权限管理器传给 `startServer`。注意：`serve.ts` 的工具栏是云端代理集，不应同时注册本机原生工具；需要在本机执行这四个工具的 Mac 由 `pocketagent node --connect ...` 独立启动，它动态加载真实配置、知识库、工具与权限管理器。
+
+### 鉴权边界
+
+- 节点路由复用服务的 `POCKETAGENT_TOKEN`，但比普通浏览器 API 更严格：`/nodes`、`/nodes/register`、`/nodes/stream`、`/nodes/result` 只接受完全匹配的 `Authorization: Bearer <token>` 请求头，**不接受 URL 查询串口令**。服务未配置口令时直接返回 503 `NODE_AUTH_NOT_CONFIGURED`，避免把无口令 API 误当作节点通道已就绪；口令错误或缺失返回 401 `NODE_UNAUTHORIZED`。
+- `POST /nodes/register` 校验 JSON 与允许的工具白名单；成功返回 `{ nodeId, heartbeatIntervalMs }`，不返回口令。可选的重连 `nodeId` 必须已存在；重复会话会先让旧 SSE 下线并使旧挂起调用以离线错误结束。`GET /nodes/stream?nodeId=...` 是云端到 Mac 的 SSE 下行流，事件为 `ready`、`call`（数据 `{ callId, tool, args }`）以及注释心跳；未知节点 404。`POST /nodes/result` 以 `callId`、`nodeId`、`ok` 与 `result`/`error` 回传，未知调用 404、节点不匹配 403。`GET /nodes` 列出脱敏节点元数据。请求解析或校验错误返回对应 4xx 安全文案；未知异常只返回固定 500，不把堆栈或口令写进响应。
+- 发现/重连失败只暴露状态与脱敏诊断；`redactNodeSecret()` 会把任意回显中的口令替换成 `[REDACTED]`，URL 归一化错误也不回显原始输入。访问口令只放在请求头，不拼进连接 URL。
+
+### 离线为什么是毫秒级
+
+`NodeBridgeHub` 在内存中记录节点及能力，不持久化待办调用。调用时若没有在线的、具备该工具的节点，`invoke()` 立即以 `NodeOfflineError` 拒绝，代理捕获后直接返回固定文本：
+
+`Mac 本地节点当前离线/合盖，请开盖后再读取本机文件`
+
+这条路径不等网络、不排队、不回退到云端执行，也不触碰聊天、记忆、待办、日程或联网搜索通路。节点在调用中途断线时，`detachStream()` 会立刻让该节点的所有挂起调用以同一离线提示拒绝；超时则是另一条有界失败路径（默认 60 秒，`NodeToolTimeoutError`），不会无限挂起 Agent。默认最多 128 个节点记录、256 个挂起调用，超出注册容量或挂起上限分别返回 503/429；已离线节点记录在需要时被淘汰。这些是有意的资源上限，不是持久队列或跨重启可靠投递。
+
+### Mac 出站、重连与幂等
+
+1. `pocketagent node --connect https://pa.example.com --token ...` 由 `src/cli.ts` 懒加载 `runNodeCommand`。连接地址只允许 HTTPS；仅回环地址（`localhost`、`127.0.0.1`、`[::1]`）允许 HTTP 便于本机联调。地址不能内嵌凭据、查询串或 fragment。命令上报本机可用的四个工具描述，主动外连，不需要公网 IP、入站端口映射或路由器转发。
+2. 连接器先 `POST /nodes/register`，再用带鉴权头的 `GET /nodes/stream?nodeId=...` 保持出站 SSE。注册/建流失败、网络断开或 Mac 休眠导致读取结束后进入 `backoff`，有界指数退避从约 500ms 起步、翻倍、封顶 30 秒，并带 ±20% 抖动；停止信号可中断等待。**只有稳定在线至少 5 秒的连接才清零失败计数**，因此服务器刚接受 SSE 就断开的抖动也会递增退避，而不是反复每 500ms 重试。服务端每 15 秒发心跳并观察写入失败；连续重连会复用已知 `nodeId`，旧身份失效时重新注册。
+3. 每个 `callId` 在 Mac 端有有界结果缓存（默认记住 1024 个已完成调用），重复派发同一调用直接重放结果而不重复执行本地副作用；同时重复的在途调用被忽略。注册/结果网络失败不会假装成功，也不能保证断线瞬间的跨重启恰好一次语义；原生写入操作仍取决于本地工具与权限实现。
+4. 状态与错误输出一律脱敏；连接器不使用 `console` 打印口令。交互终端仅对真实 TTY 打开逐次审批，`y` 允许本次、`a` 本会话永久允许、其他拒绝；非 TTY 的 `ask` 由权限管理器直接拒绝。每次打开/拒绝写本地审计日志（尽力而为，不保证落盘成功）。
+
+### 口令来源与 argv 警告
+
+`parseNodeCliArgs()` 支持 `--token <值>`、`--token=<值>`、`POCKETAGENT_TOKEN` 与 `--token-file <路径>`，多个来源同时存在时后者覆盖前者；口令文件会剥 BOM、首尾空白与换行，空口令会安全报错。**显式 `--token` 会出现在进程 argv，同机用户或进程监控可能读到；生产更推荐环境变量或 `--token-file`。** 口令文件应设为仅当前用户可读（例如 `chmod 600`），当前实现**不强制检查文件权限**；解析错误、帮助文本与文件名错误都不会回显口令或原始位置参数。`--name`、`--node-id`、`--connect`、`--help` 的取值校验同样使用固定安全文案。
+
+### 本机权限与知识库沙箱没有绕过
+
+- 本地执行器只对显式 `decision === "allow"` 的权限结果放行；缺失、畸形或异常返回一律按拒绝处理，并返回安全原因。日历/提醒默认策略仍为 `ask`，不会因为来自云端就静默放行。`mac_vault_search` / `mac_vault_read` 的默认策略为 `allow`，但只允许访问配置中挂载的知识库目录：`VaultManager` 拒绝 `..`、越界绝对路径、只读挂载写入以及指向挂载根之外的符号链接；搜索有词元、数量与遍历深度上限，并跳过依赖/隐藏缓存目录。读取结果按行号截取并对过长内容给出续读提示。实际挂载与权限表仍由 Mac 用户控制。
+- 未知工具、非法参数、执行抛错或超时都收敛为有界错误结果；本地执行异常不会拖垮连接器主循环。云端只拿回文本结果，不获得本地进程执行入口。
+
+### 测试证据与未验收边界
+
+- `test/node-bridge-p21.test.ts`（21 条）在同一进程启动真实 `startServer` 与真实 `NodeConnector`，经真实 loopback HTTP 完成注册、SSE 派发、结果回传、断线重连、短命 SSE 指数退避、超时、重复调用幂等、恶意权限返回拒绝、真实 `PermissionManager` 审计、真实 `VaultManager` 读取与符号链接逃逸拦截，以及离线调用立即返回精确中文提示的毫秒级测量。`test/node-bridge-cli-p21.test.ts`（9 条）覆盖参数/环境/口令文件优先级、脱敏、URL 校验、帮助文案与确定性退避计算。全套 `npx vitest run` 在本次改动后为 **35 个文件、330 条通过、2 条跳过**；`npx tsc -p tsconfig.json --noEmit` 通过。
+- 服务关闭先关闭节点 hub、通知并结束客户端 SSE，再停止接收新连接与回收空闲 keep-alive；若 250ms 内仍有不配合的套接字则强制关闭，避免对端不结束连接拖住进程退出。这里的强制回收意味着极慢的普通请求在服务明确关闭时也可能被截断，不保证优雅排空全部在途业务。
+- **未执行的真实环境验收**：真实 Cloudflare 固定域名/隧道上的长连接与代理超时、Docker 镜像及容器重启后的 Mac 节点重连、家中 Mac 与云主机的跨公网 NAT/休眠唤醒实测，以及真实 macOS 日历/提醒 `osascript` 授权与写入。自动化测试只证明源码协议、真实回环 HTTP、真实权限/知识库沙箱与降级路径；不能据此宣称生产云部署或原生端到端已验收。P21 路线状态与限制同样以 [ROADMAP.md](ROADMAP.md) 为准。
+
 ## 延伸阅读
 
 - 路线与阶段取舍：[ROADMAP.md](ROADMAP.md)

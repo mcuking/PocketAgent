@@ -33,6 +33,8 @@ import {
   ScopedMemory,
   PermissionManager,
   ToolRegistry,
+  NodeBridgeHub,
+  registerRemoteNodeTools,
   ensureStateDir,
   loadConfig,
 } from "./index.js";
@@ -140,6 +142,9 @@ export async function runServe(argv: string[]): Promise<void> {
   };
   const toolRegistry = new ToolRegistry();
   toolRegistry.registerAll(mcpTools);
+  // P21：云端只注册代理；真正的本机读取/写入由出站 NodeConnector 在 Mac 执行。
+  const nodeBridge = new NodeBridgeHub();
+  registerRemoteNodeTools(toolRegistry, nodeBridge);
 
   const router = new Router({
     llm,
@@ -218,6 +223,7 @@ export async function runServe(argv: string[]): Promise<void> {
     toolRegistry,
     permissions,
     stateDir,
+    nodeBridge,
     defaultThread: "default",
     runOptions: {
       registry: toolRegistry,

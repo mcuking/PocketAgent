@@ -48,6 +48,7 @@ import type { ToolRegistry } from "./tools.js";
 import type { PermissionManager } from "./permissions.js";
 import type { Task } from "./types.js";
 import { createEvent } from "./events.js";
+import { NodeBridgeError, NodeBridgeHub } from "./node-bridge.js";
 
 // 应用图标与 PWA manifest（原 web-ui.ts 随 SolidJS 重写删除后，由 server 自持有）
 const APP_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
@@ -103,6 +104,8 @@ export interface ServerOptions {
   permissions?: PermissionManager;
   /** 配置持久化目录（传入后界面修改模型槽位与提供商 Key 会自动落盘；单测不传则仅改内存不污染真机） */
   stateDir?: string;
+  /** P21 端云执行节点桥接中心；省略时创建并随本服务关闭的默认实例 */
+  nodeBridge?: NodeBridgeHub;
   /** 投递任务时附带的执行参数（工具、权限、步数等） */
   runOptions?: Parameters<Router["planAndSubmit"]>[2];
   /** 是否把任务开始就返回的默认会话名写进响应 */
@@ -112,6 +115,8 @@ export interface ServerOptions {
 export interface ServerHandle {
   url: string;
   port: number;
+  /** 当前服务使用的节点桥接中心（默认由 startServer 创建） */
+  nodeBridge: NodeBridgeHub;
   /** 向所有在线客户端 SSE 流广播一条主动管家通知 */
   broadcastProactive(notice: ProactiveNotification): void;
   close(): Promise<void>;
@@ -245,6 +250,7 @@ function extractPayload(raw: string, contentType: string): Payload {
 export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
   const { router } = opts;
   const token = opts.token?.trim();
+  const nodes = opts.nodeBridge ?? new NodeBridgeHub();
   const sseClients = new Set<http.ServerResponse>();
   /** 2KB 注释垫片：冲破 Cloudflare / Nginx / 运营商反代的 4KB 小包缓冲，确保 SSE 帧 0 延迟送达手机 */
   const ssePad = `:${" ".repeat(2048)}\n`;
@@ -401,8 +407,100 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
         return;
       }
 
-      if (!authorized(req, url)) {
+      // P21 节点通道的凭据比普通浏览器 API 更严格：只接受 Authorization
+      // 请求头，绝不从 URL 查询串读取口令；未配置口令时直接关闭该通道。
+      if (path.startsWith("/nodes/") || path === "/nodes") {
+        if (!token) {
+          json(res, 503, { error: "节点通道未配置访问口令，已禁用", code: "NODE_AUTH_NOT_CONFIGURED" });
+          return;
+        }
+        if (req.headers.authorization !== `Bearer ${token}`) {
+          json(res, 401, { error: "未授权：节点通道需要 Authorization: Bearer <token>", code: "NODE_UNAUTHORIZED" });
+          return;
+        }
+      } else if (!authorized(req, url)) {
         json(res, 401, { error: "未授权：需要 Authorization: Bearer <token>" });
+        return;
+      }
+
+      // P21：端云协同节点通道。与普通 API 共用同一访问口令；客户端只通过
+      // Authorization 头携带 Bearer，节点 ID 可出现在查询串，令牌不进入 URL。
+      if (path.startsWith("/nodes/") || path === "/nodes") {
+        const respondNodeError = (err: unknown): void => {
+          if (res.headersSent) {
+            res.end();
+            return;
+          }
+          if (err instanceof NodeBridgeError) {
+            json(res, err.status, {
+              error: err.message,
+              ...(err.code ? { code: err.code } : {}),
+            });
+            return;
+          }
+          json(res, 500, { error: "节点请求处理失败", code: "NODE_INTERNAL_ERROR" });
+        };
+        try {
+          if (path === "/nodes/register" && req.method === "POST") {
+            let parsed: unknown;
+            try {
+              parsed = JSON.parse(await readBody(req));
+            } catch {
+              json(res, 400, { error: "节点注册请求必须是合法 JSON", code: "INVALID_NODE_REQUEST" });
+              return;
+            }
+            json(res, 201, nodes.register(parsed));
+            return;
+          }
+          if (path === "/nodes/stream" && req.method === "GET") {
+            const nodeId = (url.searchParams.get("nodeId") ?? "").trim();
+            if (!nodeId) {
+              json(res, 400, { error: "缺少 nodeId", code: "INVALID_NODE_REQUEST" });
+              return;
+            }
+            if (!nodes.getNode(nodeId) || nodes.isClosed) {
+              json(res, 404, { error: "节点不存在或节点中心已关闭", code: "NODE_NOT_FOUND" });
+              return;
+            }
+            req.socket?.setNoDelay?.(true);
+            res.writeHead(200, {
+              "content-type": "text/event-stream; charset=utf-8",
+              "cache-control": "no-cache, no-transform",
+              connection: "keep-alive",
+              "x-accel-buffering": "no",
+              "access-control-allow-origin": "*",
+            });
+            res.flushHeaders?.();
+            nodes.attachStream(nodeId, res);
+            let detached = false;
+            const detach = (): void => {
+              if (detached) return;
+              detached = true;
+              nodes.detachStream(nodeId, res);
+            };
+            res.on("close", detach);
+            res.on("error", detach);
+            return;
+          }
+          if (path === "/nodes/result" && req.method === "POST") {
+            let parsed: unknown;
+            try {
+              parsed = JSON.parse(await readBody(req));
+            } catch {
+              json(res, 400, { error: "节点结果请求必须是合法 JSON", code: "INVALID_NODE_REQUEST" });
+              return;
+            }
+            json(res, 200, nodes.handleResult(parsed));
+            return;
+          }
+          if (path === "/nodes" && req.method === "GET") {
+            json(res, 200, { nodes: nodes.listNodes() });
+            return;
+          }
+          json(res, 404, { error: "未知节点路径", code: "NODE_ROUTE_NOT_FOUND" });
+        } catch (err) {
+          respondNodeError(err);
+        }
         return;
       }
 
@@ -1917,6 +2015,7 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
   return {
     url: `http://${opts.host ?? "127.0.0.1"}:${address.port}`,
     port: address.port,
+    nodeBridge: nodes,
     broadcastProactive: (notice: ProactiveNotification) => {
       recordPushItem({
         kind: notice.kind === "reminder" ? "reminder" : "proactive",
@@ -1929,13 +2028,22 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
     },
     close: () =>
       new Promise<void>((resolve) => {
+        nodes.close();
         unsubscribe();
         unsubReply();
         unsubActivity();
         unsubApprovals?.();
         for (const client of sseClients) client.end();
         sseClients.clear();
-        server.close(() => resolve());
+        // 先停止接收新连接并回收空闲 keep-alive；节点 SSE 已由 nodes.close() 结束。
+        // 若仍有对端不配合关闭的套接字，短暂宽限后强制回收，避免 shutdown 长时间挂起。
+        const forceClose = setTimeout(() => server.closeAllConnections(), 250);
+        forceClose.unref?.();
+        server.close(() => {
+          clearTimeout(forceClose);
+          resolve();
+        });
+        server.closeIdleConnections();
       }),
   };
 }

@@ -16,6 +16,7 @@ export * from "./speculative.js";
 export * from "./watcher.js";
 export * from "./permissions.js";
 export * from "./tools.js";
+export * from "./node-bridge.js";
 export * from "./personal-tools.js";
 export * from "./todos.js";
 export * from "./doc-reader.js";

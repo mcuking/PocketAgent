@@ -20,9 +20,14 @@ import type { PersonalTodoStore } from "./todos.js";
 import type { VaultManager } from "./vaults.js";
 import type { SkillRegistry } from "./skills.js";
 import type { WebSearchConfig } from "./web-tools.js";
-import { PERSONAL_TOOLS } from "./personal-tools.js";
-import { MACOS_TOOLS } from "./macos-tools.js";
+import { PERSONAL_TOOLS, vaultReadTool, vaultSearchTool } from "./personal-tools.js";
+import { MACOS_TOOLS, macosCalendarTool, macosRemindersTool } from "./macos-tools.js";
 import { isRichDocument, readDocumentAsText } from "./doc-reader.js";
+import {
+  NodeOfflineError,
+  OFFLINE_NODE_MESSAGE,
+  type NodeBridgeHub,
+} from "./node-bridge.js";
 
 const execAsync = promisify(exec);
 
@@ -476,6 +481,92 @@ export class ToolRegistry {
       function: { name: t.name, description: t.description, parameters: t.parameters },
     }));
   }
+}
+
+// ─────────────────────── P21：Mac 本地节点独占工具 ───────────────────────
+//
+// 以下别名只在 Mac 节点进程内注册并执行；云端默认工具表不包含它们，
+// 云端同名代理由 registerRemoteNodeTools() 注入，二者不会在同一进程混用。
+
+export const MAC_VAULT_TOOLS: ToolSpec[] = [
+  {
+    ...vaultSearchTool,
+    name: "mac_vault_search",
+    description:
+      "在本机 Mac 已挂载的个人知识库中按关键词检索文件名与正文（仅在本地节点权限与知识库路径沙箱内执行；其他设备需通过端云协同通道调用）。",
+    summarize: (a) => `（本机节点）检索 Mac 个人知识库：「${String(a.query ?? "").slice(0, 40)}」`,
+  },
+  {
+    ...vaultReadTool,
+    name: "mac_vault_read",
+    description:
+      "读取本机 Mac 已挂载个人知识库中的指定文档内容（仅在本地节点权限与知识库路径沙箱内执行；不会访问白名单以外的路径）。",
+    summarize: (a) => `（本机节点）读取 Mac 知识库文档 ${String(a.vault ?? "")}:${String(a.path ?? "").slice(0, 120)}`,
+  },
+];
+
+/** 当前平台可交给 NodeConnector 的真实本地工具；非 darwin 不暴露原生 Apple 工具。 */
+export function getNodeLocalTools(platform: NodeJS.Platform = process.platform): ToolSpec[] {
+  const native = platform === "darwin" ? [macosCalendarTool, macosRemindersTool] : [];
+  return [...native, ...MAC_VAULT_TOOLS];
+}
+
+function remoteProxySpec(
+  native: ToolSpec,
+  hub: NodeBridgeHub,
+  localDescription: string,
+): ToolSpec {
+  return {
+    name: native.name,
+    description: localDescription,
+    parameters: native.parameters,
+    summarize: (args) => `${native.summarize(args)}（经本地 Mac 节点）`,
+    async run(args) {
+      try {
+        return await hub.invoke(native.name, args);
+      } catch (err) {
+        if (err instanceof NodeOfflineError) return OFFLINE_NODE_MESSAGE;
+        if (err instanceof Error) throw err;
+        throw new Error("Mac 本地节点调用失败，请稍后重试");
+      }
+    },
+  };
+}
+
+/**
+ * 云端用的四个远程代理工具。只做参数转发和结果回传，绝不在云端直接执行
+ * osascript 或读取云端文件来冒充本机结果。
+ */
+export function createRemoteNodeTools(hub: NodeBridgeHub): ToolSpec[] {
+  return [
+    remoteProxySpec(
+      macosCalendarTool,
+      hub,
+      "通过已连接的本地 Mac 节点读取或创建 macOS 系统原生日历日程（节点离线时立即返回明确提示）。",
+    ),
+    remoteProxySpec(
+      macosRemindersTool,
+      hub,
+      "通过已连接的本地 Mac 节点读取或创建 macOS 系统原生提醒事项（节点离线时立即返回明确提示）。",
+    ),
+    remoteProxySpec(
+      MAC_VAULT_TOOLS[0],
+      hub,
+      "通过已连接的本地 Mac 节点检索其已挂载的个人知识库（仅在 Mac 本机权限与路径沙箱内执行；离线时立即返回明确提示）。",
+    ),
+    remoteProxySpec(
+      MAC_VAULT_TOOLS[1],
+      hub,
+      "通过已连接的本地 Mac 节点读取其知识库文档（仅在 Mac 本机权限与路径沙箱内执行；离线时立即返回明确提示）。",
+    ),
+  ];
+}
+
+/** 在云端注册表覆盖/注入四个代理工具；返回注入的规格，便于调用方核对。 */
+export function registerRemoteNodeTools(registry: ToolRegistry, hub: NodeBridgeHub): ToolSpec[] {
+  const tools = createRemoteNodeTools(hub);
+  registry.registerAll(tools);
+  return tools;
 }
 
 function formatSize(bytes: number): string {

@@ -312,6 +312,25 @@ docker compose up -d --build
 
 完整步骤、备份迁移、双文件回滚与未验证清单见 **[docs/P20-DEPLOYMENT.md](docs/P20-DEPLOYMENT.md)**；`/health` 免鉴权，其他保护接口沿用访问口令。
 
+### 端云协同：Cloud Brain + Mac 本机执行节点（P21，源码与回环自动化验证完成）
+
+云端可以只跑聊天、记忆、待办与联网工具，把本机专属的四项能力留给家里 Mac：`macos_calendar`、`macos_reminders`、`mac_vault_search`、`mac_vault_read`。Mac 主动出站连接云端，**不需要公网 IP、入站端口映射或路由器转发**；云端 `serve` 只注册同名远程代理，本机真正执行时仍经过 Mac 的真实 `PermissionManager` 与知识库白名单沙箱。
+
+```bash
+# 云端：按 P20 配置同一访问口令并启动服务（示例为已构建的 CLI）
+POCKETAGENT_TOKEN=pa_your_secret_token node dist/cli.js serve
+
+# Mac：在独立终端启动出站节点；口令文件建议仅当前用户可读，下面示例用环境变量
+POCKETAGENT_TOKEN=pa_your_secret_token node dist/cli.js node --connect https://pa.example.com
+
+# 也可以从文件读取口令（实现会去 BOM 与首尾空白，但不强制检查文件权限）
+node dist/cli.js node --connect https://pa.example.com --token-file ~/.pocketagent/node-token
+```
+
+- **口令与 argv**：节点接口只接受与云端 API 相同的 `Authorization: Bearer` 请求头，不接受 URL 查询串；云端未配置口令时节点通道禁用。`--token <值>` 虽受支持，但会出现在本机进程 argv 中；生产更推荐 `POCKETAGENT_TOKEN` 或 `--token-file`，并自行 `chmod 600` 保护文件。状态、错误与连接 URL 不回显口令。
+- **离线降级**：Mac 离线/合盖或中途断线时，云端对话、记忆、待办、日程与联网搜索不依赖节点；只有调用四项本机工具会立即返回 `Mac 本地节点当前离线/合盖，请开盖后再读取本机文件`。日历/提醒默认仍为 `ask`，非交互 TTY 没有审批时会安全拒绝；知识库搜索/读取默认 `allow`，但不允许越过挂载根目录或只读限制。
+- **重连与验证边界**：断网后按约 500ms 起步、封顶 30 秒的带抖动指数退避重连，稳定在线 5 秒才清零失败计数。自动化测试已在**同一进程通过真实回环 HTTP** 验证注册、SSE 下发、结果回传、权限拒绝、沙箱逃逸拦截与毫秒级离线提示；**真实 Cloudflare/Docker/家用 Mac 原生验收尚未执行**，真实 `osascript`、公网长连接和合盖休眠未实测。机制、上限与未验证清单见 [IMPLEMENTATION.md 附录 E](docs/IMPLEMENTATION.md#附录-ep21-端云协同执行节点协议)。
+
 ---
 
 ## 配置多大模型与个人知识库

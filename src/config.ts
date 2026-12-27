@@ -87,6 +87,10 @@ export const DEFAULT_CONFIG: PocketConfig = {
     vault_list: "allow",
     vault_search: "allow",
     vault_read: "allow",
+    // P21：本机节点独占的只读知识库别名与原有只读知识库保持同档信任；
+    // 原生日历/提醒事项仍为 ask，由 Mac 本机审批者确认。
+    mac_vault_search: "allow",
+    mac_vault_read: "allow",
     vault_write: "ask",
     load_skill: "allow",
     macos_reminders: "ask",
