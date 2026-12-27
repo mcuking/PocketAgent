@@ -443,6 +443,7 @@ src/
   approvals.ts / tunnel.ts / server.ts / serve.ts # 远程审批票据、Cloudflare 隧道、HTTP/SSE/Sync 服务与双端共享前端托管
   intake.ts / watchdog.ts / watchdog-judge.ts / permissions.ts   # 准入凭据、模型巡检判官与权限护栏
 apps/
+  web/      # 共享 Web UI 的当前源码入口（原生弹窗/选择器契约、SSE 实时推送与 GET /sync 快照）
   macos/    # 原生 Swift 桌面端（菜单栏常驻、⌥Space Spotlight 悬浮条、截屏提问、LaunchAgent 开机自启与打包脚本）
   android/  # 原生 Android 客户端（配网面板、锁屏后台守护推送、系统级分享接收、语音/TTS 桥接与一键 APK 签名脚本）
 docs/
@@ -451,13 +452,36 @@ docs/
   P20-DEPLOYMENT.md  # P20 固定域名 Named Tunnel、Docker 常驻部署、备份与安全边界
   ALIGNMENT.md       # 与两篇公开 Super-agent 架构文章的逐条对照与工程取舍
   BATCH.md           # 并发与批处理分摊实测数据（可由 scripts/batch-probe.mjs 复算）
-test/                # 37 个测试文件 / 345 条通过、2 条跳过（离线自动化；不代表真实外网/真机验收）
+spec/
+  README.md          # 规格站使用说明：唯一真源、记录类型、状态流转与 Agent 接力
+  INDEX.md           # 由 pnpm spec:index 确定性生成的只读全量索引
+  architecture/BLUEPRINT.md # 当前架构地图、职责边界、不变量与验证矩阵
+  issues/<type>/     # 独立 IDEA / ADR / BUG / TEST 记录；templates/ 仅模板不计入索引
+scripts/spec.mjs     # 零第三方依赖的规格索引生成与只读校验器
+test/                # 离线自动化回归（含治理校验器测试；不代表真实外网/真机验收）
+```
+
+## 工程治理与规格
+
+本仓库采用 **规格锚定（Spec-Anchored）** 的工程治理方式：代码与仓库内的伴生工程记录共同组成公共黑板，让决策、缺陷与验证证据能跨会话、跨模型被检索和审查。
+
+- [项目宪法 AGENTS.md](AGENTS.md)：安全与隐私、程序化约束、一致性与响应性、极简依赖、真实证据与显式记录，以及提交推送纪律。
+- [规格站说明](spec/README.md)与[全量索引](spec/INDEX.md)：IDEA / ADR / BUG / TEST 的状态机、双向关联与回写流程。Git 管理的 Markdown 是唯一真源，INDEX 由命令派生，只读不手改。
+- [系统架构蓝图](spec/architecture/BLUEPRINT.md)：系统定位、源码地图、职责域、关键流、不变量、验证矩阵和恢复限制。
+- 当前治理决策 [ADR-0001](spec/issues/adr/ADR-0001-adopt-spec-anchored-governance.md) 与本次验证报告 [TEST-0001](spec/issues/test/TEST-0001-verify-spec-anchored-governance.md)：计划、实跑证据与未验收边界分开记录。校验通过只证明结构、状态、关系、本地链接与索引一致，不代替语义审阅和真实运行验收。
+
+```bash
+pnpm spec:index                  # 校验成功后确定性重写 spec/INDEX.md
+pnpm spec:check                  # 只读校验记录、关系、链接与索引新鲜度
+git diff --check                 # 空白与冲突标记检查
 ```
 
 ## 开发与验收基线
 
 ```bash
 pnpm typecheck                  # TypeScript 严格类型检查
-pnpm test                       # 运行全部 37 个测试文件（345 条通过、2 条跳过）
+pnpm test                       # 运行全量离线测试
 node scripts/batch-probe.mjs    # 验证单会话零重叠串行、Worker 池满载并发与批处理分摊曲线
 ```
+
+**本次治理交付实测（2026-12-27，macOS arm64 / Node.js v22.19.0 / pnpm 12.26.0，基线 `9fb1289`）：** `pnpm typecheck` 退出 0（墙钟 2.10s）；全量 `pnpm test` 退出 0，实跑 **38 个测试文件、404 条通过、2 条跳过（共 406 条）**，Vitest 报告耗时 13.35s（墙钟 13.73s）；其中治理回归 `test/spec-governance.test.ts` 为 **55 条通过**。详细命令、耗时、失败/重试与未覆盖边界见 [TEST-0001](spec/issues/test/TEST-0001-verify-spec-anchored-governance.md)。此前 README 中的“37 个测试文件 / 345 条通过、2 条跳过”是历史基线记录，不代表本次执行结果；本次未改运行时源码，治理测试通过也不等于产品端到端验收。

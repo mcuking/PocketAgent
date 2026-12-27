@@ -11,6 +11,23 @@ evolution engine**, **life & work tools (schedules, GTD todos, vaults, web, MCP)
 
 > Primary documentation is maintained in Simplified Chinese: see **[README.md](README.md)**, **[docs/ROADMAP.md](docs/ROADMAP.md)**, and **[docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md)**.
 
+## Engineering Governance & Specifications
+
+PocketAgent uses **Spec-Anchored** engineering governance: code and versioned, in-repository engineering records form a shared blackboard that outlives chats, agent handoffs and model context compaction.
+
+- **[AGENTS.md](AGENTS.md)** is the project constitution: safety and privacy, constraints enforced in code, consistency and responsiveness, minimal dependencies, honest evidence, and explicit records.
+- **[spec/README.md](spec/README.md)** explains the single source of truth and workflow for IDEA / ADR / BUG / TEST records. Git-managed Markdown is authoritative; **[spec/INDEX.md](spec/INDEX.md)** is only a deterministic derived view and must not be edited by hand.
+- **[spec/architecture/BLUEPRINT.md](spec/architecture/BLUEPRINT.md)** maps the current architecture, responsibility boundaries, invariants, verification matrix and recovery limits.
+- **[ADR-0001](spec/issues/adr/ADR-0001-adopt-spec-anchored-governance.md)** records the accepted governance decision; **[TEST-0001](spec/issues/test/TEST-0001-verify-spec-anchored-governance.md)** records the verification plan and actual evidence. Static checks validate structure, status, relationships, local links and index freshness; they do not prove semantic correctness or replace real runtime and manual review.
+
+```bash
+pnpm spec:index                  # validate, then deterministically rebuild spec/INDEX.md
+pnpm spec:check                  # read-only validation of records, links and index freshness
+git diff --check                 # whitespace and conflict-marker check
+```
+
+**Observed for this governance delivery on 2026-12-27** (macOS arm64, Node.js v22.19.0, pnpm 12.26.0, base commit `9fb1289`): `pnpm typecheck` exited 0 in 2.10s wall time; `pnpm test` exited 0 with **38 test files passed, 404 tests passed and 2 skipped (406 total)**, Vitest duration 13.35s (13.73s wall time). The new governance suite `test/spec-governance.test.ts` passed all 55 tests. See **[TEST-0001](spec/issues/test/TEST-0001-verify-spec-anchored-governance.md)** for exact commands, timings, retries and out-of-scope boundaries. Earlier counts in historical documents are historical; the runtime was not changed by this governance delivery, and these offline checks are not product or real-device acceptance.
+
 ## Architecture Overview
 
 ```text
@@ -37,6 +54,7 @@ evolution engine**, **life & work tools (schedules, GTD todos, vaults, web, MCP)
 pnpm install
 pnpm typecheck
 pnpm test
+pnpm spec:check      # governance links, records, relationships and index freshness
 pnpm start            # interactive terminal
 pnpm serve            # HTTP + companion web UI on :4318
 pnpm app:mac:install  # build & install /Applications/PocketAgent.app (macOS)
