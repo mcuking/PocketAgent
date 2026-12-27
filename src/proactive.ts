@@ -642,7 +642,12 @@ export class ProactiveButler {
         try {
           decision = this.gate.decide(`goal:${g.id}`, title, summary, "normal", now);
         } catch {
-          // 判定异常只隔离当前目标
+          // 判定异常只隔离当前目标；撤销本次巡检占位，让下一轮还能重试并送达。
+          try {
+            store.updateGoal(g.id, { lastCheckedAt: g.lastCheckedAt ?? g.createdAt });
+          } catch {
+            // 撤销失败不阻断其它目标；此时保留原语义，至少不会重复推送。
+          }
           continue;
         }
         if (decision.allowed) {

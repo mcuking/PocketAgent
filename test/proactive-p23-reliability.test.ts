@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import assert from "node:assert/strict";
 import http from "node:http";
-import { ProactiveButler } from "../src/proactive.js";
+import { ProactiveButler, type ProactiveButlerDeps } from "../src/proactive.js";
 import { PersonalTodoStore, type PersonalGoal } from "../src/todos.js";
 
 async function withHooks(run: (base: string, hits: string[]) => Promise<void>): Promise<void> {
@@ -152,6 +152,149 @@ describe("P23 proactive delivery reliability", () => {
       assert.equal(calls, 2);
     } finally {
       butler.stop();
+    }
+  });
+
+  it("retries a due goal on the next scan when its gate rejects with an exception", () => {
+    const store = new PersonalTodoStore(":memory:");
+    try {
+      const created = store.addGoal({ title: "复盘本周实验", checkEveryDays: 1 });
+      const butler = new ProactiveButler({
+        todoStore: store,
+        config: { morningBriefingTime: false, eveningReviewTime: false, quietHours: false },
+      });
+      const originalDecide = butler.gate.decide.bind(butler.gate);
+      let rejectOnce = true;
+      butler.gate.decide = ((key: string, ...rest: Parameters<typeof originalDecide> extends [string, ...infer T] ? T : never) => {
+        if (rejectOnce && key === `goal:${created.id}`) {
+          rejectOnce = false;
+          throw new Error("gate temporarily unavailable");
+        }
+        return originalDecide(key, ...rest);
+      }) as typeof butler.gate.decide;
+      const now = new Date(Date.now() + 2 * 86_400_000);
+
+      expect(butler.checkGoalHeartbeats(now)).toEqual([]);
+      assert.equal(store.getGoal(created.id)?.lastCheckedAt ?? created.createdAt, created.createdAt);
+
+      const retried = butler.checkGoalHeartbeats(now);
+      assert.deepEqual(retried.map((n) => n.goalId), [created.id]);
+      assert.equal(store.getGoal(created.id)?.lastCheckedAt, now.getTime());
+      expect(butler.checkGoalHeartbeats(now)).toEqual([]);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("retries a due goal when persisting its scan time fails once", () => {
+    const store = new PersonalTodoStore(":memory:");
+    try {
+      const created = store.addGoal({ title: "整理客户反馈", checkEveryDays: 1 });
+      const originalUpdate = store.updateGoal.bind(store);
+      let failOnce = true;
+      store.updateGoal = ((id: string, patch: Parameters<PersonalTodoStore["updateGoal"]>[1]) => {
+        if (failOnce && id === created.id) {
+          failOnce = false;
+          throw new Error("database busy");
+        }
+        return originalUpdate(id, patch);
+      }) as PersonalTodoStore["updateGoal"];
+      const butler = new ProactiveButler({
+        todoStore: store,
+        config: { morningBriefingTime: false, eveningReviewTime: false, quietHours: false },
+      });
+      const now = new Date(Date.now() + 2 * 86_400_000);
+
+      expect(butler.checkGoalHeartbeats(now)).toEqual([]);
+      assert.equal(store.getGoal(created.id)?.lastCheckedAt, undefined);
+
+      const retried = butler.checkGoalHeartbeats(now);
+      assert.deepEqual(retried.map((n) => n.goalId), [created.id]);
+      assert.equal(store.getGoal(created.id)?.lastCheckedAt, now.getTime());
+    } finally {
+      store.close();
+    }
+  });
+
+  it("acknowledges deferred notices after a polished morning briefing degrades to local content", async () => {
+    const store = new PersonalTodoStore(":memory:");
+    try {
+      const butler = new ProactiveButler({
+        todoStore: store,
+        llm: { complete: async () => { throw new Error("model unavailable"); } } as unknown as ProactiveButlerDeps["llm"],
+        config: { quietHours: { start: "23:00", end: "08:00" } },
+      });
+      const overnight = new Date(2026, 5, 1, 23, 30, 0);
+      const morning = new Date(2026, 5, 2, 8, 30, 0);
+      assert.equal(butler.gate.decide("todo:night", "夜间截止", "明早确认交付清单", "normal", overnight).allowed, false);
+      assert.equal(butler.gate.listDeferred().length, 1);
+
+      const notice = await butler.generateBriefing("morning", { now: morning, polish: true });
+      assert.match(notice?.body ?? "", /隔夜静默收件箱/);
+      assert.match(notice?.body ?? "", /明早确认交付清单/);
+      assert.doesNotMatch(notice?.body ?? "", /早间优先行动建议/);
+      expect(butler.gate.listDeferred()).toEqual([]);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("keeps tick pending until a slow heartbeat delivery settles", async () => {
+    let arrived!: () => void;
+    let release!: () => void;
+    const requestArrived = new Promise<void>((resolve) => { arrived = resolve; });
+    const holdResponse = new Promise<void>((resolve) => { release = resolve; });
+    const server = http.createServer(async (_req, res) => {
+      arrived();
+      await holdResponse;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end('{"code":200}');
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    assert.ok(addr && typeof addr === "object");
+    const store = new PersonalTodoStore(":memory:");
+    const butler = new ProactiveButler({
+      todoStore: store,
+      config: {
+        morningBriefingTime: false,
+        eveningReviewTime: false,
+        quietHours: false,
+        outboundChannels: [{ kind: "bark", webhook: `http://127.0.0.1:${addr.port}/slow` }],
+      },
+    });
+    store.addGoal({ title: "准备分享稿", checkEveryDays: 1 });
+    const now = new Date(Date.now() + 2 * 86_400_000);
+    let settled = false;
+    const firstTick = butler.tick(now).then((notices) => {
+      settled = true;
+      return notices;
+    });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        requestArrived,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("heartbeat delivery never started")), 2_000);
+        }),
+      ]);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(settled, false);
+      expect(await butler.tick(now)).toEqual([]);
+      assert.equal(settled, false);
+
+      release();
+      const notices = await firstTick;
+      assert.equal(settled, true);
+      assert.equal(notices.length, 1);
+      assert.equal(notices[0].kind, "goal_heartbeat");
+    } finally {
+      if (timer) clearTimeout(timer);
+      release();
+      await firstTick.catch(() => []);
+      butler.stop();
+      store.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
 
