@@ -241,7 +241,21 @@ function toggleSidebar(force) {
   document.getElementById('backdrop').classList.toggle('open', open);
 }
 
-function switchView(v) {
+async function switchView(v) {
+  if (state.view === 'settings' && v !== 'settings' && state.proactiveDirty) {
+    // macOS WKWebView / Android WebView 不保证原生 confirm 可用，沿用应用内弹窗。
+    if (state.proactiveViewPrompt) return;
+    state.proactiveViewPrompt = true;
+    let leave = false;
+    try {
+      leave = await uiConfirm('放弃未保存的更改？', '主动管家设置有未保存的更改，确定离开吗？');
+    } finally {
+      state.proactiveViewPrompt = false;
+    }
+    if (!leave) return;
+    // 用户已确认放弃未保存的改动；再次进入设置页时重新读取服务器快照。
+    state.proactiveDirty = false;
+  }
   state.view = v;
   document.querySelectorAll('.view').forEach((el) => el.classList.toggle('active', el.id === 'view-' + v));
   document.querySelectorAll('.nav-btn').forEach((el) => el.classList.toggle('active', el.dataset.view === v));
@@ -257,6 +271,7 @@ function switchView(v) {
     refreshMcpUI();
     refreshModelsUI(false);
     refreshUsageUI();
+    loadProactiveUI();
   }
 }
 
@@ -1651,6 +1666,311 @@ async function refreshUsageUI() {
       m.calls + ' 次 · ' + m.avgLatencyMs + 'ms</span></div>'
     ).join('');
 }
+
+/* P23 主动管家设置：只展示服务端安全投影，秘密字段永不回填，留空表示保留。 */
+state.proactiveDirty = false;
+state.proactiveBusy = false;
+state.proactiveStatus = null;
+
+function proactiveNotice(text, kind) {
+  const box = document.getElementById('proactiveNotice');
+  if (!box) return;
+  box.hidden = !text;
+  box.className = 'tunnel-notice' + (kind ? ' ' + kind : '');
+  box.textContent = text || '';
+}
+
+function markProactiveDirty() {
+  if (!state.proactiveDirty) {
+    state.proactiveDirty = true;
+    proactiveNotice('有未保存的更改。留空的地址或密钥不会覆盖已保存内容。', 'warning');
+  }
+}
+
+function proactiveField(labelText, control) {
+  const wrap = document.createElement('div');
+  wrap.className = 'tunnel-field';
+  const label = document.createElement('label');
+  label.textContent = labelText;
+  wrap.appendChild(label);
+  wrap.appendChild(control);
+  return wrap;
+}
+
+function proactiveInput(type, placeholder, value) {
+  const input = document.createElement('input');
+  input.className = 'input';
+  input.type = type;
+  input.placeholder = placeholder || '';
+  if (value !== undefined && value !== null) input.value = String(value);
+  if (type === 'password') input.autocomplete = 'new-password';
+  input.addEventListener('input', markProactiveDirty);
+  input.addEventListener('change', markProactiveDirty);
+  return input;
+}
+
+function proactiveSelect(labelText, options, value, onChange) {
+  const wrap = document.createElement('div');
+  wrap.className = 'tunnel-field';
+  const label = document.createElement('label');
+  label.textContent = labelText;
+  const select = document.createElement('select');
+  select.className = 'input';
+  for (const [val, text] of options) {
+    const option = document.createElement('option');
+    option.value = val;
+    option.textContent = text;
+    select.appendChild(option);
+  }
+  select.value = value || '';
+  select.addEventListener('change', () => {
+    if (onChange) onChange(select);
+    markProactiveDirty();
+  });
+  wrap.appendChild(label);
+  wrap.appendChild(select);
+  return { wrap, select };
+}
+
+function proactiveRow(kind, item, index) {
+  const row = document.createElement('div');
+  row.className = 'proactive-item';
+  row.dataset.proactiveKind = kind;
+  if (item && item.id) row.dataset.id = item.id;
+  const line = document.createElement('div');
+  line.className = 'row';
+  const remove = document.createElement('button');
+  remove.type = 'button';
+  remove.className = 'btn danger';
+  remove.textContent = '删除';
+  remove.addEventListener('click', () => {
+    row.remove();
+    markProactiveDirty();
+    proactiveNotice('已移除条目，点击保存后生效。', 'warning');
+  });
+  if (kind === 'feed') {
+    const label = proactiveInput('text', '名称（可选）', item && item.label);
+    label.dataset.field = 'label';
+    const url = proactiveInput('url', item ? '已配置：' + (item.maskedUrl || '') + '（留空保留）' : 'https://example.com/feed.xml 或 .ics', '');
+    url.dataset.field = 'url';
+    url.autocomplete = 'off';
+    const kindSelect = proactiveSelect('类型', [['', '自动识别'], ['feed', 'RSS / Atom'], ['ics', 'iCalendar']], item && item.kind);
+    kindSelect.select.dataset.field = 'kind';
+    const limit = proactiveInput('number', '条数 1–20', item && item.limit !== undefined ? item.limit : '');
+    limit.dataset.field = 'limit';
+    limit.min = '1'; limit.max = '20'; limit.step = '1';
+    line.append(label, url, remove);
+    row.append(line, kindSelect.wrap, proactiveField('RSS/Atom 条数（留空使用默认）', limit));
+  } else {
+    const label = proactiveInput('text', '名称（可选）', item && item.label);
+    label.dataset.field = 'label';
+    const hook = proactiveInput('password', item ? '已配置：' + (item.maskedWebhook || '') + '（留空保留）' : '通道 Webhook 地址', '');
+    hook.dataset.field = 'webhook';
+    hook.autocomplete = 'off';
+    const kinds = [['bark', 'Bark（iOS）'], ['feishu', '飞书机器人'], ['wecom', '企业微信机器人'], ['telegram', 'Telegram Bot']];
+    const kindSelect = proactiveSelect('通道类型', item ? kinds : kinds, item && item.kind ? item.kind : 'bark');
+    kindSelect.select.dataset.field = 'kind';
+    if (item) kindSelect.select.disabled = true;
+    const urgency = proactiveSelect('最低推送级别', [['', '默认（不限级别）'], ['normal', 'normal · 日常'], ['high', 'high · 重要'], ['critical', 'critical · 紧急']], item && item.minUrgency);
+    urgency.select.dataset.field = 'minUrgency';
+    line.append(label, hook, remove);
+    row.append(line, kindSelect.wrap, urgency.wrap);
+  }
+  return row;
+}
+
+function appendProactiveRow(kind) {
+  const list = document.getElementById(kind === 'feed' ? 'proactiveFeeds' : 'proactiveChannels');
+  if (!list) return;
+  const row = proactiveRow(kind, null, 0);
+  list.appendChild(row);
+  markProactiveDirty();
+  const input = row.querySelector('input');
+  if (input) input.focus();
+}
+
+function bindProactiveCard(status) {
+  const editor = document.getElementById('proactiveEditor');
+  if (!editor) return;
+  editor.textContent = '';
+  const top = document.createElement('div');
+  const enabledLabel = document.createElement('label');
+  enabledLabel.style.cssText = 'display:flex;gap:8px;align-items:center;margin-bottom:10px;font-size:13px';
+  const enabled = document.createElement('input');
+  enabled.type = 'checkbox';
+  enabled.id = 'proactiveEnabled';
+  enabled.checked = Boolean(status.enabled);
+  enabled.addEventListener('change', markProactiveDirty);
+  enabledLabel.append(enabled, document.createTextNode('启用定时早晚简报、目标心跳与外部通知'));
+  const times = document.createElement('div');
+  times.className = 'row';
+  const morning = proactiveInput('time', '', typeof status.morningBriefingTime === 'string' ? status.morningBriefingTime : '');
+  morning.id = 'proactiveMorning'; morning.dataset.field = 'morningBriefingTime';
+  const evening = proactiveInput('time', '', typeof status.eveningReviewTime === 'string' ? status.eveningReviewTime : '');
+  evening.id = 'proactiveEvening'; evening.dataset.field = 'eveningReviewTime';
+  times.append(proactiveField('早报时间（留空关闭）', morning), proactiveField('晚报时间（留空关闭）', evening));
+  top.append(enabledLabel, times);
+  const feeds = document.createElement('section');
+  feeds.className = 'proactive-group';
+  const feedTitle = document.createElement('h4');
+  feedTitle.textContent = '📅 外部日程与资讯订阅';
+  const feedList = document.createElement('div');
+  feedList.id = 'proactiveFeeds';
+  (status.feedSources || []).forEach((item, i) => feedList.appendChild(proactiveRow('feed', item, i)));
+  const addFeed = document.createElement('button');
+  addFeed.type = 'button'; addFeed.className = 'btn'; addFeed.id = 'addFeedBtn'; addFeed.textContent = '＋ 添加订阅源';
+  addFeed.addEventListener('click', () => appendProactiveRow('feed'));
+  const feedHint = document.createElement('div');
+  feedHint.className = 'tunnel-hint';
+  feedHint.textContent = '支持公开可访问的 RSS、Atom 与 ICS（iCalendar）地址。地址可能含私有订阅令牌，保存后只显示主机名，不会回传或回填原文。';
+  feeds.append(feedTitle, feedList, addFeed, feedHint);
+  const channels = document.createElement('section');
+  channels.className = 'proactive-group';
+  const chTitle = document.createElement('h4');
+  chTitle.textContent = '🔔 主动通知通道';
+  const chList = document.createElement('div');
+  chList.id = 'proactiveChannels';
+  (status.outboundChannels || []).forEach((item, i) => chList.appendChild(proactiveRow('channel', item, i)));
+  const addCh = document.createElement('button');
+  addCh.type = 'button'; addCh.className = 'btn'; addCh.id = 'addChannelBtn'; addCh.textContent = '＋ 添加通知通道';
+  addCh.addEventListener('click', () => appendProactiveRow('channel'));
+  const chHint = document.createElement('div');
+  chHint.className = 'tunnel-hint';
+  chHint.textContent = '模板提示：Bark 填 https://api.day.app/<你的设备密钥>；飞书/企业微信填群机器人 Webhook；Telegram 填 https://api.telegram.org/bot<令牌>/sendMessage 并把 chat_id 放在查询参数中。密钥只保存在本机配置，浏览器只显示掩码。更改已有通道类型需删除后重新添加。';
+  channels.append(chTitle, chList, addCh, chHint);
+  const actions = document.createElement('div');
+  actions.className = 'proactive-actions';
+  const save = document.createElement('button');
+  save.type = 'button'; save.className = 'btn primary'; save.id = 'saveProactiveBtn'; save.textContent = '保存主动设置';
+  save.addEventListener('click', saveProactiveUI);
+  const reload = document.createElement('button');
+  reload.type = 'button'; reload.className = 'btn'; reload.id = 'reloadProactiveBtn'; reload.textContent = '放弃更改并重新读取';
+  reload.addEventListener('click', () => loadProactiveUI(true));
+  actions.append(save, reload);
+  editor.append(top, feeds, channels, actions);
+  proactiveNotice(status.enabled ? '主动管家已启用。' : '主动管家当前未启用。', status.enabled ? 'success' : '');
+}
+
+async function loadProactiveUI(force) {
+  const editor = document.getElementById('proactiveEditor');
+  if (!editor || state.proactiveBusy || (state.proactiveDirty && !force)) return;
+  if (force && state.proactiveDirty) {
+    if (state.proactiveReloadPrompt) return;
+    state.proactiveReloadPrompt = true;
+    let discard = false;
+    try {
+      discard = await uiConfirm('重新读取主动管家设置？', '放弃未保存的主动管家设置并重新读取吗？');
+    } finally {
+      state.proactiveReloadPrompt = false;
+    }
+    if (!discard || state.proactiveBusy) return;
+  }
+  const seq = (state.proactiveLoadSeq = (state.proactiveLoadSeq || 0) + 1);
+  try {
+    const status = await api('/proactive');
+    if (seq !== state.proactiveLoadSeq) return;
+    // 若请求返回前已经开始编辑，不能用旧状态覆盖用户输入。
+    if (state.proactiveDirty && !force) return;
+    state.proactiveStatus = status;
+    state.proactiveDirty = false;
+    bindProactiveCard(status);
+  } catch (err) {
+    if (seq !== state.proactiveLoadSeq) return;
+    // 只切换了开关/时间或刚新增空行时还没有 .proactive-item，同样必须保留未保存输入。
+    if (state.proactiveDirty) {
+      proactiveNotice('重新读取失败：' + ((err && err.message) || '请稍后重试') + '。你的输入仍保留在此页面。', 'error');
+      return;
+    }
+    editor.textContent = '';
+    proactiveNotice('读取主动管家设置失败：' + ((err && err.message) || '请稍后重试') + '。可重新切换到设置页重试。', 'error');
+  }
+}
+
+async function saveProactiveUI() {
+  if (state.proactiveBusy) return;
+  const status = state.proactiveStatus || {};
+  const payload = {};
+  const enabled = document.getElementById('proactiveEnabled');
+  if (enabled) payload.enabled = enabled.checked;
+  for (const key of ['morningBriefingTime', 'eveningReviewTime']) {
+    const input = document.getElementById(key === 'morningBriefingTime' ? 'proactiveMorning' : 'proactiveEvening');
+    if (!input) continue;
+    const raw = input.value.trim();
+    if (raw !== '') payload[key] = raw;
+    else if (typeof status[key] === 'string') payload[key] = false;
+  }
+  const feeds = [];
+  for (const row of document.querySelectorAll('#proactiveFeeds .proactive-item')) {
+    const entry = {};
+    if (row.dataset.id) entry.id = row.dataset.id;
+    const url = row.querySelector('[data-field="url"]').value.trim();
+    if (url) entry.url = url;
+    const kind = row.querySelector('[data-field="kind"]').value;
+    if (kind) entry.kind = kind;
+    entry.label = row.querySelector('[data-field="label"]').value.trim();
+    const limit = row.querySelector('[data-field="limit"]').value.trim();
+    if (limit !== '') {
+      const parsed = Number(limit);
+      if (!Number.isInteger(parsed) || parsed < 1 || parsed > 20) {
+        proactiveNotice('订阅源的 RSS/Atom 条数必须是 1–20 的整数（留空使用默认值）。', 'error');
+        return;
+      }
+      entry.limit = parsed;
+    } else {
+      entry.limit = null;
+    }
+    if (!row.dataset.id && !url) { proactiveNotice('新增订阅源需要填写地址。', 'error'); return; }
+    feeds.push(entry);
+  }
+  const channels = [];
+  for (const row of document.querySelectorAll('#proactiveChannels .proactive-item')) {
+    const entry = {};
+    if (row.dataset.id) entry.id = row.dataset.id;
+    const kindSelect = row.querySelector('[data-field="kind"]');
+    if (!row.dataset.id) entry.kind = kindSelect.value;
+    const webhook = row.querySelector('[data-field="webhook"]').value.trim();
+    if (webhook) entry.webhook = webhook;
+    if (!row.dataset.id && (!webhook || !entry.kind)) { proactiveNotice('新增通知通道需要选择类型并填写 Webhook。', 'error'); return; }
+    entry.label = row.querySelector('[data-field="label"]').value.trim();
+    const urgency = row.querySelector('[data-field="minUrgency"]').value;
+    entry.minUrgency = urgency || null;
+    channels.push(entry);
+  }
+  payload.feedSources = feeds;
+  payload.outboundChannels = channels;
+  const button = document.getElementById('saveProactiveBtn');
+  state.proactiveBusy = true;
+  if (button) { button.disabled = true; button.textContent = '保存中…'; }
+  // 写入期间锁定当前编辑器，避免慢响应把它覆盖成提交时的旧快照；失败时原输入与控件保留。
+  const editor = document.getElementById('proactiveEditor');
+  const locked = [];
+  if (editor) {
+    editor.querySelectorAll('input, select, button').forEach((el) => {
+      if (!el.disabled) { el.disabled = true; locked.push(el); }
+    });
+  }
+  proactiveNotice('正在保存…', '');
+  try {
+    const result = await api('/proactive', { method: 'POST', body: JSON.stringify(payload) });
+    state.proactiveDirty = false;
+    state.proactiveStatus = result.status || payload;
+    bindProactiveCard(state.proactiveStatus);
+    proactiveNotice('主动设置已保存并生效。', 'success');
+    uiToast('主动设置已保存');
+  } catch (err) {
+    proactiveNotice('保存失败：' + ((err && err.message) || '请稍后重试') + '。你的输入已保留。', 'error');
+  } finally {
+    state.proactiveBusy = false;
+    locked.forEach((el) => { if (el.isConnected) el.disabled = false; });
+    if (button && button.isConnected) { button.disabled = false; button.textContent = '保存主动设置'; }
+  }
+}
+
+window.addEventListener('beforeunload', (e) => {
+  if (!state.proactiveDirty) return;
+  e.preventDefault();
+  e.returnValue = '';
+});
 
 async function saveQuietUI() {
   const s = document.getElementById('quietStart').value.trim();

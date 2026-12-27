@@ -584,3 +584,11 @@
   .tunnel-actions { margin: 2px 0 10px; }
   .tunnel-actions .btn[hidden] { display: none; }
   .tunnel-field .input:disabled, .tunnel-actions .btn:disabled { opacity: 0.58; cursor: not-allowed; }
+  .proactive-group { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); }
+  .proactive-group h4 { margin: 0 0 8px; font-size: 13px; }
+  .proactive-item { padding: 10px; margin-bottom: 8px; border: 1px solid var(--border); border-radius: 10px; background: rgba(127,127,127,0.04); }
+  .proactive-item .row { margin-bottom: 7px; }
+  .proactive-item .input, .proactive-item select { min-width: 0; flex: 1 1 130px; }
+  .proactive-item .input[type="number"] { flex: 0 1 90px; }
+  .proactive-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+  @media (max-width: 520px) { .proactive-item .input, .proactive-item select { flex-basis: 100%; } }
