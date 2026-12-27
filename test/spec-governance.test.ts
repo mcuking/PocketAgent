@@ -381,6 +381,7 @@ describe("索引生成与校验基线", () => {
     const first = fs.readFileSync(indexPath);
     const text = first.toString("utf8");
     expect(text).toContain("# PocketAgent 工程记录索引");
+    expect(text).toContain("## 行为规格");
     for (const [id, target] of [
       ["SPEC-0001", "specs/SPEC-0001-minimal-spec.md"],
       ["ADR-0001", "decisions/ADR-0001-minimal-decision.md"],
@@ -1408,10 +1409,66 @@ describe("ADR 取代关系与状态规则", () => {
 
     expectRejected(root, "ADR 取代环", [
       PATHS.adr,
-      "spec/decisions/ADR-0002-second-decision.md",
       "cycle",
       "ADR-0001",
-      "ADR-0002",
+    ]);
+  });
+
+  it("非首后继分支上的隐藏 ADR 环也能被检出且不写索引", () => {
+    const root = createReadyRepo();
+    writeFixture(
+      root,
+      PATHS.adr,
+      recordOf("adr", {
+        status: "superseded",
+        related: "[SPEC-0001, VER-0001]",
+        supersedes: "[ADR-0003]",
+        supersededBy: "[ADR-0002, ADR-0003]",
+      }),
+    );
+    writeFixture(
+      root,
+      "spec/decisions/ADR-0002-terminal.md",
+      recordOf("adr", {
+        id: "ADR-0002",
+        title: "终端后继",
+        status: "accepted",
+        related: "[]",
+        supersedes: "[ADR-0001, ADR-0003]",
+      }),
+    );
+    writeFixture(
+      root,
+      "spec/decisions/ADR-0003-branch-cycle.md",
+      recordOf("adr", {
+        id: "ADR-0003",
+        title: "分支环后继",
+        status: "superseded",
+        related: "[]",
+        supersedes: "[ADR-0001]",
+        supersededBy: "[ADR-0002, ADR-0001]",
+      }),
+    );
+
+    expectRejected(root, "非首后继 ADR 取代环", ["ADR supersession cycle"]);
+  });
+
+  it("坏文件名或文件名与 ID 不一致的记录不能满足其他记录的 related 引用", () => {
+    const root = createReadyRepo();
+    writeFixture(
+      root,
+      PATHS.spec,
+      recordOf("spec", { related: "[SPEC-0002, ADR-0001, VER-0001]" }),
+    );
+    writeFixture(
+      root,
+      "spec/specs/SPEC-0002-Bad_slug.md",
+      recordOf("spec", { id: "SPEC-0002", title: "坏文件名规格", related: "[]" }),
+    );
+
+    expectRejected(root, "坏文件名不进引用表", [
+      "spec/specs/SPEC-0002-Bad_slug.md",
+      'related references unknown record "SPEC-0002"',
     ]);
   });
 });

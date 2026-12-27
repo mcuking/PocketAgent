@@ -5,7 +5,7 @@ title: 对齐 Interactive Studio 的五类记录与校验模型
 status: accepted
 date: 2026-12-27
 summary: 采用 SPEC/ADR/IDEA/INC/VER 五类记录、_templates 与零依赖校验器，将旧 ADR/TEST 迁移并把 docs 内容并入 spec。
-related: [ADR-0001, VER-0001, VER-0002]
+related: [ADR-0001, VER-0001, VER-0002, VER-0005]
 supersedes: [ADR-0001]
 ---
 
@@ -77,6 +77,8 @@ supersedes: [ADR-0001]
 - 历史证据：[VER-0001](../issues/verifications/VER-0001-spec-anchored-governance-baseline.md) 仅证明旧体系当时的落地与基线；[VER-0003](../issues/verifications/VER-0003-historical-phase-acceptance-and-gaps.md) / [VER-0004](../issues/verifications/VER-0004-batch-probe-historical-evidence.md) 是迁移自旧文档的历史证据，均非本轮执行。
 - 校验器不证明语义、根因、测试真实性或证据充分性；本 ADR 也不证明旧记录中的全部历史论断仍然成立。
 
-## 取代关系
+## 取代关系与追加勘误
 
 本 ADR 取代 [ADR-0001](ADR-0001-adopt-spec-anchored-governance.md)（`supersedes: [ADR-0001]`）；ADR-0001 已改为 `superseded` 并在 `supersededBy` 中回填本 ADR。没有更晚的继任者；未来若改变记录模型，新建 ADR 并沿此链继续。
+
+- **追加说明（2026-12-27，Asia/Shanghai）**：五类记录模型、目录结构与 front matter 不变，跟进参考项目 `50d8450` 完成工作流收敛与校验器加固——上文第 61 行“只沿首后继检测环”已修复为遍历 `supersededBy` 全部后继分支，并修正坏文件名记录被提前算作 `schemaValid` 的边界；`AGENTS.md` 收敛入口红线、将记录流程唯一权威集中到 [spec/README.md](../README.md)；新增零依赖 `node:test` 回归 [scripts/spec.test.mjs](../../scripts/spec.test.mjs)（`pnpm spec:test`）与 [CI 配置](../../.github/workflows/spec.yml)。上述为既有五类记录决定的配套加固而非推翻原决定，实跑证据见 [VER-0005](../issues/verifications/VER-0005-spec-workflow-and-clause-evidence.md)。

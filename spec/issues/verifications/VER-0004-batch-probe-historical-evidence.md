@@ -5,7 +5,7 @@ title: 批处理与同会话串行探针实测（历史证据）
 status: passed
 date: 2026-12-27
 summary: 迁移 BATCH 历史实测：假模型下单会话零重叠、6 会话并发峰值 3/3、60 条突发零丢弃及 llm 批处理分摊曲线；非本轮执行。
-related: [SPEC-0001, INC-0001, ADR-0003, VER-0003]
+related: [SPEC-0001, INC-0001, ADR-0003, VER-0002, VER-0003, VER-0005]
 ---
 
 # VER-0004：批处理与同会话串行探针实测（历史证据）
@@ -98,3 +98,10 @@ related: [SPEC-0001, INC-0001, ADR-0003, VER-0003]
   - 上述数值与本记录采用的 `docs/BATCH.md`（189ms / 374ms / 127ms / 472.4/s；排队 1, 23, 44, 64, 85, 106, 127, 147ms）不同，属于其它历史运行的记录或约数；原文档没有说明这些数值的对应关系，本记录不取平均、不挑选、不把它们改写成同一组数字。各文档共同的方向性结论一致：单会话零重叠且按序、并发峰值 = 3/3、60 条突发零丢弃、N≥4 时模型调用稳定为 2。
 - **现存锚点**：探针 [scripts/batch-probe.mjs](../../../scripts/batch-probe.mjs)、串行实现 [src/router.ts](../../../src/router.ts)、时间线回归 [test/serial.test.ts](../../../test/serial.test.ts)；当前回归文件含 3 个用例（8 条连发按序不重叠、跨会话并发峰值等于 Worker 数、排队不双开 Worker），在本轮迁移的全量测试中通过；本轮迁移另以 `--out` 复跑探针一次（退出 0）。完整命令与当次数字见 [VER-0002](VER-0002-spec-model-migration-and-regression.md)；未在旧逻辑上重跑。
 - **缺失信息**：原记录未写 OS、Node、机器负载、提交哈希、各场景原始退出码；失败运行的时间线与修复后数字分别来自 `docs/IMPLEMENTATION.md` 第九章与 `docs/BATCH.md`，本记录不补造缺失字段，也不把历史通过写成本轮回归。
+
+## 追加考证：2026-12-27（Asia/Shanghai）
+
+- 核对仓库 Git 历史可定位上述多组历史数字的精确提交来源（保留原记录不改写，仅补充可验证的提交锚点）：
+  - `5f8d75f`（`2026-12-08 19:45:41 +0800`，`feat(agent): close the remaining gaps between the code and the design`）：首次引入 `scripts/batch-probe.mjs`、`test/serial.test.ts` 与 `src/router.ts` 的 `threadChain` 修复，并写入首版 `docs/BATCH.md`，对应 `IMPLEMENTATION.md` 第九章引用的 A/B/C 首版修后数字。
+  - `2c2eaa9`（`2026-12-09 10:32:56 +0800`，即 UTC `2026-12-09T02:32:56Z`，`fix(intake): refuse rules that silently never fire or always fire`）：为探针新增 `llm` 模式场景 D 分摊测量并重新生成 `docs/BATCH.md`（文件内时间戳 `2026-12-09T02:31:47.308Z`），即本记录转录的 A=189ms / B=374ms / C=127ms（472.4/s）与场景 D 表。
+- 基于当前源码重编 `dist` 后的最新探针复核单独记录于 [VER-0005](VER-0005-spec-workflow-and-clause-evidence.md)，不覆盖上述历史基线。

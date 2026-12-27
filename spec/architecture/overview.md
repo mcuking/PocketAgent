@@ -1,6 +1,6 @@
 # 架构蓝图：本地优先的个人助理运行时
 
-> 这是依迁移前基线提交 `b7d102c` 的源码、测试、迁移前 docs 与现行记录回溯的 as-built 人工导航地图，不是架构评审记录、正式编号记录或逐字段契约，不经过记录索引的 schema／引用检查。实现会漂移；判断现状以源码、可运行测试和实读为准。行为契约见 [SPEC-0001](../specs/SPEC-0001-intake-routing-and-session-serial-execution.md) 至 [SPEC-0006](../specs/SPEC-0006-tunnel-docker-and-cloud-node.md)，本轮迁移实跑见 [VER-0002](../issues/verifications/VER-0002-spec-model-migration-and-regression.md)，历史阶段验收见 [VER-0003](../issues/verifications/VER-0003-historical-phase-acceptance-and-gaps.md)，历史批处理实测见 [VER-0004](../issues/verifications/VER-0004-batch-probe-historical-evidence.md)。只有模块、数据流、执行/审批/存储边界或已验收能力改变时才需更新本图。
+> 本图从基线 `b7d102c` 回溯建立，按模块、数据流和信任边界维护；它提供实现入口，不承担逐条行为契约或验证结论。各领域契约见 [SPEC-0001](../specs/SPEC-0001-intake-routing-and-session-serial-execution.md)～[SPEC-0006](../specs/SPEC-0006-tunnel-docker-and-cloud-node.md)，任务入口与记录流程统一见 [工程上下文指南](../README.md#task-navigation)。正式记录 schema 不作用于本图，但本地链接参与校验。
 
 ## 定位与系统边界
 
@@ -83,13 +83,13 @@ HTTP / SSE / Sync（可选经受限鉴权的 Tunnel）
 
 | 不变量 | 当前锚点 | 改动时必须守住的证据 |
 | --- | --- | --- |
-| **同会话串行、跨会话并行** | `router.ts::runTask` 是唯一执行入口；WorkerPool/JobManager 支撑异步与隔离 | 新调度/回调不能绕过入口；用时间线/并发回归证明无同会话重叠，同时确认别的会话未被全局锁死。调度相关改动加跑 `node scripts/batch-probe.mjs`（需先构建 `dist`）。 |
-| **事件幂等、归属明确、账本可追** | IntakeGate、EventBus、Inbox、任务/会话/消息 ID；回复引用 `meta.replyToMessageId` | 重投不重复执行；规则命中与准入留凭据；不隐式猜测回复引用；被挤出账本显式 `gap` 且原文仍可按 ID 读取；`read_task`/`read_events`/带偏移的 `job_output` 可续读。 |
-| **无授权不执行，审批不阻塞全局** | PermissionManager、ApprovalBroker、工具包装与审计 | 每个工具入口都受控；allow/ask/deny 语义及会话级授权不因旁路失效；挂起期间其它会话与事件仍可推进；恢复只作用于原任务和原请求。 |
+| **同会话串行、跨会话并行** | `router.ts::runTask` 是唯一执行入口；稳定条款 [SERIAL-01～02](../specs/SPEC-0001-intake-routing-and-session-serial-execution.md#serial-contract) | 新调度/回调不能绕过入口；用时间线/并发回归证明无同会话重叠且不双开 Worker。调度改动构建 `dist` 后加跑 `node scripts/batch-probe.mjs`。 |
+| **事件幂等、归属明确、账本可追** | IntakeGate、EventBus、Inbox、任务/会话/消息 ID；稳定条款 [INTAKE-01～03](../specs/SPEC-0001-intake-routing-and-session-serial-execution.md#serial-contract) | 重投不重复执行；规则命中与准入留凭据；不隐式猜测回复引用；被挤出账本显式 `gap` 且原文仍可按 ID 读取。 |
+| **无授权不执行，审批不阻塞全局** | PermissionManager、ApprovalBroker、工具包装与审计；稳定条款 [PERM-01～03](../specs/SPEC-0005-clients-sync-and-tools.md#guardrail-contract) | 每个工具入口都受控；allow/ask/deny 语义及会话级授权不因旁路失效；挂起期间其它会话与事件仍可推进；无审批通道或超时按拒绝处理。 |
 | **预算限制思考与动手，不错误限制等待** | Router 的工具预算、Worker 步数、Job 超时、SSE/上下文窗口 | 限制外呼/长驻操作有明确归还；等待自己拥有的 Job 不无限消耗推理步数，也不接受别人的作业结果；超时、取消、断线都有确定终态和清理。 |
-| **投机草稿不直接转正，但只读边界目前靠规则约定** | `speculative.ts` 与规则元数据 | 只有 `speculative: true` 的规则才会在 `inferred + auto` 路径进入草稿区；`adopt_draft` 才转正，`drop_draft` 连带中止，超 TTL 丢弃。当前源码**没有** `readOnly` 字段或工具白名单强制，投机任务继承普通 Worker 的完整工具与权限；"不产生副作用/不写历史"是规则作者约定与设计意图，不是程序保证（见 [SPEC-0001](../specs/SPEC-0001-intake-routing-and-session-serial-execution.md) 的残余风险）。 |
+| **投机草稿隔离与当前实现差距** | `speculative.ts` 与规则元数据；稳定条款 [DRAFT-01](../specs/SPEC-0001-intake-routing-and-session-serial-execution.md#serial-contract) | `speculative: true` 候选进入草稿区，`adopt_draft` 才转正。当前源码尚无 `readOnly` 工具白名单强制且成功结果会写内存历史，该差距已在 DRAFT-01 明列，不降低目标契约。 |
 | **模型是能力提供者，不是授权或记忆所有者** | ModelHub/角色路由、prompt 组装、长期记忆存储 | 不因切主备模型改变权限/预算；密钥只在运行期；sentinel 输出与外部输入不被当作更高优先级指令；embedding 未配置时按设计使用本地兜底而不是偷偷外发。 |
-| **双轨同步保持兼容** | `server.ts` SSE 与 `/sync`；Web/原生客户端消费 | 新状态与流式片段两条路径都能收敛；断线/重连可从快照恢复；不以公网隧道长连接为前提；客户端行为变更要有真实构建与设备/浏览器验证。 |
+| **双轨同步保持兼容** | `server.ts` SSE 与 `/sync`；稳定条款 [SYNC-01～02](../specs/SPEC-0005-clients-sync-and-tools.md#guardrail-contract) | 新状态与流式片段两条路径都能收敛；断线/反代缓冲后可从快照恢复；客户端变更须做真实构建与浏览器/模拟器验证。 |
 | **状态隔离、可备份、不夸大事务性** | `state.ts`、`sessions.ts`、`tasks.ts`、`memory-store.ts`、[SPEC-0006](../specs/SPEC-0006-tunnel-docker-and-cloud-node.md) | 测试不碰真实用户目录；迁移/恢复有幂等与备份路径；接受多文件非原子写入窗口，不把“有恢复机制”宣传为数据库级 ACID；不把个人数据或 Token 写入仓库与发布包。 |
 | **云端不直接执行本机能力** | `node-bridge.ts`、`tools.ts` 的四项代理、`serve.ts`、`cli.ts` 的 `node` 子命令 | 云端只保留代理；真实执行经 Mac 出站 SSE，在本地真实权限与知识库沙箱内进行；离线立即失败不排队；不被认证/口令泄漏或绕过权限（[ADR-0006](../decisions/ADR-0006-cloud-node-proxies-local-capabilities-without-cloud-execution.md)）。 |
 
@@ -115,7 +115,7 @@ HTTP / SSE / Sync（可选经受限鉴权的 Tunnel）
 | 常规源码/行为 | `pnpm typecheck`、`pnpm test`；另跑与改动直接相关的定向回归，报告实际通过/失败/跳过数量 | 只读源码、历史 README 中的通过数字或只跑一个文件就称全量通过 |
 | 调度/批处理/并发 | 除常规基线外按仓库既有要求运行 `node scripts/batch-probe.mjs`，并检查会话时间线与等待状态 | 单元测试通过就推断真实模型下不会抢跑或死锁；历史 BATCH 数字视为历史证据（[VER-0004](../issues/verifications/VER-0004-batch-probe-historical-evidence.md)） |
 | 共享 Web/原生客户端 | 重编受影响端，在真实浏览器/模拟器按改动范围做端到端验证与窄屏检查；发布包扫描无敏感信息 | `tsc`、构建成功、仅静态 HTML 或只看桌面宽屏 |
-| 治理文档/规格工具 | `pnpm spec:index` 可重现、`pnpm spec:check` 通过、`test/spec-governance.test.ts` 回归通过、`git diff --check`；具体本次结果只写进 VER | 手写 `INDEX.md`、模板存在、或把旧报告当作本次实跑 |
+| 治理文档/规格工具 | `pnpm spec:test`（零依赖隔离回归）、`pnpm spec:index` 可重现、`pnpm spec:check` 通过、`git diff --check`；独立验收结果按运行批次写进 VER | 手写 `INDEX.md`、模板存在、或把旧报告当作本次实跑 |
 | P20 隧道/Docker 部署 | 真实部署环境验证与备份/恢复演练，见 [SPEC-0006](../specs/SPEC-0006-tunnel-docker-and-cloud-node.md) 与 [IDEA-0002](../issues/ideas/IDEA-0002-real-environment-acceptance-p20-p21.md) | 离线单测、类型检查、静态文件或 `/health` 免鉴权响应 |
 | P21 端云协同 | 真实跨网/端云环境的鉴权、重连、超时与工具执行验收 | 回环自动化、注入连接或错误类型单元测试 |
 | P23 外部订阅与主动外推 | 真实来源解析与各通知渠道实际送达证据、凭证脱敏与故障观察 | ICS/RSS/Webhook 测试注入/回环；本地生成草稿不等于已外送 |
@@ -133,9 +133,9 @@ HTTP / SSE / Sync（可选经受限鉴权的 Tunnel）
 
 **应触发 ADR 的典型变化：** 新增或移除生产依赖/基础设施；改变服务间/端云职责或数据所有权；改变同会话并发模型、事件幂等/回复归属语义；削弱或重排权限、审批、沙箱、网络/输出检查；改变持久化、备份、同步协议或其兼容承诺；大规模调整规格/发布流程本身。局部修复、补测试、文案与不改变契约的重构通常只需对应 INC/VER 与实际验证，不要制造空洞决策。
 
-## 验证切片与维护
+## 验证入口与维护
 
-- 当前切片：[VER-0002](../issues/verifications/VER-0002-spec-model-migration-and-regression.md) 记录本轮迁移实际执行的校验器、回归、类型检查与全量测试；[VER-0001](../issues/verifications/VER-0001-spec-anchored-governance-baseline.md) 是旧治理体系的历史验证；[VER-0003](../issues/verifications/VER-0003-historical-phase-acceptance-and-gaps.md) 与 [VER-0004](../issues/verifications/VER-0004-batch-probe-historical-evidence.md) 是从已删除旧文档合并的历史证据，均不是本轮实跑。它们不证明真实浏览器/真机、真实供应商、生产或任意输入。
-- 历史缺陷：[INC-0001](../issues/incidents/INC-0001-same-session-overlap-after-ingest-bypassed-run-task.md) 记录同会话重叠的根因、修复与残余；本轮迁移运行了全量 `pnpm test`（含 `test/serial.test.ts`）与一次探针复跑（见 [VER-0002](../issues/verifications/VER-0002-spec-model-migration-and-regression.md)），历史 BATCH 数字与失败运行仍只作历史证据，故保留 `resolved`。
+- 验证按对应记录的版本、环境与范围阅读：[VER-0005](../issues/verifications/VER-0005-spec-workflow-and-clause-evidence.md) 记录本轮工作流优化、校验器跨 Node 版本回归及核心条款/批处理复核；[VER-0002](../issues/verifications/VER-0002-spec-model-migration-and-regression.md) 是五类记录迁移时的全量离线基线；[VER-0001](../issues/verifications/VER-0001-spec-anchored-governance-baseline.md)、[VER-0003](../issues/verifications/VER-0003-historical-phase-acceptance-and-gaps.md)（含追加勘误）与 [VER-0004](../issues/verifications/VER-0004-batch-probe-historical-evidence.md) 为历史记录。它们不证明真实浏览器/真机、真实供应商或生产全面通过。
+- 已观察缺陷及有界关闭条件：[INC-0001](../issues/incidents/INC-0001-same-session-overlap-after-ingest-bypassed-run-task.md) 记录单进程同会话重叠的根因、修复提交锚点、有界关闭条件及范围外残余边界。
 - 未验收项：[IDEA-0001](../issues/ideas/IDEA-0001-state-backend-daemon-and-remote-memory-history.md)（状态后端延伸）、[IDEA-0002](../issues/ideas/IDEA-0002-real-environment-acceptance-p20-p21.md)（P20/P21 真实环境）、[IDEA-0003](../issues/ideas/IDEA-0003-real-third-party-delivery-and-outbound-safety.md)（真实外部集成与出站安全）、[IDEA-0004](../issues/ideas/IDEA-0004-android-real-device-and-p22-remaining-branches.md)（Android 真机与 P22 分支）都是 `inbox`，不是已承诺或已实现。
-- 维护方式：改动模块职责、主要数据流、执行/审批/存储边界、稳定不变量、扩展点或已验收能力边界，都在同一交付中更新本文件，把旧状态交给 Git 历史；若这是决策层取舍，同时新增或取代 ADR。发现实现与蓝图不一致时，先建/更新 INC 或 VER 固定事实，再修实现或显式更新蓝图，不能默默让两者分叉。验证通过数字、执行日期与逐命令证据写在 VER 记录，不写进这份当前态地图。
+- 维护方式：只有模块职责、数据流、执行/审批/存储边界变化时才更新本图；逐条契约演进与记录选择规则统一见 [工程上下文指南](../README.md)。

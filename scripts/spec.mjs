@@ -10,7 +10,7 @@ const INDEX_PATH = path.join(SPEC_DIR, 'INDEX.md');
 
 const KINDS = [
   {
-    type: 'spec', prefix: 'SPEC', dir: 'specs', heading: '现行规格',
+    type: 'spec', prefix: 'SPEC', dir: 'specs', heading: '行为规格',
     statuses: ['draft', 'current', 'superseded', 'retired'],
   },
   {
@@ -30,7 +30,6 @@ const KINDS = [
     statuses: ['planned', 'running', 'passed', 'failed', 'blocked', 'inconclusive'],
   },
 ];
-const KIND_BY_TYPE = new Map(KINDS.map((kind) => [kind.type, kind]));
 const COMMON_FIELDS = ['id', 'type', 'title', 'status', 'date', 'summary', 'related'];
 const ALLOWED_FIELDS = new Map(KINDS.map((kind) => [
   kind.type,
@@ -107,11 +106,7 @@ function parseRecord(rawFile, expectedKind) {
   const raw = fs.readFileSync(rawFile, 'utf8');
   const { data } = parseFrontMatter(raw);
   const file = rel(rawFile);
-  const problems = [];
   const schemaProblems = [];
-  // Replace this block with the schemaProblems/checkSchema declarations only.
-
-  const check = (condition, message) => { if (!condition) problems.push(message); };
   const checkSchema = (condition, message) => { if (!condition) schemaProblems.push(message); };
 
   for (const field of REQUIRED_FIELDS) checkSchema(Object.hasOwn(data, field), `missing required field "${field}"`);
@@ -119,7 +114,7 @@ function parseRecord(rawFile, expectedKind) {
     if (!ALLOWED_FIELDS.get(expectedKind.type).has(field)) schemaProblems.push(`unknown field "${field}" for ${expectedKind.type}`);
   }
   if (typeof data.id !== 'string') {
-    problems.push('field "id" must be a scalar');
+    schemaProblems.push('field "id" must be a scalar');
   } else {
     const match = /^([A-Z]+)-(\d{4})$/.exec(data.id);
     checkSchema(Boolean(match), `id "${data.id}" must be an uppercase prefix and exactly four digits`);
@@ -136,7 +131,6 @@ function parseRecord(rawFile, expectedKind) {
     if (Object.hasOwn(data, field)) checkSchema(Array.isArray(data[field]), `field "${field}" must be an inline array such as [${expectedKind.prefix}-0001] or []`);
   }
 
-  const schemaValid = schemaProblems.length === 0;
   const base = path.basename(rawFile);
   const name = new RegExp(`^(${expectedKind.prefix})-(\\d{4})-([a-z0-9]+(?:-[a-z0-9]+)*)\\.md$`).exec(base);
   checkSchema(Boolean(name), `filename must be ${expectedKind.prefix}-NNNN-kebab-slug.md using lowercase ASCII letters, digits and single hyphens`);
@@ -144,7 +138,8 @@ function parseRecord(rawFile, expectedKind) {
     const idFromName = `${name[1]}-${name[2]}`;
     checkSchema(data.id === idFromName, `id "${data.id}" does not match filename ID "${idFromName}"`);
   }
-  return { file, data, expectedKind, problems, schemaProblems, schemaValid };
+  const schemaValid = schemaProblems.length === 0;
+  return { file, data, expectedKind, schemaProblems, schemaValid };
 }
 
 function listMarkdown(dir) {
@@ -229,19 +224,16 @@ function validateLinks(docs) {
 function checkRecords(records, seenIds) {
   const errors = [];
   for (const record of records) {
-    for (const problem of [...(record.problems ?? []), ...(record.schemaProblems ?? record.problems ?? [])]) {
-      const message = `${record.file}: ${problem}`;
-      if (!errors.includes(message)) errors.push(message);
-    }
+    for (const problem of record.schemaProblems) errors.push(`${record.file}: ${problem}`);
     const { id, type } = record.data;
-    if (typeof id !== 'string' || typeof type !== 'string' || !KIND_BY_TYPE.has(type) || record.expectedKind.type !== type || (record.schemaProblems ? !record.schemaValid : record.problems.length)) continue;
+    if (!record.schemaValid) continue;
     const key = `${type}:${id}`;
     if (seenIds.has(key)) errors.push(`${record.file}: duplicate record id "${id}" (also in ${seenIds.get(key)})`);
     else seenIds.set(key, record.file);
   }
   const byId = new Map();
   for (const record of records) {
-    if (typeof record.data.id === 'string' && (record.schemaProblems ? record.schemaValid : !record.problems.length) && !byId.has(record.data.id)) byId.set(record.data.id, record);
+    if (record.schemaValid && !byId.has(record.data.id)) byId.set(record.data.id, record);
   }
   const refPattern = /^(SPEC|ADR|IDEA|INC|VER)-\d{4}$/;
   for (const record of records) {
@@ -260,7 +252,7 @@ function checkRecords(records, seenIds) {
     }
   }
   // Lifecycle checks apply to ADR lineage, not a generic "related" graph.
-  const adrs = new Map(records.filter((r) => r.data.type === 'adr' && typeof r.data.id === 'string' && (r.schemaProblems ? r.schemaValid : !r.problems.length)).map((r) => [r.data.id, r]));
+  const adrs = new Map(records.filter((r) => r.data.type === 'adr' && r.schemaValid).map((r) => [r.data.id, r]));
   for (const [id, record] of adrs) {
     const d = record.data;
     for (const field of ['supersedes', 'supersededBy']) {
@@ -295,17 +287,21 @@ function checkRecords(records, seenIds) {
       errors.push(`${record.file}: supersededBy is set, so status must be "superseded" (found "${d.status}")`);
     }
   }
-  for (const [id, record] of adrs) {
-    const visited = new Set([id]);
-    let nextIds = Array.isArray(record.data.supersededBy) ? record.data.supersededBy : [];
-    while (nextIds.length) {
-      const next = adrs.get(nextIds[0]);
-      if (!next) break;
-      if (visited.has(next.data.id)) { errors.push(`${record.file}: ADR supersession cycle involving ${next.data.id}`); break; }
-      visited.add(next.data.id);
-      nextIds = Array.isArray(next.data.supersededBy) ? next.data.supersededBy : [];
+  const visited = new Set();
+  const active = new Set();
+  function visit(id) {
+    if (active.has(id)) {
+      errors.push(`${adrs.get(id).file}: ADR supersession cycle involving ${id}`);
+      return;
     }
+    if (visited.has(id)) return;
+    visited.add(id);
+    active.add(id);
+    const successors = adrs.get(id).data.supersededBy ?? [];
+    for (const next of successors) if (adrs.has(next)) visit(next);
+    active.delete(id);
   }
+  for (const id of adrs.keys()) visit(id);
   return { errors, byId };
 }
 
@@ -366,8 +362,9 @@ function main() {
   const { errors: relationErrors, byId } = checkRecords(records, new Map());
   errors.push(...relationErrors);
   const expected = renderIndex(byId);
-  // Record docs plus the human entry points. Template links are validated too; templates are not records.
-  const docs = [path.join(ROOT, 'AGENTS.md'), path.join(ROOT, 'README.md'), ...listMarkdown(path.join(ROOT, 'docs')), ...listMarkdown(SPEC_DIR).filter((file) => file !== INDEX_PATH)].sort();
+  // Scan the human entry points and spec docs for local links. Template links are validated too; templates are not records.
+  const optionalRootDocs = ['README.en.md'].map((name) => path.join(ROOT, name)).filter((file) => fs.existsSync(file));
+  const docs = [path.join(ROOT, 'AGENTS.md'), path.join(ROOT, 'README.md'), ...optionalRootDocs, ...listMarkdown(SPEC_DIR).filter((file) => file !== INDEX_PATH)].sort();
   errors.push(...validateLinks(docs));
   if (!write) {
     if (!fs.existsSync(INDEX_PATH)) errors.push('spec/INDEX.md is missing; run pnpm spec:index');

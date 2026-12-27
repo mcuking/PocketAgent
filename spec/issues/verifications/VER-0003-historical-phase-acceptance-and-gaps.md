@@ -4,8 +4,8 @@ type: verification
 title: P0–P23 历史阶段验收与未验收边界汇总
 status: inconclusive
 date: 2026-12-27
-summary: 合并自已删除的 ROADMAP 等历史文档：离线与模拟器范围有实测记录，真实云、真机、第三方送达与安全边界未验收，整体证据不能当作本轮结果。
-related: [SPEC-0001, SPEC-0002, SPEC-0003, SPEC-0004, SPEC-0005, SPEC-0006, ADR-0006, ADR-0007, IDEA-0002, IDEA-0003, IDEA-0004, VER-0004]
+summary: 合并自已删除的 ROADMAP 等历史文档：离线与模拟器范围有实测记录，真实云、真机、第三方送达与安全边界未验收；含“本轮未运行”措辞冲突的追加勘误。
+related: [SPEC-0001, SPEC-0002, SPEC-0003, SPEC-0004, SPEC-0005, SPEC-0006, ADR-0006, ADR-0007, IDEA-0002, IDEA-0003, IDEA-0004, VER-0002, VER-0004, VER-0005]
 ---
 
 # VER-0003：P0–P23 历史阶段验收与未验收边界汇总
@@ -163,3 +163,8 @@ related: [SPEC-0001, SPEC-0002, SPEC-0003, SPEC-0004, SPEC-0005, SPEC-0006, ADR-
 - 上下文、记忆与模型：[test/context.test.ts](../../../test/context.test.ts)、[test/memory-scope.test.ts](../../../test/memory-scope.test.ts)、[test/persona-memory.test.ts](../../../test/persona-memory.test.ts)、[test/p19-embeddings.test.ts](../../../test/p19-embeddings.test.ts)、[test/models.test.ts](../../../test/models.test.ts)、[test/compact-live.test.ts](../../../test/compact-live.test.ts)、[test/model-routing-receipts.test.ts](../../../test/model-routing-receipts.test.ts)。
 - 工具、主动管家与客户端：[test/scheduler.test.ts](../../../test/scheduler.test.ts)、[test/watcher.test.ts](../../../test/watcher.test.ts)、[test/proactive-p11.test.ts](../../../test/proactive-p11.test.ts)、[test/life-work-p10.test.ts](../../../test/life-work-p10.test.ts)、[test/client-p12.test.ts](../../../test/client-p12.test.ts)、[test/tier1-p15-p17.test.ts](../../../test/tier1-p15-p17.test.ts)、[test/server.test.ts](../../../test/server.test.ts)、[test/p22-upload-doc.test.ts](../../../test/p22-upload-doc.test.ts)；浏览器回归脚本 [scripts/mobile-share-browser.mjs](../../../scripts/mobile-share-browser.mjs)；批处理探针 [scripts/batch-probe.mjs](../../../scripts/batch-probe.mjs)（历史数据见 [VER-0004](VER-0004-batch-probe-historical-evidence.md)）。
 - 部署、端云与 P23：[test/server-p20.test.ts](../../../test/server-p20.test.ts)、[test/tunnel-p20.test.ts](../../../test/tunnel-p20.test.ts)、[test/node-bridge-p21.test.ts](../../../test/node-bridge-p21.test.ts)、[test/node-bridge-cli-p21.test.ts](../../../test/node-bridge-cli-p21.test.ts)、[test/proactive-p23.test.ts](../../../test/proactive-p23.test.ts)、[test/proactive-p23-output.test.ts](../../../test/proactive-p23-output.test.ts)、[test/proactive-p23-security.test.ts](../../../test/proactive-p23-security.test.ts)、[test/proactive-p23-reliability.test.ts](../../../test/proactive-p23-reliability.test.ts)。
+
+## 追加勘误：2026-12-27（Asia/Shanghai）
+
+- 本记录第 42 行（“2026-12-27 本轮只做读取、核对与合并，未复跑任何产品测试”）及第 158 行小标题（“本轮全部未运行”），与同文件第 68 行（“本轮迁移的全量测试与一次探针复跑见 VER-0002”）存在“本轮”指代冲突。
+- 核对基线 `05736a6` 的事实：本记录（VER-0003）本身仅转录迁移前 `docs/` 的历史阶段声明，未在真实云端、模拟器、真机或第三方通道复跑那些阶段验收；而 `05736a6` 交付当轮确实在离线环境下运行了全量 `pnpm test` 与一次批处理探针，结果记录在 [VER-0002](VER-0002-spec-model-migration-and-regression.md)。保留上文原始文本不追改；阅读时将第 42/158 行的“未运行”严格理解为“VER-0003 自身不产出运行证据”，离线实跑以 [VER-0002](VER-0002-spec-model-migration-and-regression.md) 与后续 [VER-0005](VER-0005-spec-workflow-and-clause-evidence.md) 为准。本记录整体状态继续保持 `inconclusive`。

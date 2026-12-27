@@ -10,7 +10,7 @@ related: [ADR-0003, ADR-0004, VER-0003]
 
 # 隔离 Worker、全双工后台作业与模型化监督
 
-本文是 PocketAgent 中**Worker 执行、后台作业、阶段视图与 Watchdog 监督**的当前行为契约：它描述源码中已经存在、并有测试或历史证据锚定的行为；源码、可运行测试与实跑结果才是可执行证据。系统模块关系见[架构蓝图](../architecture/overview.md)，长期取舍见 [ADR-0004](../decisions/ADR-0004-full-duplex-jobs-with-model-watchdog-and-hard-thresholds.md)，调度侧准入/串行/投机见 [SPEC-0001](SPEC-0001-intake-routing-and-session-serial-execution.md)，工具权限与沙箱见 [SPEC-0005](SPEC-0005-clients-sync-and-tools.md)。迁移前 `docs/IMPLEMENTATION.md` 第二、六章、`docs/ROADMAP.md` P7 与附录 A/B/C 的正文已并入本文件与 ADR-0004；凡旧文档与当前源码不一致处，以当前源码为准，并在文末“源码核对边界”列出。
+本文规定 PocketAgent 中**Worker 执行、后台作业、阶段视图与 Watchdog 监督**的现行行为契约。`current` 表示约定有效，不表示所有条款已无差距或通过全环境验收；源码与实际运行用来检验实现是否满足约定，发现差距应修复代码或明确提出需求变更，不按缺陷现状降低要求。本领域兼容演进原地更新本文件，不另建新 SPEC 编号。系统模块关系见[架构蓝图](../architecture/overview.md)，长期取舍见 [ADR-0004](../decisions/ADR-0004-full-duplex-jobs-with-model-watchdog-and-hard-thresholds.md)，调度侧准入/串行/投机见 [SPEC-0001](SPEC-0001-intake-routing-and-session-serial-execution.md)，工具权限与沙箱见 [SPEC-0005](SPEC-0005-clients-sync-and-tools.md)。
 
 ## 范围与目标用户结果
 

@@ -447,33 +447,31 @@ apps/
   macos/    # 原生 Swift 桌面端（菜单栏常驻、⌥Space Spotlight 悬浮条、截屏提问、LaunchAgent 开机自启与打包脚本）
   android/  # 原生 Android 客户端（配网面板、锁屏后台守护推送、系统级分享接收、语音/TTS 桥接与一键 APK 签名脚本）
 spec/
-  README.md          # 规格站使用说明：唯一真源、记录类型、状态流转与 Agent 接力
+  README.md          # 工程上下文与记录流程唯一权威：任务导航、风险分级、条款演进与校验
   INDEX.md           # 由 pnpm spec:index 确定性生成的只读全量索引
   architecture/overview.md  # 当前架构地图、职责边界、不变量、已知缺口与验证矩阵
-  specs/             # SPEC-NNNN-kebab-slug.md 当前行为契约
+  specs/             # SPEC-NNNN-kebab-slug.md 按领域维护的行为契约与条款映射
   decisions/         # ADR-NNNN-kebab-slug.md 架构决定
   issues/ideas|incidents|verifications/ # 独立 IDEA / INC / VER 记录
   _templates/        # 五类空白骨架，不计入索引
-scripts/spec.mjs     # 零第三方依赖的规格索引生成与只读校验器
+scripts/spec.mjs / spec.test.mjs # 零第三方依赖的规格索引生成、只读校验器与内置测试回归
 test/                # 离线自动化回归（含治理校验器测试；不代表真实外网/真机验收）
 ```
 
-原 `docs/` 五篇长文（实现原理、路线与验收、文章对齐、批处理实测、P20 部署说明）已并入 `spec/` 的 SPEC、架构蓝图、ADR、VER 与 IDEA 后删除；旧路径不再维护，需要旧全文时查 Git 历史。
+原 `docs/` 五篇长文只在 Git 历史 `b7d102c` 中查阅，当前不维护 `docs/` 副本。
 
 ## 工程治理与规格
 
-本仓库采用 **规格锚定（Spec-Anchored）** 的工程治理方式：代码与仓库内的伴生工程记录共同组成公共黑板，让决策、缺陷与验证证据能跨会话、跨模型被检索和审查。
+本仓库采用 **规格锚定（Spec-Anchored）** 工程方式：从 [任务导航](spec/README.md#task-navigation) 定位有效契约、模块与测试，把目标要求、实现差距与执行证据分开记录。
 
-- [项目宪法 AGENTS.md](AGENTS.md)：安全与隐私、程序化约束、一致性与响应性、极简依赖、真实证据与显式记录，以及提交推送纪律。
-- [规格站说明](spec/README.md)与[全量索引](spec/INDEX.md)：SPEC / ADR / IDEA / INC / VER 五类记录的状态机、ADR 取代链与回写流程。Git 管理的 Markdown 是唯一真源，INDEX 由命令派生，只读不手改。
-- [系统架构蓝图](spec/architecture/overview.md)：系统定位、源码地图、职责域、关键流、不变量、已知缺口、验证矩阵和恢复限制。
-- 现行行为契约：[SPEC-0001…SPEC-0006](spec/specs/)；长期取舍：[ADR-0003…ADR-0007](spec/decisions/)；当前记录模型迁移决策 [ADR-0002](spec/decisions/ADR-0002-align-spec-governance-with-interactive-studio.md) 取代旧版 [ADR-0001](spec/decisions/ADR-0001-adopt-spec-anchored-governance.md)。
-- 本轮实际验证报告 [VER-0002](spec/issues/verifications/VER-0002-spec-model-migration-and-regression.md)；旧版治理历史验证 [VER-0001](spec/issues/verifications/VER-0001-spec-anchored-governance-baseline.md)；从旧文档合并的历史阶段验收与批处理实测见 [VER-0003](spec/issues/verifications/VER-0003-historical-phase-acceptance-and-gaps.md) 与 [VER-0004](spec/issues/verifications/VER-0004-batch-probe-historical-evidence.md)（历史证据，非本轮执行）。校验通过只证明结构、引用、本地链接与索引一致，不代替语义审阅和真实运行验收。
+- [AGENTS.md](AGENTS.md)：必须规则、工程红线与提交推送纪律；记录流程唯一权威见 [工程上下文指南](spec/README.md)，自动生成的目录见 [spec/INDEX.md](spec/INDEX.md)。
+- [系统架构蓝图](spec/architecture/overview.md)：七大职责域、运行流、不变量与已知缺口；按业务域维护的行为契约见 [SPEC-0001…SPEC-0006](spec/specs/)（其中核心条款映射见 [SPEC-0001#serial-contract](spec/specs/SPEC-0001-intake-routing-and-session-serial-execution.md#serial-contract) 与 [SPEC-0005#guardrail-contract](spec/specs/SPEC-0005-clients-sync-and-tools.md#guardrail-contract)）。
+- 架构决定见 [spec/decisions/](spec/decisions/)；有界缺陷闭环见 [INC-0001](spec/issues/incidents/INC-0001-same-session-overlap-after-ingest-bypassed-run-task.md)；验证按版本、环境与范围阅读：[工作流、校验器与核心条款复核 VER-0005](spec/issues/verifications/VER-0005-spec-workflow-and-clause-evidence.md)、[迁移全量基线 VER-0002](spec/issues/verifications/VER-0002-spec-model-migration-and-regression.md)，以及历史记录 [VER-0001](spec/issues/verifications/VER-0001-spec-anchored-governance-baseline.md)、[VER-0003](spec/issues/verifications/VER-0003-historical-phase-acceptance-and-gaps.md)、[VER-0004](spec/issues/verifications/VER-0004-batch-probe-historical-evidence.md)。
 
 ```bash
 pnpm spec:index                  # 校验成功后确定性重写 spec/INDEX.md
 pnpm spec:check                  # 只读校验记录、引用、链接与索引新鲜度
-pnpm exec vitest run test/spec-governance.test.ts  # 校验器自身回归（临时目录夹具）
+pnpm spec:test                   # 使用 Node 内置测试运行器验证校验器正反例（零依赖）
 git diff --check                 # 空白与冲突标记检查
 ```
 
@@ -482,7 +480,7 @@ git diff --check                 # 空白与冲突标记检查
 ```bash
 pnpm typecheck                  # TypeScript 严格类型检查
 pnpm test                       # 运行全量离线测试
-node scripts/batch-probe.mjs    # 验证单会话零重叠串行、Worker 池满载并发与批处理分摊曲线
+pnpm build:core && node scripts/batch-probe.mjs  # 验证单会话零重叠串行、Worker 池满载并发与批处理分摊曲线
 ```
 
-**本轮规格迁移实测（2026-12-27，macOS 27.3.1 arm64 / Node.js v22.19.0 / pnpm 12.26.0，基线 `b7d102c`）：** `pnpm spec:index` 与 `pnpm spec:check` 退出 0，实跑 **22 条记录（SPEC 6、ADR 7、IDEA 4、INC 1、VER 4）**、扫描 32 个 Markdown 文件；重写后的治理回归 `test/spec-governance.test.ts` **42 条通过**；`pnpm typecheck` 退出 0（墙钟 1.93s）；全量 `pnpm test` 退出 0，**38 个测试文件、391 条通过、2 条既有跳过（共 393 条）**，Vitest 报告耗时 7.21s（墙钟 7.52s）；`node scripts/batch-probe.mjs --out <临时文件>` 退出 0 且不再写 `docs/`。详细命令、耗时、首次索引失败与修复、未覆盖边界见 [VER-0002：规格模型迁移、文档合并与回归基线](spec/issues/verifications/VER-0002-spec-model-migration-and-regression.md)。旧版治理交付（38 个测试文件、404 条通过、2 条跳过，其中旧治理回归 55 条通过）与历史阶段验收数字是历史证据，分别见 [VER-0001](spec/issues/verifications/VER-0001-spec-anchored-governance-baseline.md)、[VER-0003](spec/issues/verifications/VER-0003-historical-phase-acceptance-and-gaps.md) 与 [VER-0004](spec/issues/verifications/VER-0004-batch-probe-historical-evidence.md)，不代表本次执行结果；本次未改运行时源码，治理测试通过也不等于产品端到端验收。
+验证结果只对各自记录声明的提交、环境与范围成立：最新规格工作流、跨 Node 版本校验器与核心条款复核见 [VER-0005](spec/issues/verifications/VER-0005-spec-workflow-and-clause-evidence.md)，迁移全量离线基线见 [VER-0002](spec/issues/verifications/VER-0002-spec-model-migration-and-regression.md)；结构校验与离线单测不等于真实云端、浏览器、真机或第三方收件端验收。

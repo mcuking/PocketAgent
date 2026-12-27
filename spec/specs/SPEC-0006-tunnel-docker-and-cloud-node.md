@@ -10,7 +10,7 @@ related: [ADR-0006, IDEA-0002, VER-0003]
 
 # SPEC-0006：固定域名隧道、Docker 部署与端云节点
 
-本文是 PocketAgent 当前**公网隧道、容器部署与端云执行节点**的行为契约与部署边界。它描述仓库中已经实现的配置校验、保存/回滚、隧道状态机、镜像与容器入口、Mac 出站节点协议与离线降级；源码、可运行测试与真实部署观测是可执行证据。**当前交付只完成源码、离线单测、静态配置检查与同进程真实回环 HTTP 自动化；没有在真实云主机、Docker daemon、真实 Cloudflare 隧道、真实浏览器或家用 Mac 的休眠/唤醒与真实 `osascript` 上做过端到端验收。** 下文命令与配置流程是部署指引，不代表本轮已经执行成功；未验收清单见 [IDEA-0002](../issues/ideas/IDEA-0002-real-environment-acceptance-p20-p21.md)，历史阶段结论见 [VER-0003](../issues/verifications/VER-0003-historical-phase-acceptance-and-gaps.md)，为何这样取舍见 [ADR-0006](../decisions/ADR-0006-cloud-node-proxies-local-capabilities-without-cloud-execution.md)。迁移前 `docs/P20-DEPLOYMENT.md`、`docs/IMPLEMENTATION.md` 附录 D/E 与 `docs/ROADMAP.md` P20/P21 已并入本文；本文以当前 `src/`、`Dockerfile`、`docker-compose.yml`、`docker-entrypoint.sh` 为准。模块地图见[架构蓝图](../architecture/overview.md)，HTTP 服务与工具权限的通用契约见 [SPEC-0005](SPEC-0005-clients-sync-and-tools.md)。
+本文规定 PocketAgent **公网隧道、容器部署与端云执行节点**的现行行为契约与部署边界，覆盖配置校验、保存/回滚、隧道状态机、镜像与容器入口、Mac 出站节点协议与离线降级。`current` 表示约定有效，**不表示已通过真实云主机、Docker daemon、真实 Cloudflare 隧道、真实浏览器或家用 Mac 休眠/唤醒与真实 `osascript` 端到端验收**；源码与实际运行用来检验实现是否满足约定，发现差距应修复或明确变更要求，同域演进原地更新本规格。下文命令是部署指引，不代表已执行真实部署；未验收清单见 [IDEA-0002](../issues/ideas/IDEA-0002-real-environment-acceptance-p20-p21.md)，历史阶段记录见 [VER-0003](../issues/verifications/VER-0003-historical-phase-acceptance-and-gaps.md)，取舍理由见 [ADR-0006](../decisions/ADR-0006-cloud-node-proxies-local-capabilities-without-cloud-execution.md)，模块地图见[架构蓝图](../architecture/overview.md)，通用 HTTP 与工具权限契约见 [SPEC-0005](SPEC-0005-clients-sync-and-tools.md)。
 
 ## 范围与目标用户结果
 

@@ -2,10 +2,10 @@
 id: INC-0001
 type: incident
 title: ingest 绕过队列导致同会话任务重叠执行
-status: resolved
+status: closed
 date: 2026-12-27
-summary: 历史批处理探针发现同会话三任务并行覆盖历史，根因是串行闸只在 pump 而 ingest 直调 runTask；已收敛到唯一入口并有时间线回归，本轮迁移复跑通过但仍保留 resolved 而非 closed。
-related: [SPEC-0001, ADR-0003, VER-0004]
+summary: 阻塞入口 ingest 绕过队列导致单进程同会话任务并发覆盖历史（修复提交 5f8d75f）；有界关闭条件经重编探针与时间线回归核验满足，关闭并单列跨进程残余边界。
+related: [SPEC-0001, ADR-0003, VER-0002, VER-0004, VER-0005]
 ---
 
 # INC-0001：ingest 绕过队列导致同会话任务重叠执行
@@ -64,3 +64,17 @@ related: [SPEC-0001, ADR-0003, VER-0004]
 | 2026-12-09T02:31:47.308Z | 迁移前 `docs/BATCH.md` 生成：修复后 A/B/C 通过，并记录场景 D 分摊与单会话排队延迟（历史证据，见 VER-0004）。 |
 | 迁移前文档未记录 | 修复提交哈希、独立回归运行记录、CI 记录、明确关闭日期。 |
 | 2026-12-27 | 迁移建档：依据迁移前文档与现存 `src/router.ts`、`test/serial.test.ts` 重建为 `resolved`；本轮迁移运行全量测试（含 `serial.test.ts`）与一次探针复跑均通过（见 VER-0002），旧逻辑失败未复现，故不写 `closed`。 |
+| 2026-12-27 | 核实历史修复提交 `5f8d75f` 与后续探针提交 `2c2eaa9`，明确单进程有界关闭条件；基于未改动的 `05736a6` 源码重编 `dist/` 并实跑 `test/serial.test.ts`（3/3）与 `scripts/batch-probe.mjs`（A/B/C/D 全绿，见 [VER-0005](../verifications/VER-0005-spec-workflow-and-clause-evidence.md)），满足有界关闭条件，状态更新为 `closed`。 |
+
+## 后续证据与有界关闭条件：2026-12-27（Asia/Shanghai）
+
+- **Git 历史提交核实**：此前第 13、64 行写“未保留修复提交哈希与具体日期”系迁移建档时未检索 `git log` 所致。核对本仓库 Git 历史，发现并修复本缺陷、提交 `threadChain` 唯一串行入口及 `test/serial.test.ts`、`scripts/batch-probe.mjs` 的原始提交为 `5f8d75f`（`2026-12-08 19:45:41 +0800`），提交说明明确记录了 `post -> ingest -> runTask` 绕过 `pump()` 导致三任务并发覆盖，以及第一版“同取队尾一起放行”的失败经过；随后 `2c2eaa9`（`2026-12-09 10:32:56 +0800`）补充了场景 D 分摊实测。保留上文原始时间线不涂改。
+- **有界关闭条件界定**：本事故的原始缺陷范围是**单进程内 `Router` 经 `post()`/`ingest()` 进入时绕过 `pump()` 导致同会话任务重叠执行与内存历史互相覆盖**（对应契约条款 [SPEC-0001/SERIAL-01～02](../../specs/SPEC-0001-intake-routing-and-session-serial-execution.md#serial-contract)）。跨进程/多实例分布式锁（[IDEA-0001](../ideas/IDEA-0001-state-backend-daemon-and-remote-memory-history.md)、[ADR-0005](../../decisions/ADR-0005-local-first-state-backends-without-distributed-locks.md)）与真实外网慢模型压测属于范围外演进或独立验证边界，不作为本单进程缺陷无限期保持未关闭的理由。
+
+| 预先界定的关闭条件 | 对应版本/环境的回归证据 | 实际结果 |
+| --- | --- | --- |
+| 1. 根因机制与历史修复提交可核查，`runTask` 作为唯一串行入口先更新 `threadChain` 队尾再等待（`SERIAL-01`） | Git 提交 `5f8d75f`；[`src/router.ts`](../../../src/router.ts) 的 `runTask` / `runTaskExclusive` | 通过 |
+| 2. 单进程同会话连发零重叠且按序完成，跨会话按 Worker 池上限并行且排队期间不双开 Worker（`SERIAL-01`、`SERIAL-02`） | 基线 `05736a6` 未改产品源码，Node `v22.19.0` 实跑 [`test/serial.test.ts`](../../../test/serial.test.ts) 3/3 通过，见 [VER-0005](../verifications/VER-0005-spec-workflow-and-clause-evidence.md) | 通过 |
+| 3. 从当前 `src/` 重新编译 `dist/`（非沿用旧构建缓存）后实跑复现载体 [`scripts/batch-probe.mjs`](../../../scripts/batch-probe.mjs)，场景 A `同会话重叠=false, 按序=true`、B `并发峰值=3/3`、C `丢弃=0` | 基线 `05736a6` 执行 `pnpm build:core && node scripts/batch-probe.mjs --out <临时文件>` 退出 0：A=192ms 零重叠按序、B=375ms 峰值 3/3、C=121ms 丢弃 0，见 [VER-0005](../verifications/VER-0005-spec-workflow-and-clause-evidence.md) | 通过 |
+
+- **关闭结论与残余边界**：上述三项有界关闭条件已全部满足，本记录更新为 `closed`。关闭只针对单进程 `Router` 同会话串行缺陷本身；未来新增任务执行入口仍须遵守 `SERIAL-01` 走 `runTask`，跨进程/多实例并发写状态后端仍无锁（由 [IDEA-0001](../ideas/IDEA-0001-state-backend-daemon-and-remote-memory-history.md) 独立追踪）。

@@ -2,17 +2,17 @@
 
 > 本文件由 `node scripts/spec.mjs --write` 确定性生成，请勿手动编辑。运行 `pnpm spec:check` 校验记录、链接与本索引。
 
-共 22 条有效记录；`spec/_templates/` 下的空白模板不是记录，不参与编号、引用或本索引。日期为记录日期，不代表历史决定或测试发生日期。权威说明与生命周期见 [工程上下文指南](README.md)。
+共 23 条有效记录；`spec/_templates/` 下的空白模板不是记录，不参与编号、引用或本索引。日期为记录日期，不代表历史决定或测试发生日期。权威说明与生命周期见 [工程上下文指南](README.md)。
 
-## 现行规格
+## 行为规格
 
 | 编号 | 状态 | 日期 | 标题 | 摘要 |
 | --- | --- | --- | --- | --- |
-| [SPEC-0001](specs/SPEC-0001-intake-routing-and-session-serial-execution.md) | `current` | 2026-12-27 | 准入、协调调度与同会话串行 | 当前已实现的准入闸、幂等与授权续接、常驻会话批处理、任务拆单、同会话串行与只读投机草稿边界。 |
+| [SPEC-0001](specs/SPEC-0001-intake-routing-and-session-serial-execution.md) | `current` | 2026-12-27 | 准入、协调调度与同会话串行 | 准入、调度、同会话串行与投机草稿的现行契约，覆盖 INTAKE-01～03、SERIAL-01～02、DRAFT-01 稳定条款及实现与证据边界。 |
 | [SPEC-0002](specs/SPEC-0002-worker-jobs-and-supervision.md) | `current` | 2026-12-27 | 隔离 Worker、全双工后台作业与模型化监督 | ReAct 执行、步数与输出预算、后台作业等待与归属、阶段视图、Watchdog 判官与硬阈值兜底。 |
 | [SPEC-0003](specs/SPEC-0003-context-memory-models-and-persistence.md) | `current` | 2026-12-27 | 上下文压缩、个人记忆、模型路由与持久化 | 按体积压缩、三层个人记忆与检索、模型分层与容灾、任务/会话原子快照及可选状态后端边界。 |
 | [SPEC-0004](specs/SPEC-0004-proactive-butler-and-external-integrations.md) | `current` | 2026-12-27 | 主动管家、外部信息源与推送 | 早晚简报、目标心跳、免打扰与冷却、ICS/RSS 有界拉取、四通道外推及设置写入与失败隔离边界。 |
-| [SPEC-0005](specs/SPEC-0005-clients-sync-and-tools.md) | `current` | 2026-12-27 | 多端接入、双轨同步与工具权限 | HTTP/SSE 与 /sync 双轨、远程审批、Web 与双端能力、工具权限沙箱、知识库/MCP/文档读取及分享上传。 |
+| [SPEC-0005](specs/SPEC-0005-clients-sync-and-tools.md) | `current` | 2026-12-27 | 多端接入、双轨同步与工具权限 | 多端接入、双轨同步与工具权限的现行契约，覆盖 SYNC-01～02、PERM-01～03 稳定条款、远程审批、文档/知识库/MCP 及实现与证据边界。 |
 | [SPEC-0006](specs/SPEC-0006-tunnel-docker-and-cloud-node.md) | `current` | 2026-12-27 | 固定域名隧道、Docker 部署与端云节点 | Named/Quick 隧道与配置保存语义、Token 限制、容器入口与部署边界、Mac 出站节点协议及离线降级。 |
 
 <a id="adr"></a>
@@ -42,7 +42,7 @@
 
 | 编号 | 状态 | 日期 | 标题 | 摘要 |
 | --- | --- | --- | --- | --- |
-| [INC-0001](issues/incidents/INC-0001-same-session-overlap-after-ingest-bypassed-run-task.md) | `resolved` | 2026-12-27 | ingest 绕过队列导致同会话任务重叠执行 | 历史批处理探针发现同会话三任务并行覆盖历史，根因是串行闸只在 pump 而 ingest 直调 runTask；已收敛到唯一入口并有时间线回归，本轮迁移复跑通过但仍保留 resolved 而非 closed。 |
+| [INC-0001](issues/incidents/INC-0001-same-session-overlap-after-ingest-bypassed-run-task.md) | `closed` | 2026-12-27 | ingest 绕过队列导致同会话任务重叠执行 | 阻塞入口 ingest 绕过队列导致单进程同会话任务并发覆盖历史（修复提交 5f8d75f）；有界关闭条件经重编探针与时间线回归核验满足，关闭并单列跨进程残余边界。 |
 
 ## Verification 与测试证据
 
@@ -50,5 +50,6 @@
 | --- | --- | --- | --- | --- |
 | [VER-0001](issues/verifications/VER-0001-spec-anchored-governance-baseline.md) | `passed` | 2026-12-27 | 旧版规格锚定治理落地与仓库基线（历史） | 2026-12-27 历史执行旧四类记录体系的治理回归、类型检查与全量测试；该体系已由 ADR-0002 迁移，数字仅属当时。 |
 | [VER-0002](issues/verifications/VER-0002-spec-model-migration-and-regression.md) | `passed` | 2026-12-27 | 规格模型迁移、文档合并与回归基线 | 记录五类记录迁移与 docs 合并删除后的校验器、本地链接、类型检查与全量测试实跑结果及未覆盖边界。 |
-| [VER-0003](issues/verifications/VER-0003-historical-phase-acceptance-and-gaps.md) | `inconclusive` | 2026-12-27 | P0–P23 历史阶段验收与未验收边界汇总 | 合并自已删除的 ROADMAP 等历史文档：离线与模拟器范围有实测记录，真实云、真机、第三方送达与安全边界未验收，整体证据不能当作本轮结果。 |
+| [VER-0003](issues/verifications/VER-0003-historical-phase-acceptance-and-gaps.md) | `inconclusive` | 2026-12-27 | P0–P23 历史阶段验收与未验收边界汇总 | 合并自已删除的 ROADMAP 等历史文档：离线与模拟器范围有实测记录，真实云、真机、第三方送达与安全边界未验收；含“本轮未运行”措辞冲突的追加勘误。 |
 | [VER-0004](issues/verifications/VER-0004-batch-probe-historical-evidence.md) | `passed` | 2026-12-27 | 批处理与同会话串行探针实测（历史证据） | 迁移 BATCH 历史实测：假模型下单会话零重叠、6 会话并发峰值 3/3、60 条突发零丢弃及 llm 批处理分摊曲线；非本轮执行。 |
+| [VER-0005](issues/verifications/VER-0005-spec-workflow-and-clause-evidence.md) | `passed` | 2026-12-27 | 规格工作流收敛、校验器加固与核心条款证据复核 | 31 项零依赖规格回归在 Node 20/22/24 通过，核心条款 82 项定向、重编探针及全量 38 文件 393 项通过；保留 Vitest 扫描范围失败与修复记录。 |

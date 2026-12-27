@@ -4,13 +4,13 @@ type: spec
 title: 准入、协调调度与同会话串行
 status: current
 date: 2026-12-27
-summary: 当前已实现的准入闸、幂等与授权续接、常驻会话批处理、任务拆单、同会话串行与只读投机草稿边界。
-related: [ADR-0003, INC-0001, VER-0003, VER-0004]
+summary: 准入、调度、同会话串行与投机草稿的现行契约，覆盖 INTAKE-01～03、SERIAL-01～02、DRAFT-01 稳定条款及实现与证据边界。
+related: [ADR-0003, INC-0001, VER-0002, VER-0003, VER-0004, VER-0005]
 ---
 
 # 准入、协调调度与同会话串行
 
-本文是 PocketAgent 中**准入、Router 调度、任务拆分、同会话串行与投机执行**的当前行为契约：它描述源码中已经存在、并有测试或历史证据锚定的行为；源码、可运行测试与实跑结果才是可执行证据。系统模块关系见[架构蓝图](../architecture/overview.md)，长期取舍与代价见 [ADR-0003](../decisions/ADR-0003-programmatic-guardrails-for-intake-and-execution.md)，全部记录见[工程记录索引](../INDEX.md)。迁移前 `docs/IMPLEMENTATION.md`、`docs/ROADMAP.md`、`docs/ALIGNMENT.md` 与 `docs/BATCH.md` 的正文已并入 SPEC/ADR/VER，旧路径不再可用；本文凡与旧文档冲突处，以当前源码为准，并在文末“源码核对边界”集中列出。
+本文规定 PocketAgent 中**准入、Router 调度、任务拆分、同会话串行与投机执行**的现行行为契约。`current` 表示约定有效，不表示所有条款已无差距或通过全环境验收；源码与实际运行说明实现是否满足约定，发现差距应修复代码或明确提出需求变更，不能仅按缺陷现状降低要求。同域兼容演进原地更新本规格并保留稳定条款 ID，新领域或整体替代才分配新 SPEC 编号。系统模块地图见[架构蓝图](../architecture/overview.md)，长期取舍见 [ADR-0003](../decisions/ADR-0003-programmatic-guardrails-for-intake-and-execution.md)，全部记录见[工程记录索引](../INDEX.md)。
 
 ## 范围与目标用户结果
 
@@ -232,9 +232,26 @@ Router 侧触发路径（**只在 `post()` 的 `llm` 路径**）：准入结果�
 8. **`maxActiveThreads` 默认值**：Router 默认 5，CLI 设 6，`serve` 使用默认 5；迁移前旧文档常以单一“默认 5（CLI 6）”概括，实际以各入口构造参数为准。
 9. **归档/会话同步等入口副作用**：`post()` 在 `inbox.record` 之后、准入判定之前还会对 `source === "user"` 的非空消息做归档会话自动恢复、写入 `transcripts` 并 `emitThinking(true)`；因此被准入丢弃的用户消息也可能先触发“正在思考…”状态。这属于入口/前端集成边界，不是本文件的调度保证。
 
-## 验收与未覆盖
+## 实现、验收映射与差距
 
-下列测试文件是**回归锚点**，按文件名列出覆盖范围；本次迁移实际运行了全量 `pnpm test`（含下表所列回归）与一次批处理探针复跑，逐条命令、退出码、计数与未覆盖边界由 [VER-0002](../issues/verifications/VER-0002-spec-model-migration-and-regression.md) 记录；历史阶段验收与未验收边界见 [VER-0003](../issues/verifications/VER-0003-historical-phase-acceptance-and-gaps.md)。
+<a id="serial-contract"></a>
+
+### 核心护栏稳定条款与回归映射
+
+以下条款 ID 在本规格内保持稳定；提交说明与评审可引用 `SPEC-0001/SERIAL-01`。普通修复沿用原 ID，改变要求须说明变化与兼容影响；测试文件存在不代替实际执行证据。
+
+| 条款 ID | 条件与可观察结果（有效契约） | 实现入口 | 测试定位与实现 / 验证差距 |
+| --- | --- | --- | --- |
+| **INTAKE-01** | `gate()` 纯函数前置判出 `explicit`/`inferred`/`none`；存在启用机械规则时未命中候选必须降为 `none`；`validateRules()` 在 `setIntake()` 生效前拒收坏正则、空 `match`、全空关键词与缺失/重复 `id`。 | [`src/intake.ts`](../../src/intake.ts) 的 `gate`、`matchRules`、`validateRules`；[`src/router.ts`](../../src/router.ts) 的 `post`、`setIntake` | [`test/intake.test.ts`](../../test/intake.test.ts)：`配了机械判据却一条不命中 → 直接过滤，并说明是判据没过`、`setIntake 遇到写错的规则直接拒绝，不落一个静默失效的策略`。**实现差距**：`none` 拒绝与 `off`/`observe` 分流当前仅在 `Router.post()`（默认 `llm` 部署路径）强制，同步入口 `ingest()`/`planAndSubmit()` 未拦截 `none`；CLI/`serve` 未暴露策略配置面；纯 `instruction` 规则仍靠模型自评。 |
+| **INTAKE-02** | 携带稳定 `triggerId` 的来源消息在单进程内只处理一次；重投不得重复唤醒模型或新建重复任务（`post` 记忽略，`ingest`/`planAndSubmit` 返回原任务），决定与原因可由台账回查。 | [`src/intake.ts`](../../src/intake.ts) 的 `IntakeLedger.claim`/`record`/`find`；[`src/router.ts`](../../src/router.ts) 的 `post`、`ingest`、`planAndSubmit` | [`test/intake.test.ts`](../../test/intake.test.ts)：`同一条消息重投两次，只产生一次处理`；[`test/server.test.ts`](../../test/server.test.ts)：`webhook 带上发件人与 messageId：字段归一，重投只算一次`。**验证/实现边界**：去重 `Set` 与 200 条台账仅存内存，进程重启后清空，不含跨重启或跨实例幂等。 |
+| **INTAKE-03** | 放行生成 `Mandate` 快照；策略变更不中止在办任务，只点名失效项；已完成任务仅允许非 bot 人话在非 `stoppedByPerson` 且通过当前策略 `revalidate()` 时续接（`findResumable`）。 | [`src/intake.ts`](../../src/intake.ts) 的 `policyVersion`、`revalidate`；[`src/router.ts`](../../src/router.ts) 的 `recordMandate`、`setIntake`、`findResumable` | [`test/intake.test.ts`](../../test/intake.test.ts)：`人移出名单后，旧凭据不再成立`、`bot 补话不唤醒已结束的任务`、`本人叫停过的任务不会被后一句话自己复活`、`换策略后版本变化，并点名受影响的在办任务`。**实现差距**：`Mandate` 当前仅在 `read_task` 与内存对象可见，CLI `/tasks` 与 HTTP `GET /tasks` 未输出；`abortTask()` 被 Watchdog 共用并总置 `stoppedByPerson=true`，使系统中止任务也无法自动续接。 |
+| **SERIAL-01** | 同一 `threadId` 的所有任务必须经唯一执行入口 `runTask` 按到达顺序串行执行（先替换 `threadChain` 队尾再等待），任意两次执行区间不得重叠，不得并发读-改-写覆盖会话历史。 | [`src/router.ts`](../../src/router.ts) 的 `runTask`、`runTaskExclusive`、`threadChain` | [`test/serial.test.ts`](../../test/serial.test.ts)：`8 条连发：全部跑完、按序、两两不重叠`；[`scripts/batch-probe.mjs`](../../scripts/batch-probe.mjs) 场景 A。**验证边界**：假模型进程内时间线断言，不含跨进程/多实例锁；历史缺陷闭环见 [INC-0001](../issues/incidents/INC-0001-same-session-overlap-after-ingest-bypassed-run-task.md)。 |
+| **SERIAL-02** | 不同 `threadId` 在 Worker 池容量内并行；排队期间预设 Worker 被占用时重新选空闲 Worker，抢不到则退回 `queued` 并 `emit`，不得双开同一 Worker。 | [`src/router.ts`](../../src/router.ts) 的 `pump`、`runTaskExclusive`、`workerBusy`、`threadBusy` | [`test/serial.test.ts`](../../test/serial.test.ts)：`不同会话并行，同一会话串行；并发峰值正好是 Worker 数`、`排队期间预设 Worker 被抢走时，重新挑空闲的，不双开`；[`scripts/batch-probe.mjs`](../../scripts/batch-probe.mjs) 场景 B/C。**验证边界**：单进程内存调度与假模型延迟，不证明真实慢响应模型下的端到端吞吐。 |
+| **DRAFT-01** | 投机候选结果必须先隔离在 `DraftStore`，未 `adopt` 前不作为正式任务结果通知用户、不进可见任务面板，且不应对外部环境或正式历史留下未授权副作用；`drop` 中止运行中任务。 | [`src/speculative.ts`](../../src/speculative.ts) 的 `DraftStore`；[`src/router.ts`](../../src/router.ts) 的 `speculate`、`adoptDraft`、`dropDraft`、`expireDrafts` | [`test/speculative.test.ts`](../../test/speculative.test.ts)：`结果就绪后进暂存，任务表里看不见`、`采用才转正：从这一刻起它是一件真发生过的事`、`丢掉：草稿消失，还在跑的连任务一起停`。**实现差距**（不降低目标要求）：当前源码无 `readOnly` 工具白名单强制，成功收尾仍追加同 Thread 内存 `histories`，且 `expireDrafts()` 因 `expire()` 先改状态而未中止运行中任务。 |
+
+### 全量回归入口与运行证据
+
+最新定向条款与重编后批处理探针复核见 [VER-0005](../issues/verifications/VER-0005-spec-workflow-and-clause-evidence.md)，五类记录迁移时的全量离线基线见 [VER-0002](../issues/verifications/VER-0002-spec-model-migration-and-regression.md)，历史阶段验收与未验收边界见 [VER-0003](../issues/verifications/VER-0003-historical-phase-acceptance-and-gaps.md)。
 
 | 验证入口 | 覆盖的契约点 |
 | --- | --- |
@@ -246,7 +263,7 @@ Router 侧触发路径（**只在 `post()` 的 `llm` 路径**）：准入结果�
 | [`test/inbox.test.ts`](../../test/inbox.test.ts) | 同 id 重投保留先到；`triggerId` 优先于本进程 id；`chain` 从新到老；断链 `gap` 区分挤出与不存在；自己发出的也登记；`repliesTo` 一层；容量上限 |
 | [`test/core.test.ts`](../../test/core.test.ts) | EventBus 两级过滤（`dispatch`）；长期/工作记忆；Router + Worker 最小闭环；超过活跃会话上限被拒绝 |
 | [`test/duplex.test.ts`](../../test/duplex.test.ts) | 事件入口程序层快路径：空文本/mute 不唤醒模型、不产生任务；Worker 订阅后同 Thread 事件直投且 Router 留观测；任务收尾后仍在跑的作业结果补投（与 [SPEC-0002](SPEC-0002-worker-jobs-and-supervision.md) 共享） |
-| [`scripts/batch-probe.mjs`](../../scripts/batch-probe.mjs) | 批处理探针；历史实测数字完整保存在 [VER-0004](../issues/verifications/VER-0004-batch-probe-historical-evidence.md)（**历史证据，非本轮执行**）。迁移后探针不再回写 `docs/BATCH.md`；本轮迁移复跑一次（退出 0，当次数字与 `dist` 基线见 [VER-0002](../issues/verifications/VER-0002-spec-model-migration-and-regression.md)），历史 BATCH 数字仍以 VER-0004 为准 |
+| [`scripts/batch-probe.mjs`](../../scripts/batch-probe.mjs) | 批处理探针；重编 `dist` 后的最新复核见 [VER-0005](../issues/verifications/VER-0005-spec-workflow-and-clause-evidence.md)，迁移基线复跑见 [VER-0002](../issues/verifications/VER-0002-spec-model-migration-and-regression.md)，历史基准数字保存在 [VER-0004](../issues/verifications/VER-0004-batch-probe-historical-evidence.md) |
 
 **未覆盖与未验收：**
 
@@ -256,4 +273,4 @@ Router 侧触发路径（**只在 `post()` 的 `llm` 路径**）：准入结果�
 - 投机任务的副作用边界、TTL/淘汰与运行中任务联动、内存历史污染如第 7 节与“源码核对边界”所列，是当前实现的已知缺口；在补上 `readOnly` 程序约束、工具白名单与对应回归前，不把“只读投机”宣传为已强制保证。真实环境、第三方通道与整体阶段的未验收项见 [VER-0003](../issues/verifications/VER-0003-historical-phase-acceptance-and-gaps.md) 的汇总与相关 Idea；本规格自身的未覆盖项以本段为准。
 - `docs/BATCH.md`、`docs/ROADMAP.md` 中的历史事故叙事与修复数字只作背景，由 [INC-0001](../issues/incidents/INC-0001-same-session-overlap-after-ingest-bypassed-run-task.md) 与 [VER-0004](../issues/verifications/VER-0004-batch-probe-historical-evidence.md) 承接；当前时间线回归只证明测试所构造的条件，不证明真实模型或任意插件入口都不会绕过 `runTask`。
 
-过期行为由新规格取代并在旧文件标 `superseded` 保留历史；本文件当前为 `current`。相关决定见 [ADR-0003](../decisions/ADR-0003-programmatic-guardrails-for-intake-and-execution.md)，执行/监督部分见 [SPEC-0002](SPEC-0002-worker-jobs-and-supervision.md)。
+本领域兼容演进原地更新本规格并保留条款 ID；仅当职责拆分或整体替代旧契约时才新建规格并将旧文件标 `superseded`。相关决定见 [ADR-0003](../decisions/ADR-0003-programmatic-guardrails-for-intake-and-execution.md)，执行/监督部分见 [SPEC-0002](SPEC-0002-worker-jobs-and-supervision.md)。

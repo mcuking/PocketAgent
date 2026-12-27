@@ -10,7 +10,7 @@ related: [ADR-0007, IDEA-0003, VER-0003]
 
 # SPEC-0004：主动管家、外部信息源与推送
 
-本文是主动执行能力的现行行为契约：定时/周期提醒与文件监听如何触发；早间简报、晚间复盘与长期目标心跳如何生成；免打扰与冷却如何约束打扰；外部 ICS/RSS 如何有界拉取；Bark/飞书/企微/Telegram 如何外推；主动设置如何校验、脱敏、落盘与回滚。它描述源码当前已实现的行为，**不证明**真实公网订阅源、真实第三方收件端或真实代理环境的送达与安全。取舍理由见 [ADR-0007](../decisions/ADR-0007-bounded-outbound-integrations-with-preflight-only-safety.md)，真实环境验证缺口见 [IDEA-0003](../issues/ideas/IDEA-0003-real-third-party-delivery-and-outbound-safety.md)，历史验收数字与未验收边界见 [VER-0003](../issues/verifications/VER-0003-historical-phase-acceptance-and-gaps.md)。
+本文规定主动执行能力的现行行为契约：定时/周期提醒与文件监听触发、早间简报/晚间复盘/长期目标心跳、免打扰与冷却、外部 ICS/RSS 有界拉取、Bark/飞书/企微/Telegram 外推，以及主动设置的校验、脱敏、落盘与回滚。`current` 表示约定有效，不证明真实公网订阅源、真实第三方收件端或真实代理环境已通过验收；发现实现偏离约定应修复或明确变更要求，同域演进原地更新本规格。取舍理由见 [ADR-0007](../decisions/ADR-0007-bounded-outbound-integrations-with-preflight-only-safety.md)，真实环境验证缺口见 [IDEA-0003](../issues/ideas/IDEA-0003-real-third-party-delivery-and-outbound-safety.md)，历史验收与未覆盖见 [VER-0003](../issues/verifications/VER-0003-historical-phase-acceptance-and-gaps.md)。
 
 ## 范围与目标用户结果
 

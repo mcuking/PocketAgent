@@ -10,7 +10,7 @@ related: [ADR-0005, IDEA-0001, IDEA-0003, VER-0003]
 
 # SPEC-0003：上下文压缩、个人记忆、模型路由与持久化
 
-本文是会话连续性、个人记忆、模型路由与运行期持久化相关能力的现行行为契约：上下文如何在不静默丢早先约定的前提下控制体积；个人记忆如何按作用域与三层组织、检索与演化；模型如何按职责路由、容灾与记账；任务、会话与可选状态后端如何持久化。它描述源码当前已实现的行为，不是对真实模型/embedding 供应商质量、跨设备同步或生产高可用的承诺。系统全局地图见[架构蓝图](../architecture/overview.md)，状态后端的取舍见 [ADR-0005](../decisions/ADR-0005-local-first-state-backends-without-distributed-locks.md)，历史阶段验收与未验收边界见 [VER-0003](../issues/verifications/VER-0003-historical-phase-acceptance-and-gaps.md)。
+本文规定会话连续性、个人记忆、模型路由与运行期持久化的现行行为契约：上下文体积控制、三层个人记忆与演化链、按职责模型路由与容灾、任务/会话原子快照与可选状态后端。`current` 表示约定有效，不表示全部外部环境已验收；源码与实际运行用来检验实现是否满足约定，发现差距应修复代码或明确变更要求，不按缺陷现状降低契约；同域演进原地更新本规格。系统全局地图见[架构蓝图](../architecture/overview.md)，状态后端取舍见 [ADR-0005](../decisions/ADR-0005-local-first-state-backends-without-distributed-locks.md)，历史阶段验收与未验收边界见 [VER-0003](../issues/verifications/VER-0003-historical-phase-acceptance-and-gaps.md)。
 
 ## 范围与目标用户结果
 

@@ -4,13 +4,13 @@ type: spec
 title: 多端接入、双轨同步与工具权限
 status: current
 date: 2026-12-27
-summary: HTTP/SSE 与 /sync 双轨、远程审批、Web 与双端能力、工具权限沙箱、知识库/MCP/文档读取及分享上传。
-related: [ADR-0003, IDEA-0004, VER-0003]
+summary: 多端接入、双轨同步与工具权限的现行契约，覆盖 SYNC-01～02、PERM-01～03 稳定条款、远程审批、文档/知识库/MCP 及实现与证据边界。
+related: [ADR-0003, IDEA-0004, VER-0002, VER-0003, VER-0005]
 ---
 
 # SPEC-0005：多端接入、双轨同步与工具权限
 
-本文是 PocketAgent 当前**多端接入、双轨同步、远程审批、工具权限与知识/文档/网络/MCP 能力**的行为契约。它描述仓库中已经实现并可被源码与离线测试核对的行为；源码、可运行测试和实际观测是判断实现是否满足本文的可执行证据。系统模块地图见[架构蓝图](../architecture/overview.md)，准入/串行/审批失败语义相关决定见 [ADR-0003](../decisions/ADR-0003-programmatic-guardrails-for-intake-and-execution.md)，状态后端与部署连接边界见 [SPEC-0006](SPEC-0006-tunnel-docker-and-cloud-node.md)。迁移前 `docs/IMPLEMENTATION.md` 第七、八章与附录 D/E、`docs/ROADMAP.md` P0/P6/P10/P12–P18/P22 及 `docs/ALIGNMENT.md` 的对应内容已并入本文；历史验收数字只属于[历史阶段验收记录](../issues/verifications/VER-0003-historical-phase-acceptance-and-gaps.md)，不是本轮执行结果。客户端与真机尚未验收的边界见 [IDEA-0004](../issues/ideas/IDEA-0004-android-real-device-and-p22-remaining-branches.md)。
+本文规定 PocketAgent **多端接入、双轨同步、远程审批、工具权限与知识/文档/网络/MCP 能力**的现行行为契约。`current` 表示约定有效，不表示所有条款均已无差距或完成真机/浏览器端到端验收；源码与实际运行用来判断实现是否满足本文，发现差距（如第 5 节指出的分享错误回调接线缺口）应修复或明确变更要求，不能按缺陷现状降低要求。同域演进原地更新本规格并保留稳定条款 ID。系统模块地图见[架构蓝图](../architecture/overview.md)，准入与串行决定见 [ADR-0003](../decisions/ADR-0003-programmatic-guardrails-for-intake-and-execution.md)，部署与节点边界见 [SPEC-0006](SPEC-0006-tunnel-docker-and-cloud-node.md)，客户端与真机未验收边界见 [IDEA-0004](../issues/ideas/IDEA-0004-android-real-device-and-p22-remaining-branches.md)。
 
 ## 范围与目标用户结果
 
@@ -135,7 +135,23 @@ related: [ADR-0003, IDEA-0004, VER-0003]
 - **数据与提示注入边界。** `web_fetch`/MCP/文档内容/技能正文都是不可信输入，可能携带指令；程序护栏不因提示词内容而放宽权限、沙箱或外发限制。`output-safety.ts` 等输出过滤只覆盖已实现模式，不能宣称消除所有提示注入或数据外泄。
 - **未提供的能力。** 当前没有 WebSocket、没有跨重启的审批票据、没有事件日志回放、没有多实例共享的会话/审批/通知总线；`GET /notifications` 与 `/events` 是单进程内存态。`/retry` 把本进程 `runOptions` 传给新任务；`serve` 正常启动时 `Router` 的 `agentDefaults` 仍会在任务执行时合并，因此重跑任务具备工具与权限。若嵌入方构造 `Router` 时既未提供 `agentDefaults` 又未传 `runOptions`，重跑任务不会凭空获得工具/权限。客户端离线时的待发队列、写冲突合并、真机推送可靠投递均未实现。
 
-## 验收与未覆盖
+## 实现、验收映射与差距
+
+<a id="guardrail-contract"></a>
+
+### 双轨同步与权限护栏：稳定条款与回归映射
+
+以下条款 ID 在本规格内保持稳定；提交说明与评审可引用 `SPEC-0005/SYNC-02` 或 `SPEC-0005/PERM-03`。定向复核见 [VER-0005](../issues/verifications/VER-0005-spec-workflow-and-clause-evidence.md)，全量迁移基线见 [VER-0002](../issues/verifications/VER-0002-spec-model-migration-and-regression.md)。
+
+| 条款 ID | 条件与可观察结果（有效契约） | 实现入口 | 测试定位与实现 / 验证差距 |
+| --- | --- | --- | --- |
+| **SYNC-01** | 配置 `POCKETAGENT_TOKEN` 后，除静态外壳与 `GET /health` 外，普通 HTTP/SSE 接口必须校验 Bearer 头或 `?token=`，未授权返回 401 且不产生业务副作用；`/health` 只表征 Node HTTP 存活。 | [`src/server.ts`](../../src/server.ts) 的 `startServer` 鉴权分支与 `/health` | [`test/server.test.ts`](../../test/server.test.ts)：`设了口令后缺 Authorization 一律 401`、`/health 不受口令限制，便于探活`；[`test/server-p20.test.ts`](../../test/server-p20.test.ts)。**验证边界**：回环 HTTP 验证；节点通道 `/nodes*` 禁止 `?token=`，另见 [SPEC-0006](SPEC-0006-tunnel-docker-and-cloud-node.md)。 |
+| **SYNC-02** | 流式增量（内容与 `reasoning`）、会话变更、任务状态与待批票据必须同时由 `GET /events`（SSE）实时推送并可由 `GET /sync?thread=` 快照拉齐，回复收尾后 `busy` 归零且不同会话互不串台。 | [`src/server.ts`](../../src/server.ts) 的 `/events`、`/sync`；[`src/router.ts`](../../src/router.ts) 的流式/活动广播；[`apps/web/src/legacy/controller.js`](../../apps/web/src/legacy/controller.js) | [`test/server.test.ts`](../../test/server.test.ts)：`/events 用 SSE 推送任务状态变化`；[`test/client-p12.test.ts`](../../test/client-p12.test.ts)：`直接对话回复结束后 /sync 的 busy 立即归零，绝不残留正在思考 loading`、`P13：双端实时增量流式吐字与 reasoning 深度思考过程流转、归零及落盘`、`两个不同会话同时积压消息时按会话分组处理，回复互不串台`。**验证差距**：进程内 HTTP/SSE 实测，未覆盖真实公网隧道缓冲、弱网切换与真实浏览器渲染。 |
+| **PERM-01** | 文件读写/列目录、工作目录与挂载知识库必须解析 `..`、绝对路径与 `realpath`，越出工作区或挂载根目录（含符号链接逃逸）及 `readonly` 挂载写入一律拒绝。 | [`src/config.ts`](../../src/config.ts) 的 `resolveInsideWorkspace`；[`src/tools.ts`](../../src/tools.ts)；[`src/vaults.ts`](../../src/vaults.ts) 的 `VaultManager` | [`test/agent.test.ts`](../../test/agent.test.ts)（路径沙箱与符号链接逃逸用例）；[`test/life-work-p10.test.ts`](../../test/life-work-p10.test.ts)：`VaultManager 只读保护、路径越界拦截，以及 SkillRegistry 加载与 SSRF 防护`；[`test/node-bridge-p21.test.ts`](../../test/node-bridge-p21.test.ts)。**边界**：应用层路径护栏（存在检查到执行的竞态窗口），不是 OS 级进程沙箱。 |
+| **PERM-02** | `PermissionManager.check()` 对 `run_shell` 的高危命令黑名单（`screenCommand`）先于 `allow` 与审批拦截；Worker 与 Router 自身工具调用走同一权限闸门，每次判定追加 `audit.jsonl`。 | [`src/permissions.ts`](../../src/permissions.ts) 的 `PermissionManager`、`screenCommand`；[`src/router-session.ts`](../../src/router-session.ts) 的 `runLocalTool` | [`test/agent.test.ts`](../../test/agent.test.ts)（权限三态、无审批通道拒绝、高危命令拦截用例）。**边界**：黑名单基于命令文本规则，不能替代受限容器；审计写入失败静默忽略。 |
+| **PERM-03** | `ask` 级工具在无审批通道、用户拒绝、超时或服务关闭时一律按失败关闭（`deny`）处理；接入 `ApprovalBroker` 时挂起原调用并经 SSE/`/sync` 暴露票据，`POST /approvals/:id` 兑现后继续执行。 | [`src/permissions.ts`](../../src/permissions.ts)；[`src/approvals.ts`](../../src/approvals.ts) 的 `ApprovalBroker`；[`src/server.ts`](../../src/server.ts) 的 `/approvals*` | [`test/client-p12.test.ts`](../../test/client-p12.test.ts)：`Worker 触发 ask 级写文件工具时挂起等待，远端客户端 POST /approvals/:id 放行后继续执行完毕`；[`test/agent.test.ts`](../../test/agent.test.ts)（无审批回调默认拒绝）。**验证差距**：`ApprovalBroker` 的 5 分钟自动过期与 `closeAll()` 释放路径当前依据源码审阅，尚无专门单测断言；真机跨网点击审批未在本轮重跑。 |
+
+### 模块回归锚点一览
 
 | 证据锚点 | 覆盖范围与能说明什么 | 不能说明什么 |
 | --- | --- | --- |
