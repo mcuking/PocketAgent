@@ -40,6 +40,8 @@ import {
 } from "./index.js";
 import { startServer } from "./server.js";
 import { dispatchScheduledReminder } from "./proactive-reminders.js";
+import { DurableEventInbox } from "./event-inbox.js";
+import { DurableOutbox } from "./outbox.js";
 
 function parsePort(argv: string[]): number {
   const flag = argv.find((a) => a.startsWith("--port="));
@@ -108,16 +110,22 @@ export async function runServe(argv: string[]): Promise<void> {
   const mergedPerms = { ...mcpHub.defaultPermissions(), ...config.permissions };
   const permissions = new PermissionManager(
     mergedPerms,
-    strictHeadless ? async () => "deny" as const : (req) => approvals.request(req),
+    strictHeadless
+      ? async () => "deny" as const
+      : (req, ctx) => approvals.request(req, ctx),
   );
   const scheduler = new Scheduler({ storePath: path.join(stateDir, "schedules.json") });
   let serverHandleRef: import("./server.js").ServerHandle | null = null;
+  // 持久 Outbox：主动外推先入队并记录每通道结果，瞬时失败由 dispatcher 退避重试、重启续发
+  const outbox = new DurableOutbox(path.join(stateDir, "outbox.json"));
+  if (outbox.loadWarning) line(`⚠ 外推发件箱：${outbox.loadWarning}`);
   const butler = new ProactiveButler({
     todoStore,
     memoryStore,
     scheduler,
     llm: modelHub.isMock ? undefined : modelHub.forRole("fast"),
     config: config.proactive,
+    outbox,
     onNotify: (n) => {
       line(`🌅 [管家] ${n.title}\n${n.body}`);
       serverHandleRef?.broadcastProactive(n);
@@ -147,6 +155,8 @@ export async function runServe(argv: string[]): Promise<void> {
   const nodeBridge = new NodeBridgeHub();
   registerRemoteNodeTools(toolRegistry, nodeBridge);
 
+  const eventInbox = new DurableEventInbox(path.join(stateDir, "router-inbox.json"));
+  if (eventInbox.loadWarning) line(`⚠ 事件收件箱：${eventInbox.loadWarning}`);
   const router = new Router({
     llm,
     modelHub,
@@ -167,6 +177,7 @@ export async function runServe(argv: string[]): Promise<void> {
     mode: config.router,
     onReply: (text) => line(`router › ${text}`),
     onRouterError: (err) => line(`router 出错：${err.message}`),
+    eventInbox,
     agentDefaults: {
       registry: toolRegistry,
       permissions,
@@ -179,7 +190,13 @@ export async function runServe(argv: string[]): Promise<void> {
     // P23：统一分派器先过 AttentionGate，再触发内部提醒并等待外推；不阻塞其它定时器。
     void dispatchScheduledReminder(
       butler,
-      { id: rm.id, text: rm.text, routine: Boolean(rm.rule), title: reminderTitle },
+      {
+        id: rm.id,
+        text: rm.text,
+        routine: Boolean(rm.rule),
+        title: reminderTitle,
+        dedupeKey: `sched:${rm.id}:${rm.at}`,
+      },
       (now) => {
         line(`⏰ [${rm.threadId}] 定时触发：${rm.text}`);
         serverHandleRef?.broadcastProactive({
@@ -226,6 +243,11 @@ export async function runServe(argv: string[]): Promise<void> {
     },
   });
   serverHandleRef = server;
+  // 服务（含 /events SSE 订阅）起来后再重放上次没处理完的事件，回复才能实时广播出去
+  const restoredEvents = router.resumePendingEvents();
+  if (restoredEvents > 0) {
+    line(`♻️ 恢复了 ${restoredEvents} 条上次未处理的事件`);
+  }
 
   line(`PocketAgent 服务已启动：${server.url}`);
   line(`Web / 桌面伴侣页：${server.url}${token ? `/?token=${token}` : "/"}`);

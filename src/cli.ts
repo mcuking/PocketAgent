@@ -48,6 +48,7 @@ import {
   loadConfig,
   historyPath,
   ensureStateDir,
+  stateDir,
   type CompactInfo,
   type Decision,
   type PermissionRequest,
@@ -55,6 +56,8 @@ import {
   type ToolEvent,
 } from "./index.js";
 import { dispatchScheduledReminder } from "./proactive-reminders.js";
+import { DurableEventInbox } from "./event-inbox.js";
+import { DurableOutbox } from "./outbox.js";
 
 const useColor = process.stdout.isTTY === true;
 const wrap = (code: string) => (s: string) => (useColor ? `\x1b[${code}m${s}\x1b[0m` : s);
@@ -135,12 +138,14 @@ async function main() {
     storePath: path.join(ensureStateDir(), "schedules.json"),
   });
   let butlerNotice: ((title: string, body: string) => void) | null = null;
+  const outbox = new DurableOutbox(path.join(ensureStateDir(), "outbox.json"));
   const butler = new ProactiveButler({
     todoStore,
     memoryStore,
     scheduler,
     llm: modelHub.isMock ? undefined : modelHub.forRole("fast"),
     config: config.proactive,
+    outbox,
     onNotify: (n) => butlerNotice?.(n.title, n.body),
   });
   butler.start();
@@ -181,6 +186,7 @@ async function main() {
   /** 「思考中…」是否还占着当前行 */
   let thinkingShown = false;
 
+  const eventInbox = new DurableEventInbox(path.join(stateDir(), "router-inbox.json"));
   const router = new Router({
     llm,
     modelHub,
@@ -198,6 +204,7 @@ async function main() {
     tasks: taskStore,
     plannerMode: config.planner,
     mode: config.router,
+    eventInbox,
     onCompact: (threadId, info) => compactNotice?.(threadId, info),
     onReply: (text) => {
       flushThinking();
@@ -323,7 +330,13 @@ async function main() {
     // P23：与 serve 共用分派器；终端展示与对话任务保持原有行为，外推在后台等待完成。
     void dispatchScheduledReminder(
       butler,
-      { id: rm.id, text: rm.text, routine: Boolean(rm.rule), title: reminderTitle },
+      {
+        id: rm.id,
+        text: rm.text,
+        routine: Boolean(rm.rule),
+        title: reminderTitle,
+        dedupeKey: `sched:${rm.id}:${rm.at}`,
+      },
       () => {
         printLine(C.yellow(`⏰ [${rm.threadId}] ${tag}：${rm.text}`));
         router.post(
@@ -557,6 +570,19 @@ async function main() {
       out(C.dim(`   ${i + 1}. [${dt}] ${m.text}${m.recurring ? "（已顺延下一次）" : ""}`) + "\n");
     });
     out("\n");
+  }
+  if (eventInbox.loadWarning) {
+    out(C.yellow(`⚠ 事件收件箱：${eventInbox.loadWarning}`) + "\n");
+  }
+  if (outbox.loadWarning) {
+    out(C.yellow(`⚠ 外推发件箱：${outbox.loadWarning}`) + "\n");
+  }
+
+  // 上次进程没处理完的事件：初始化（工具、回调、提示符）就绪后再重放，异步走 drain，
+  // 不阻塞 REPL；program 形态不创建常驻会话，直接返回 0。
+  const restoredEvents = router.resumePendingEvents();
+  if (restoredEvents > 0) {
+    out(C.cyan(`♻️ 恢复了 ${restoredEvents} 条上次未处理的事件`) + "\n");
   }
 
   rl.on("line", async (line) => {
