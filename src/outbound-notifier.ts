@@ -7,6 +7,7 @@
  * - Webhook URL 含密钥，仅允许存放在 ~/.pocketagent/config.json，绝不入仓
  */
 
+import { createHash } from "node:crypto";
 import {
   encodeMarkdownDestination,
   neutralizeInlineMarkdown,
@@ -32,6 +33,11 @@ export interface OutboundPayload {
   body: string;
   urgency?: "normal" | "high" | "critical";
   url?: string;
+  /**
+   * 可选：Outbox 去重键（如 `briefing:morning:2026-12-29`）。
+   * 仅当 ProactiveButler 注入 DurableOutbox 时生效；未注入时被忽略，现有即时发送行为不变。
+   */
+  dedupeKey?: string;
 }
 
 export interface OutboundResult {
@@ -194,10 +200,41 @@ function finish(channel: OutboundChannel, status: number, httpOk: boolean, text:
 }
 
 function shouldDeliver(channel: OutboundChannel, payload: OutboundPayload): boolean {
+  return isChannelEligible(channel, payload);
+}
+
+/**
+ * 通道标识：`sha256(kind + "\n" + webhook)` 前 16 位 hex。
+ * 不可逆、与 webhook 一一对应（同一端点稳定），用于 Outbox 记录已送达/永久失败通道，
+ * 可安全落盘而不泄露任何 webhook/secret 片段。
+ */
+export function channelKey(channel: Pick<OutboundChannel, "kind" | "webhook">): string {
+  return createHash("sha256")
+    .update(`${channel.kind}\n${channel.webhook.trim()}`)
+    .digest("hex")
+    .slice(0, 16);
+}
+
+/** 通道是否满足 payload 的 urgency 阈值（minUrgency 缺省视为 normal 全推） */
+export function isChannelEligible(
+  channel: Pick<OutboundChannel, "minUrgency">,
+  payload: Pick<OutboundPayload, "urgency">,
+): boolean {
   if (!channel.minUrgency) return true;
-  const need = URGENCY_RANK[channel.minUrgency];
-  const got = URGENCY_RANK[payload.urgency ?? "normal"];
-  return got >= need;
+  return URGENCY_RANK[payload.urgency ?? "normal"] >= URGENCY_RANK[channel.minUrgency];
+}
+
+/**
+ * 失败分类（供 Outbox 决定重试/放弃）：
+ * - 无 HTTP 状态（网络错误/超时/中止）→ 可重试；
+ * - HTTP 408 / 429 / 5xx → 可重试；
+ * - 其它状态（其它 4xx、3xx、以及 HTTP 200 但业务字段失败）→ 永久失败，不重试。
+ */
+export function isRetryableFailure(result: Pick<OutboundResult, "ok" | "status">): boolean {
+  if (result.ok) return false;
+  if (result.status === undefined) return true;
+  if (result.status === 408 || result.status === 429) return true;
+  return result.status >= 500 && result.status <= 599;
 }
 
 async function pushBark(channel: OutboundChannel, payload: OutboundPayload): Promise<OutboundResult> {
@@ -297,9 +334,17 @@ export class OutboundNotifier {
     this.channels = channels.filter((c) => c && c.webhook);
   }
 
-  /** 并发推送所有符合 urgency 阈值的通道；单通道失败静默收集 */
-  async send(payload: OutboundPayload): Promise<OutboundResult[]> {
-    const eligible = this.channels.filter((c) => shouldDeliver(c, payload));
+  /** 当前满足 payload urgency 阈值的通道（副本）；Outbox 重试与入队时用于计算目标集合 */
+  channelsFor(payload: OutboundPayload): OutboundChannel[] {
+    return this.channels.filter((c) => shouldDeliver(c, payload));
+  }
+
+  /**
+   * 只向指定通道子集并发推送（仍按 urgency 阈值过滤）；单通道失败静默收集。
+   * 供 Outbox 重试只触达未成功通道，避免向已送达通道重复发送。
+   */
+  async sendTo(payload: OutboundPayload, channels: OutboundChannel[]): Promise<OutboundResult[]> {
+    const eligible = channels.filter((c) => c && c.webhook && shouldDeliver(c, payload));
     if (eligible.length === 0) return [];
     return Promise.all(
       eligible.map(async (channel) => {
@@ -317,6 +362,11 @@ export class OutboundNotifier {
         }
       }),
     );
+  }
+
+  /** 并发推送所有符合 urgency 阈值的通道；单通道失败静默收集（行为与返回形状保持不变） */
+  async send(payload: OutboundPayload, opts?: { channels?: OutboundChannel[] }): Promise<OutboundResult[]> {
+    return this.sendTo(payload, opts?.channels ?? this.channels);
   }
 
   /** 测试单个通道连通性 */

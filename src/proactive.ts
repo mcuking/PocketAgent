@@ -12,6 +12,7 @@
  *     - 同一事件源在冷却窗口内不重复刷屏。
  */
 
+import { createHash } from "node:crypto";
 import type { LLM } from "./llm.js";
 import type { PersonalMemoryStore } from "./memory-store.js";
 import type { Scheduler } from "./scheduler.js";
@@ -23,10 +24,13 @@ import {
 } from "./feed-sources.js";
 import {
   OutboundNotifier,
+  channelKey,
+  isRetryableFailure,
   type OutboundChannel,
   type OutboundPayload,
   type OutboundResult,
 } from "./outbound-notifier.js";
+import type { DurableOutbox, OutboxEntry } from "./outbox.js";
 import {
   encodeMarkdownDestination,
   neutralizeInlineMarkdown,
@@ -187,12 +191,30 @@ export interface ProactiveButlerDeps {
   llm?: LLM;
   config?: ProactiveConfig;
   onNotify?: (notice: ProactiveNotification) => void;
+  /**
+   * 可选：持久 Outbox。提供后 dispatchExternal 走「入队 + 通道级重试」，失败保留
+   * pending 由 start() 的 dispatcher 定时器 / dispatchOutbox() 补发；未提供时保持现有
+   * 即时发送行为完全不变（由 ProactiveButler 自己管理，不负责创建文件）。
+   */
+  outbox?: DurableOutbox;
 }
 
 const WEEKDAY_CN = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
 
 const OUTBOUND_KINDS: OutboundChannel["kind"][] = ["bark", "feishu", "wecom", "telegram"];
 const OUTBOUND_URGENCY = new Set(["normal", "high", "critical"]);
+
+/** start() 中 Outbox 重试 dispatcher 的轮询间隔（unref，不阻塞进程退出） */
+export const OUTBOX_DISPATCH_INTERVAL_MS = 15_000;
+
+/** 未显式提供 dedupeKey 时的兜底键：同一天内相同内容（title/body/url）只投递一次 */
+function fallbackOutboxDedupeKey(payload: OutboundPayload, now: Date): string {
+  const digest = createHash("sha256")
+    .update(`${payload.title}\n${payload.body}\n${payload.url ?? ""}`)
+    .digest("hex")
+    .slice(0, 16);
+  return `manual:${digest}:${localDateKey(now)}`;
+}
 
 function isHttpUrl(value: unknown): value is string {
   if (typeof value !== "string") return false;
@@ -252,14 +274,18 @@ export class ProactiveButler {
   readonly gate: AttentionGate;
   private readonly deps: ProactiveButlerDeps;
   private readonly outbound: OutboundNotifier;
+  private readonly outbox?: DurableOutbox;
   private feedSources: FeedSourceConfig[];
   private outboundChannels: OutboundChannel[];
   private readonly pendingExternal = new Set<Promise<unknown>>();
+  /** 进行中的 Outbox 条目 id：避免 dispatchExternal 与 dispatchOutbox 对同一条目并发重发 */
+  private readonly inFlightOutbox = new Set<string>();
   private tickRunning = false;
   private morningTime: string | false;
   private eveningTime: string | false;
   private enabled: boolean;
   private timer: ReturnType<typeof setInterval> | null = null;
+  private outboxTimer: ReturnType<typeof setInterval> | null = null;
   private lastMorningDay = "";
   private lastEveningDay = "";
 
@@ -274,6 +300,7 @@ export class ProactiveButler {
     this.feedSources = normalizeFeedSources(cfg.feedSources);
     this.outboundChannels = normalizeOutboundChannels(cfg.outboundChannels);
     this.outbound = new OutboundNotifier(this.outboundChannels);
+    this.outbox = deps.outbox;
     this.gate = new AttentionGate({
       quietHours: cfg.quietHours,
       cooldownMs: cfg.cooldownMs,
@@ -318,6 +345,11 @@ export class ProactiveButler {
    * P23：外部推送的统一出口（不负责生成内容，也不绕过免打扰）。
    * 夜间免打扰对所有级别一视同仁地严格静默（包括 critical）：不入队、不调用
    * 通知器、不留下 pending；critical 仅保留穿透内部 AttentionGate 的能力。
+   *
+   * 注入 DurableOutbox 后：先按 dedupeKey 幂等入队（kind="proactive"），新条目立即尝试
+   * 一次通道投递并把结果交回 outbox（部分成功/可重试失败保留 pending 等 dispatcher 补发，
+   * 永久失败直接 dead）；已 delivered/dead 的同键条目不再重发，pending 在退避窗口外才重试。
+   * 未注入 outbox 时保持原有即时发送语义（dedupeKey 被忽略，返回形状不变）。
    */
   async dispatchExternal(
     payload: OutboundPayload,
@@ -325,11 +357,58 @@ export class ProactiveButler {
   ): Promise<OutboundResult[]> {
     const urgency = payload.urgency ?? "normal";
     if (isInQuietHours(now, this.gate.getQuietHours())) return [];
+    const normalized: OutboundPayload = { ...payload, urgency };
+    if (!this.outbox) {
+      try {
+        return await this.outbound.send(normalized);
+      } catch {
+        return [];
+      }
+    }
     try {
-      return await this.outbound.send({ ...payload, urgency });
+      return await this.dispatchWithOutbox(normalized, now);
     } catch {
       return [];
     }
+  }
+
+  /**
+   * 推进 Outbox 中到期的 pending 条目（供 start() 的周期 dispatcher 与测试调用）。
+   * 免打扰时段直接返回 []：不 prune、不消费、不重试，pending 原样保留；
+   * 逐条顺序发送并跳过进行中的条目，单条异常不影响其它条目；返回本轮实际发出的结果汇总。
+   */
+  async dispatchOutbox(now = new Date()): Promise<OutboundResult[]> {
+    const outbox = this.outbox;
+    if (!outbox) return [];
+    if (isInQuietHours(now, this.gate.getQuietHours())) return [];
+    const nowMs = now.getTime();
+    try {
+      outbox.prune(nowMs);
+    } catch {
+      // 清理失败不阻断到期重试
+    }
+    let due: OutboxEntry[];
+    try {
+      due = outbox.due(nowMs);
+    } catch {
+      return [];
+    }
+    const results: OutboundResult[] = [];
+    for (const candidate of due) {
+      if (this.inFlightOutbox.has(candidate.id)) continue;
+      // 重新读取最新状态：等待前一条发送期间，该条目可能已被并发的 dispatchExternal 送达/终结
+      const fresh = outbox.get(candidate.id);
+      if (!fresh || fresh.status !== "pending" || fresh.nextAttemptAt > nowMs) continue;
+      this.inFlightOutbox.add(fresh.id);
+      try {
+        results.push(...(await this.attemptOutboxEntry(fresh, now)));
+      } catch {
+        // 单条异常隔离，保留 pending 交给后续轮次
+      } finally {
+        this.inFlightOutbox.delete(fresh.id);
+      }
+    }
+    return results;
   }
 
   /** 等待后台外推（目标心跳为同步 API 保留，测试可 await 本方法观察投递完成） */
@@ -345,19 +424,168 @@ export class ProactiveButler {
     void p.finally(() => this.pendingExternal.delete(p));
   }
 
-  /** 启动每分钟一次的轻量节律巡检（`unref` 不阻塞进程退出） */
+  /** 入队（幂等）+ 立即尝试一次；重复 delivered/dead 不重发，重复 pending 仅在到期时重试 */
+  private async dispatchWithOutbox(payload: OutboundPayload, now: Date): Promise<OutboundResult[]> {
+    const outbox = this.outbox;
+    if (!outbox) return [];
+    const nowMs = now.getTime();
+    const dedupeKey = payload.dedupeKey?.trim() || fallbackOutboxDedupeKey(payload, now);
+    const targetKeys = this.outbound.channelsFor(payload).map((channel) => channelKey(channel));
+    // 当前没有满足 urgency 阈值的通道：与旧 send 返回 [] 一致，不制造无目标的 pending
+    if (targetKeys.length === 0) return [];
+    let enqueued: { entry: OutboxEntry; duplicate: boolean };
+    try {
+      enqueued = outbox.enqueue({
+        dedupeKey,
+        kind: "proactive",
+        title: payload.title,
+        body: payload.body,
+        urgency: payload.urgency ?? "normal",
+        ...(payload.url ? { url: payload.url } : {}),
+        targetChannels: targetKeys,
+        createdAt: nowMs,
+      });
+    } catch {
+      // Outbox 异常时回退到现有即时发送，避免因队列故障丢通知
+      try {
+        return await this.outbound.send(payload);
+      } catch {
+        return [];
+      }
+    }
+    const { entry, duplicate } = enqueued;
+    if (duplicate) {
+      if (entry.status === "delivered" || entry.status === "dead") return [];
+      // pending 且仍在退避窗口内：不绕过退避，等 dispatcher 或到期后的调用推进
+      if (entry.nextAttemptAt > nowMs) return [];
+    }
+    if (this.inFlightOutbox.has(entry.id)) return [];
+    this.inFlightOutbox.add(entry.id);
+    try {
+      return await this.attemptOutboxEntry(entry, now);
+    } finally {
+      this.inFlightOutbox.delete(entry.id);
+    }
+  }
+
+  /**
+   * 对单条 Outbox 条目执行一次通道投递：只发给「当前满足阈值且未送达、未永久失败」的通道，
+   * 把每通道结果分类后交回 outbox 推进状态机。不抛错（异常降级为可重试失败/保留 pending）。
+   */
+  private async attemptOutboxEntry(entry: OutboxEntry, now: Date): Promise<OutboundResult[]> {
+    const outbox = this.outbox;
+    if (!outbox) return [];
+    const nowMs = now.getTime();
+    const payload: OutboundPayload = {
+      title: entry.title,
+      body: entry.body,
+      urgency: entry.urgency,
+      ...(entry.url ? { url: entry.url } : {}),
+      dedupeKey: entry.dedupeKey,
+    };
+    // 按当前配置重新计算目标通道；配置变化时与 deliveredChannels/permanentFailures 合并判定
+    const eligible = this.outbound.channelsFor(payload);
+    const targetKeys = eligible.map((channel) => channelKey(channel));
+    const delivered = new Set(entry.deliveredChannels);
+    const permanent = new Set(entry.permanentFailures ?? []);
+    const sendable = eligible.filter((channel) => {
+      const key = channelKey(channel);
+      return !delivered.has(key) && !permanent.has(key);
+    });
+    if (sendable.length === 0) {
+      // 没有可发送通道：若当前全部目标此前都已送达则结算为 delivered（如某通道被移出配置）；
+      // 若当前无可用通道（全被移除/阈值不匹配）则保留 pending，等 TTL 过期由 prune 清理。
+      if (targetKeys.length > 0 && targetKeys.every((key) => delivered.has(key))) {
+        try {
+          outbox.markAttempt(entry.id, {
+            targetChannels: targetKeys,
+            deliveredChannels: [...delivered],
+            at: nowMs,
+          });
+        } catch {
+          // 状态落盘失败时保持 pending，交给 dispatcher 下次推进
+        }
+      }
+      return [];
+    }
+    let results: OutboundResult[];
+    try {
+      results = await this.outbound.sendTo(payload, sendable);
+    } catch {
+      // sendTo 正常不会整体抛错；兜底按可重试失败处理（无 status）
+      results = sendable.map((channel) => ({ channel, ok: false, error: "发送异常" }));
+    }
+    const deliveredKeys = new Set<string>(delivered);
+    const retryable = new Set<string>();
+    const permanentNow = new Set<string>();
+    const errors: string[] = [];
+    const seen = new Set<string>();
+    for (const result of results) {
+      const key = channelKey(result.channel);
+      seen.add(key);
+      if (result.ok) {
+        deliveredKeys.add(key);
+        retryable.delete(key);
+        permanentNow.delete(key);
+        continue;
+      }
+      if (deliveredKeys.has(key)) continue;
+      if (isRetryableFailure(result)) {
+        retryable.add(key);
+        permanentNow.delete(key);
+      } else {
+        permanentNow.add(key);
+        retryable.delete(key);
+      }
+      if (result.error) errors.push(result.error);
+    }
+    // 已发送通道缺少结果时按可重试失败处理，避免静默丢失
+    for (const channel of sendable) {
+      const key = channelKey(channel);
+      if (!seen.has(key)) {
+        retryable.add(key);
+        errors.push("通道未返回结果");
+      }
+    }
+    try {
+      outbox.markAttempt(entry.id, {
+        targetChannels: targetKeys,
+        deliveredChannels: [...deliveredKeys],
+        retryableChannels: [...retryable],
+        permanentChannels: [...permanentNow],
+        ...(errors.length > 0 ? { error: errors.join("; ") } : {}),
+        at: nowMs,
+      });
+    } catch {
+      // 落盘失败：条目仍为 pending，后续 dispatcher 会重试（可能重复触达，但优过丢失）
+    }
+    return results;
+  }
+
+  /** 启动每分钟一次的轻量节律巡检，以及（配置了 outbox 时）每 15 秒的重试 dispatcher；均 `unref` */
   start(): void {
     if (this.timer) return;
     this.timer = setInterval(() => {
       void this.tick(new Date()).catch(() => {});
     }, 60_000);
     this.timer.unref?.();
+    if (this.outbox && !this.outboxTimer) {
+      this.outboxTimer = setInterval(() => {
+        void this.dispatchOutbox(new Date()).catch(() => {});
+      }, OUTBOX_DISPATCH_INTERVAL_MS);
+      this.outboxTimer.unref?.();
+    }
   }
 
   stop(): void {
-    if (!this.timer) return;
-    clearInterval(this.timer);
-    this.timer = null;
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+    if (this.outboxTimer) {
+      clearInterval(this.outboxTimer);
+      this.outboxTimer = null;
+    }
   }
 
   /** 单步节律推进（测试时可直接传入指定时刻驱动） */
@@ -401,7 +629,15 @@ export class ProactiveButler {
                   // 展示回调失败不阻断其它通道
                 }
                 try {
-                  await this.dispatchExternal({ title: notice.title, body: notice.body, urgency: "normal" }, now);
+                  await this.dispatchExternal(
+                    {
+                      title: notice.title,
+                      body: notice.body,
+                      urgency: "normal",
+                      dedupeKey: `briefing:morning:${dayKey}`,
+                    },
+                    now,
+                  );
                 } catch {
                   // 外推失败不影响已生成的早报
                 }
@@ -436,7 +672,15 @@ export class ProactiveButler {
                   // 展示回调失败不阻断其它通道
                 }
                 try {
-                  await this.dispatchExternal({ title: notice.title, body: notice.body, urgency: "normal" }, now);
+                  await this.dispatchExternal(
+                    {
+                      title: notice.title,
+                      body: notice.body,
+                      urgency: "normal",
+                      dedupeKey: `briefing:evening:${dayKey}`,
+                    },
+                    now,
+                  );
                 } catch {
                   // 外推失败不影响已生成的早报
                 }
@@ -661,7 +905,10 @@ export class ProactiveButler {
           delivered.push(notice);
           // 仅在 AttentionGate 已放行后外推；同步 API 保持返回形状，由 tick / flushOutbound 等待完成
           try {
-            this.trackExternal({ title, body: summary, urgency: "normal" }, now);
+            this.trackExternal(
+              { title, body: summary, urgency: "normal", dedupeKey: `goal:${g.id}:${nowMs}` },
+              now,
+            );
           } catch {
             // 外推排队失败不阻止本地展示与后续目标
           }

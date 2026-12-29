@@ -12,6 +12,11 @@ export interface ScheduledReminderDispatch {
   routine: boolean;
   /** 外推/展示标题（serve 可带 spec 后缀）。 */
   title?: string;
+  /**
+   * 可选：Outbox 去重键（如提醒的原始触发时刻 `rm.at`，跨重启/重复投递保持稳定）。
+   * 缺省按 `sched:<id>:<nowMs>` 生成，保证同一次到点触发只外推一次；仅注入 outbox 时生效。
+   */
+  dedupeKey?: string;
   now?: Date;
 }
 
@@ -45,7 +50,8 @@ export async function dispatchScheduledReminder(
     // 某个内部入口失败不影响其它入口与外推
   }
   try {
-    await butler.dispatchExternal({ title, body: input.text, urgency }, now);
+    const dedupeKey = input.dedupeKey?.trim() || `sched:${input.id}:${now.getTime()}`;
+    await butler.dispatchExternal({ title, body: input.text, urgency, dedupeKey }, now);
   } catch {
     // dispatchExternal 已隔离厂商失败；双重保护避免 fire-and-forget 产生 unhandled rejection
   }
