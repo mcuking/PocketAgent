@@ -2,6 +2,8 @@
 
 > 本图从基线 `b7d102c` 回溯建立，按模块、数据流和信任边界维护；它提供实现入口，不承担逐条行为契约或验证结论。各领域契约见 [SPEC-0001](../specs/SPEC-0001-intake-routing-and-session-serial-execution.md)～[SPEC-0006](../specs/SPEC-0006-tunnel-docker-and-cloud-node.md)，任务入口与记录流程统一见 [工程上下文指南](../README.md#task-navigation)。正式记录 schema 不作用于本图，但本地链接参与校验。
 
+当前实现的手绘风格总览图（五原语视角，未实现项以虚线小字标注）：[pocketagent-always-on.png](pocketagent-always-on.png) · 矢量源 [pocketagent-always-on.svg](pocketagent-always-on.svg)。
+
 ## 定位与系统边界
 
 PocketAgent 是本地优先的个人助理。它把来自聊天、主动触发和本机能力的输入交给常驻协调者，由协调者保持会话、控制上下文与预算，并把实际行动交给隔离的 Worker；Worker 通过受权限约束的工具完成任务，长任务可异步等待并回注结果，最终由协调者统一对外回复或通知。

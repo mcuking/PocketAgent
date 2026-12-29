@@ -30,6 +30,10 @@ Static checks and offline unit suites do not prove semantic truth or replace rea
 
 ## Architecture Overview
 
+![PocketAgent always-on architecture](spec/architecture/pocketagent-always-on.png)
+
+*Five-primitive view of the current implementation (Event Inbox · Timers · Memory · Permissions · Outbox): runs wake from events/timers, persist before execution, inject memory across runs, pass tool calls through one permission gate, and deliver proactive notices through a durable outbox. Dashed annotations mark deferred checkpoint resume and task-progress/instruction/reported memory as not yet implemented; boundaries are recorded in [ADR-0008](spec/decisions/ADR-0008-durable-run-inbox-and-outbox-at-least-once.md) and [spec/architecture/overview.md](spec/architecture/overview.md). Editable vector source: [SVG](spec/architecture/pocketagent-always-on.svg).*
+
 ```text
 ┌─────────────────────────────────────────────────────────────────────────┐
 │  Clients: CLI · Native macOS App (⌥Space) · Android App · HTTPS Tunnel  │
