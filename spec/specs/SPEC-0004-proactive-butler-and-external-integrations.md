@@ -3,14 +3,14 @@ id: SPEC-0004
 type: spec
 title: 主动管家、外部信息源与推送
 status: current
-date: 2026-12-27
-summary: 早晚简报、目标心跳、免打扰与冷却、ICS/RSS 有界拉取、四通道外推及设置写入与失败隔离边界。
-related: [ADR-0007, IDEA-0003, VER-0003]
+date: 2026-12-29
+summary: 早晚简报、目标心跳、免打扰与冷却、ICS/RSS 有界拉取、四通道外推、持久 Outbox 重试及设置写入与失败隔离边界。
+related: [ADR-0007, ADR-0008, IDEA-0003, VER-0003]
 ---
 
 # SPEC-0004：主动管家、外部信息源与推送
 
-本文规定主动执行能力的现行行为契约：定时/周期提醒与文件监听触发、早间简报/晚间复盘/长期目标心跳、免打扰与冷却、外部 ICS/RSS 有界拉取、Bark/飞书/企微/Telegram 外推，以及主动设置的校验、脱敏、落盘与回滚。`current` 表示约定有效，不证明真实公网订阅源、真实第三方收件端或真实代理环境已通过验收；发现实现偏离约定应修复或明确变更要求，同域演进原地更新本规格。取舍理由见 [ADR-0007](../decisions/ADR-0007-bounded-outbound-integrations-with-preflight-only-safety.md)，真实环境验证缺口见 [IDEA-0003](../issues/ideas/IDEA-0003-real-third-party-delivery-and-outbound-safety.md)，历史验收与未覆盖见 [VER-0003](../issues/verifications/VER-0003-historical-phase-acceptance-and-gaps.md)。
+本文规定主动执行能力的现行行为契约：定时/周期提醒与文件监听触发、早间简报/晚间复盘/长期目标心跳、免打扰与冷却、外部 ICS/RSS 有界拉取、Bark/飞书/企微/Telegram 外推（含可选持久 Outbox 重试），以及主动设置的校验、脱敏、落盘与回滚。`current` 表示约定有效，不证明真实公网订阅源、真实第三方收件端或真实代理环境已通过验收；发现实现偏离约定应修复或明确变更要求，同域演进原地更新本规格。取舍理由见 [ADR-0007](../decisions/ADR-0007-bounded-outbound-integrations-with-preflight-only-safety.md) 与 [ADR-0008](../decisions/ADR-0008-durable-run-inbox-and-outbox-at-least-once.md)，真实环境验证缺口见 [IDEA-0003](../issues/ideas/IDEA-0003-real-third-party-delivery-and-outbound-safety.md)，历史验收与未覆盖见 [VER-0003](../issues/verifications/VER-0003-historical-phase-acceptance-and-gaps.md)。
 
 ## 范围与目标用户结果
 
@@ -19,7 +19,7 @@ related: [ADR-0007, IDEA-0003, VER-0003]
 - 免打扰时段不打扰用户：普通通知静默入有界收件箱、次日合并；紧急通知在内部语义上可穿透；外推到第三方通道在夜间对**所有**级别严格静默。
 - 外部源慢、坏、超时或单个推送通道失败时，其余来源/通道与本地生成继续；错误与回执不泄露 webhook 凭据，不把「已尝试/已派发」说成「已送达」。
 
-非目标：不做完整 iCal Recurrence 展开与时区数据库映射；不做消息队列、重试队列或跨请求去重；不把网络预检宣传为完整 SSRF 隔离；不承诺第三方服务最终展示或设备休眠后投递。真实公网/真实收件端/真实设备验收属于 [IDEA-0003](../issues/ideas/IDEA-0003-real-third-party-delivery-and-outbound-safety.md)。
+非目标：不做完整 iCal Recurrence 展开与时区数据库映射；不做外部消息队列、多实例协调或 exactly-once；不做站内回复的 Outbox（站内仍以会话 transcript 与 SSE/`/sync` 双轨为准）；不把网络预检宣传为完整 SSRF 隔离；不承诺第三方服务最终展示或设备休眠后投递。真实公网/真实收件端/真实设备验收属于 [IDEA-0003](../issues/ideas/IDEA-0003-real-third-party-delivery-and-outbound-safety.md)。
 
 ## 可观察行为契约
 
@@ -35,7 +35,7 @@ related: [ADR-0007, IDEA-0003, VER-0003]
 - 周期提醒触发时先算下一次未来时刻并落盘，再调用回调；一次性提醒触发后从列表移除并落盘。
 - `recover(now)` 在启动时读取持久化列表：未到点的重新挂载；已错过的收集为 `MissedReminder[]` 返回给调用方补报（绝不静默吞掉），其中一次性提醒不再挂载，周期提醒推进到下一未来时刻并挂载；随后落盘。CLI/serve 启动时会提示恢复了多少条错过的提醒；`recover()` 只负责收集与重排，补报数量本身由调用方展示。
 
-**触发路径**：模型工具 `schedule_create` / `schedule_list` / `schedule_cancel`（`src/personal-tools.ts`）与 CLI `/remind <时间> <内容>`、`/reminders`、`/unremind <序号>` 共用同一 Scheduler。到点后 CLI 与 serve 都经 `dispatchScheduledReminder()`（`src/proactive-reminders.ts`）分派：一次性提醒内部级别为 `high`，周期提醒为 `normal`；先经 `AttentionGate.decide()`，被拒时返回 `quiet_hours` 或 `cooldown` 且不触发内部回调与外推；放行后执行内部回调（CLI 打印并在原会话 `router.post()` 一条 `timer` 事件；serve 广播提醒事件并同样投递事件），再调用 `dispatchExternal()` 外推；两段各自隔离异常，函数返回 `dispatched` 只表示流程走过，不代表真实送达。CLI 与 serve 的触发都带稳定 `triggerId = timer_<id>_<at>`，供下游准入/幂等使用。
+**触发路径**：模型工具 `schedule_create` / `schedule_list` / `schedule_cancel`（`src/personal-tools.ts`）与 CLI `/remind <时间> <内容>`、`/reminders`、`/unremind <序号>` 共用同一 Scheduler。到点后 CLI 与 serve 都经 `dispatchScheduledReminder()`（`src/proactive-reminders.ts`）分派：一次性提醒内部级别为 `high`，周期提醒为 `normal`；先经 `AttentionGate.decide()`，被拒时返回 `quiet_hours` 或 `cooldown` 且不触发内部回调与外推；放行后执行内部回调（CLI 打印并在原会话 `router.post()` 一条 `timer` 事件；serve 广播提醒事件并同样投递事件），再调用 `dispatchExternal()` 外推；两段各自隔离异常，函数返回 `dispatched` 只表示流程走过，不代表真实送达。CLI 与 serve 的触发都带稳定 `triggerId = timer_<id>_<at>`，供下游准入/幂等使用；注入 Outbox 时 `dispatchScheduledReminder` 另带 `dedupeKey = sched:<id>:<rm.at>`（未显式提供时退回 `sched:<id>:<nowMs>`），供外推去重，不改变 gate/冷却/返回语义。
 
 **文件监听**（`src/watcher.ts`，CLI `/watch <路径>`、`/watches`、`/unwatch <序号>`）：使用 `fs.watch`（`persistent:false`、`unref()`），不做轮询与递归；路径不存在、重复监听同一绝对路径时明确失败；按 `item.id:filename` 以默认 400ms 去抖；事件映射为 `change`（已修改）、`appear`（新建/重命名）、`gone`（已删除）；watcher 自身出错时自动取消该监听。当前 CLI 监听事件只做本地提示，不投递给 Router，也不落盘、不跨重启恢复；serve 未接入 Watcher。
 
@@ -90,10 +90,20 @@ related: [ADR-0007, IDEA-0003, VER-0003]
 `src/outbound-notifier.ts`：
 
 - **通道与协议**：`bark`（`GET <webhook>/<标题>/<正文>`，`critical` 映射 `level=critical`、`high` 映射 `level=timeSensitive`）、`feishu`（自定义机器人 `POST` JSON 文本消息）、`wecom`（群机器人 `POST` markdown 消息）、`telegram`（`POST` HTML 文本，`disable_web_page_preview:true`）。标题/正文按通道做单行化、HTML/Markdown 转义、`safeHttpUrl` 过滤与长度截断（如 Bark 标题 80/正文 400，飞书/企微/Telegram 正文 1500），不在代理对中间截断。
-- **`send(payload)`**：先按通道 `minUrgency`（缺省不限；`normal < high < critical`）过滤，再 `Promise.all` 并发推送；每通道 5 秒超时、`redirect:"manual"`、响应正文最多 256 KiB；任一通道失败只体现在自己的 `OutboundResult`，不抛出、不影响其他通道。`test(channel)` 用固定测试消息单通道发送。
+- **`send(payload)`**：先按通道 `minUrgency`（缺省不限；`normal < high < critical`）过滤，再 `Promise.all` 并发推送；每通道 5 秒超时、`redirect:"manual"`、响应正文最多 256 KiB；任一通道失败只体现在自己的 `OutboundResult`，不抛出、不影响其他通道。`send(payload, opts?)` 保持原行为；`channelsFor(payload)` 返回满足阈值的通道副本，`sendTo(payload, channels)` 只向给定子集并发发送，供 Outbox 只补发未成功通道。`test(channel)` 用固定测试消息单通道发送。
 - **业务层结果**：HTTP 2xx 不直接等于成功——Bark 检查 `code` 是否为 200；飞书检查 `code`/`StatusCode` 是否为 0；企微检查 `errcode`/`code` 是否为 0；Telegram 检查 `ok:false`；非 2xx 响应正文不原样回显（只保留结构化机器人响应中的简短说明或 `HTTP N`）。未知类型的通道在结果中报错，不影响同批其他通道。
 - **脱敏**：`redactChannel()` 把完整 webhook、`href`、`host+path+query`、`host+path`、`path+query`、非根 `pathname`、去掉尾斜杠的基址以及长度 ≥4 的查询参数值替换为 `[webhook]`/`[redacted]`，再做 200 字符截断；错误对象不回传 webhook 或查询参数。
-- **回执语义**：`OutboundResult.ok` 只表示该次 HTTP 请求符合协议成功条件；`dispatched` 或已排队、回环假服务成功均**不证明**第三方服务最终展示给用户，不提供重试、回执查询或跨进程去重。
+- **回执语义**：`OutboundResult.ok` 只表示该次 HTTP 请求符合协议成功条件；`dispatched` 或已排队、回环假服务成功均**不证明**第三方服务最终展示给用户。未注入 Outbox 时保持原有即时发送、无重试；注入 Outbox 后的重试与去重见下节，仍不提供回执查询、跨进程锁或第三方展示保证。
+
+<a id="outbox-contract"></a>
+
+**持久 Outbox 与重试 dispatcher（`OUTBOX-01`）。** [`src/outbox.ts`](../../src/outbox.ts) 的 `DurableOutbox` 是可选的主动外推持久发件队列；`ProactiveButlerDeps.outbox` 注入后生效，CLI 与 `serve` 默认在状态目录创建 `outbox.json` 并注入。未注入时 `dispatchExternal`、`flushOutbound` 与 `outbound.send` 行为完全不变，`dedupeKey` 被忽略。
+
+- **状态机与文件。** 条目记录 `id`、`dedupeKey`、`kind`、`title`、`body`、`urgency`、`createdAt`、`attempts`、`nextAttemptAt`、`status`（`pending`/`delivered`/`dead`）、`deliveredChannels`、`targetChannels`、可选 `permanentFailures`/`lastError`/`updatedAt`/`deliveredAt`。文件为 `{ version: 1, entries }`，0600、同目录临时文件 + `rename` 原子写；损坏/非法 JSON/非法结构按空队列启动并设 `loadWarning`、下次写入前备份 `.corrupt`，备份失败则不写；部分非法条目仅丢弃非法项。**绝不存储 webhook/URL/secret**；通道只用不可逆短哈希 key（`channelKey = sha256(kind + "\n" + webhook.trim())` 前 16 位）记账，`lastError` 先经 notifier 按 webhook 脱敏，再由 `sanitizeOutboxError()` 对完整 URL、Authorization/Bearer、凭据键值、查询串、长路径段与 ≥24 字符随机串二次脱敏并截断到 200 字符。
+- **入队与去重。** `dispatchExternal(payload, now)` 在免打扰检查之后：夜间对所有级别直接返回 `[]`，**不入队、不发送、不产生 pending**；有可用目标通道时按 `dedupeKey`（调用点：早报 `briefing:morning:<YYYY-MM-DD>`、晚复盘 `briefing:evening:<YYYY-MM-DD>`、目标心跳 `goal:<goalId>:<nowMs>`、提醒 `sched:<reminderId>:<rm.at>`；未传时用 `manual:<内容哈希>:<本地日期>`）幂等入队，新条目立即尝试一次；同 `dedupeKey` 已 `pending`/`delivered`/`dead` 一律返回旧条目——`delivered`/`dead` 不重发，`pending` 在退避窗口内不重试、到期后允许重试；dead 不重入，直到终态条目被 `maxEntries` 清理后该 key 才可重新入队。当前没有满足 `minUrgency` 的通道时直接返回 `[]`、不制造无目标 pending。
+- **通道级结果与重试分类。** 每次尝试按当前配置重算目标通道，跳过 `deliveredChannels` 与 `permanentFailures`；只有未成功且未永久失败的通道会被发送。`isRetryableFailure()`：无 HTTP 状态（网络/超时/中止）、HTTP 408/429/5xx 可重试；其它 4xx/3xx 与 HTTP 200 业务字段失败为永久失败。全部目标成功 → `delivered`（记 `deliveredAt`、清 `lastError`）；剩余目标全部永久失败 → `dead`；仍有可重试通道时，`attempts` 达到 `maxAttempts` 或 `at - createdAt >= ttlMs` → `dead`，否则保持 `pending` 并按 `retryDelaysMs[min(attempts-1, len-1)]` 设置 `nextAttemptAt`。永久失败通道后续不再被选中；若之后重试成功使剩余仅剩永久失败，条目为 `dead` 而不是 `delivered`。
+- **默认边界与 dispatcher。** 默认 `maxAttempts=5`（含首次）、`retryDelaysMs=[60s, 5m, 15m, 30m, 60m]`、`ttlMs=12h`（覆盖 23:00–08:00 一个免打扰夜晚，避免晚间失败的 pending 在早晨被 TTL 清掉）、`maxEntries=500`。`prune(now)` 把达到 TTL 的 pending 标 `dead` 并淘汰超量终态（最老 `createdAt` 优先；全部 pending 时保留 pending、允许暂时超限，不静默丢未送达消息）。`start()` 在注入 outbox 时额外启动 15 秒 `unref` 定时器调用 `dispatchOutbox(now)`（`stop()` 一并清理）；`dispatchOutbox` 在静默期直接返回 `[]`，不 prune、不增 `attempts`、不改 `nextAttemptAt`；否则逐条处理到期 pending，`inFlightOutbox` 防止与 `dispatchExternal` 并发重发同一 `id`，单条异常隔离。`flushOutbound()` 仍只等待 `pendingExternal`，不等待 dispatcher 轮次。
+- **至少一次与失败边界。** 入队后立即尝试一次，因此首次尝试仍保持 `await` 返回 `OutboundResult[]` 的旧形状；重试由 dispatcher 后台推进。发送成功但 `markAttempt` 落盘前进程崩溃，可能重发已成功通道或重复触达；`enqueue`/`markAttempt` 落盘失败不抛错（记录 `getPersistError()`，内存态继续），崩溃可能丢最近状态；无跨进程文件锁，同一状态目录被 `serve` 与 `cli` 同时长驻写为 last-writer-wins；通道配置变化会改变目标集合/`channelKey`，旧通道记录不再匹配。`delivered` 只表示按协议成功，不证明第三方展示；dead 后不再补发。Outbox 不保存 `lastMorningDay` 等节律标记，站内 `onNotify` 在重启窗口内仍可能重复，外推由 `dedupeKey` 在终态保留期内抑制。
 
 ### 6. 出站安全预检（`src/network-safety.ts`）
 
@@ -119,14 +129,14 @@ related: [ADR-0007, IDEA-0003, VER-0003]
 ## 失败、并发与恢复语义
 
 - **提醒恢复**：`schedules.json` 是单文件原子写，重启能恢复仍有效的提醒并补报错过的；但进程在触发后、落盘前被杀可能重复或漏掉一次触发，无跨进程去重；`stopTimers()` 不清磁盘、`clear()` 才清空；`/remind` 的 `triggerId` 让下游可幂等，但调度器自身不保证 exactly-once。
-- **节律**：`tick` 重入直接返回空；正在执行的外推使 tick 保持 pending；早晚各自每日最多一次，失败不占当日名额；`lastMorningDay` 等标记只在内存中，进程在生成后、落盘/外推前被杀可能当日重复生成；免打扰期间不生成也不补发。
+- **节律**：`tick` 重入直接返回空；正在执行的外推使 tick 保持 pending；早晚各自每日最多一次，失败不占当日名额；`lastMorningDay` 等标记只在内存中，进程在生成后、落盘/外推前被杀可能当日重复生成站内通知；注入 Outbox 时外部推送由 `dedupeKey` 在终态保留期内抑制，未注入时仍可能重复；免打扰期间不生成也不补发。
 - **心跳**：逐目标隔离；gate 抛错按「恢复旧 `lastCheckedAt` 值再重试」处理；读待办失败不占位；巡检时间写失败本轮不进入 gate；占位写回与撤销、以及 `onNotify` 与外推均非事务。若撤销写回自身失败，该目标可能停留在已占位状态而不会在同周期重试。并发早报各自持有快照时可能都把同一条 deferred 纳入，不做跨请求去重。
 - **外部源**：单源失败静默为空，不重试；响应大小与超时有界；DNS/代理/DNS rebinding 残余见上节；不保证所有 ICS 时区、重复规则或畸形 feed 都被正确解析。
-- **外推**：无重试、无队列持久化、无送达确认；夜间对所有级别严格静默，因此夜间 critical 也不会外推；单个通道的失败、超时与业务错误只记录在该通道结果中，`dispatchExternal` 不把失败抛给调用方；`onNotify` 抛错不影响已排队外推。
+- **外推**：未注入 Outbox 时保持无重试、无队列持久化；注入后为本地持久、通道级有界重试、至少一次，不保证恰好一次或第三方展示；夜间对所有级别严格静默，因此夜间 critical 也不会外推、不入队待发；单个通道的失败、超时与业务错误只记录在该通道结果中，`dispatchExternal` 不把失败抛给调用方；`onNotify` 抛错不影响已排队外推。临时失败重试耗尽、TTL 过期或永久失败后条目为 `dead` 且不再补发；落盘 best-effort、无跨进程锁。
 - **设置**：`config.json` 的 `proactive` 合并写是单文件原子替换，但内存配置与磁盘文件不是同一事务——磁盘保存失败会回滚内存，进程在保存中途被杀可能留下旧盘或新盘之一；损坏配置拒绝覆盖；`POST /proactive` 只保存主动管家字段，不同步/不覆盖其他配置写入者。
 
 ## 验收与未覆盖
 
-- 可重跑回归（Vitest，离线、临时目录、`node:sqlite` 内存库、回环 HTTP 假服务与依赖注入）：`test/proactive-p11.test.ts`（跨零点/同日免打扰、critical 穿透、夜间心跳入盒→次日早报合并、晚复盘、HTTP `/briefing` 与 `/proactive`）、`test/proactive-p23.test.ts`（早报合并 ICS 与 RSS、手动生成不外推而定时放行后投递、夜间所有 urgency 严格静默与 `minUrgency`、四通道并发与单通道失败隔离、`saveProactiveConfigToDisk` 保留字段与 0600）、`test/proactive-p23-output.test.ts`（四通道 HTTP-200 业务错误不泄露 webhook、成功信封与数值字符串、非 2xx 不原样回显、Bark 挂起中止、错误脱敏与截断、Markdown/HTML 中和与安全 URL、按通道转义、代理对不截断、危险链接丢弃）、`test/proactive-p23-security.test.ts`（协议与凭据拒绝、测试外私网/本机拒绝、声明与流式响应体有界、状态脱敏、严格部分更新与省略/替换/删除、未知键/掩码回写/伪造 id 拒绝、提醒分派级别与失败隔离、损坏/非对象配置拒绝覆盖、HTTP 保存/省略 secret/磁盘失败回滚/请求体边界）、`test/proactive-p23-reliability.test.ts`（`onNotify` 失败不阻断外推与后续目标、逐目标存储与 gate 故障隔离、重叠 tick 跳过与慢外推保持 pending、gate 抛错后同周期重试且不重复、巡检时间写失败重试、降级早报仍确认快照、生成失败保留 deferred、并发生成快照不丢失）、`test/scheduler.test.ts`（时间解析、到点一次、取消、每日重复自动排下一次、按序号取消）、`test/watcher.test.ts`（路径不存在失败、重复拒绝、修改去抖、按序号取消）。
+- 可重跑回归（Vitest，离线、临时目录、`node:sqlite` 内存库、回环 HTTP 假服务与依赖注入）：`test/proactive-p11.test.ts`（跨零点/同日免打扰、critical 穿透、夜间心跳入盒→次日早报合并、晚复盘、HTTP `/briefing` 与 `/proactive`）、`test/proactive-p23.test.ts`（早报合并 ICS 与 RSS、手动生成不外推而定时放行后投递、夜间所有 urgency 严格静默与 `minUrgency`、四通道并发与单通道失败隔离、`saveProactiveConfigToDisk` 保留字段与 0600）、`test/proactive-p23-output.test.ts`（四通道 HTTP-200 业务错误不泄露 webhook、成功信封与数值字符串、非 2xx 不原样回显、Bark 挂起中止、错误脱敏与截断、Markdown/HTML 中和与安全 URL、按通道转义、代理对不截断、危险链接丢弃）、`test/proactive-p23-security.test.ts`（协议与凭据拒绝、测试外私网/本机拒绝、声明与流式响应体有界、状态脱敏、严格部分更新与省略/替换/删除、未知键/掩码回写/伪造 id 拒绝、提醒分派级别与失败隔离、损坏/非对象配置拒绝覆盖、HTTP 保存/省略 secret/磁盘失败回滚/请求体边界）、`test/proactive-p23-reliability.test.ts`（`onNotify` 失败不阻断外推与后续目标、逐目标存储与 gate 故障隔离、重叠 tick 跳过与慢外推保持 pending、gate 抛错后同周期重试且不重复、巡检时间写失败重试、降级早报仍确认快照、生成失败保留 deferred、并发生成快照不丢失）、`test/outbox.test.ts`（状态机/持久化/损坏降级、同键去重、部分成功只重发失败通道、永久失败/`maxAttempts`/TTL、重启续发、免打扰保留与静默结束后重试、通道/错误脱敏且 webhook 不落盘、提醒与心跳 `dedupeKey` 传递）、`test/scheduler.test.ts`（时间解析、到点一次、取消、每日重复自动排下一次、按序号取消）、`test/watcher.test.ts`（路径不存在失败、重复拒绝、修改去抖、按序号取消）。
 - **历史证据（非本轮执行）**：迁移前 `docs/ROADMAP.md` 记录 P23 的四个测试文件分别为 `proactive-p23.test.ts` 4 条、`proactive-p23-output.test.ts` 14 条、`proactive-p23-security.test.ts` 10 条、`proactive-p23-reliability.test.ts` 9 条；历史全套 `npm test` 为 37 个文件、349 通过 / 2 跳过，并记录类型检查、构建、调度批处理探针与四视口浏览器回归当时通过。这些数字来自历史文档、环境与代码基线已变化，**不是本轮结果**，汇总见 [VER-0003](../issues/verifications/VER-0003-historical-phase-acceptance-and-gaps.md)。本轮迁移实际运行了全量 `pnpm test`（包含上述四个 P23 测试文件，当前 4 / 14 / 10 / 9 条均通过；总计数见 [VER-0002](../issues/verifications/VER-0002-spec-model-migration-and-regression.md)），但没有重跑真实公网源、第三方收件端或浏览器/真机验证。
-- **未覆盖（真实环境，转入 [IDEA-0003](../issues/ideas/IDEA-0003-real-third-party-delivery-and-outbound-safety.md)）**：真实公网 ICS/RSS 源（含复杂时区、重复规则、畸形/超大响应、真实证书与慢服务）；真实 Bark/飞书/企微/Telegram 收件端的展示、限流与业务错误码；真实 DNS rebinding、特殊地址段、HTTP 代理与 IPv6 网络的出站行为；macOS/Android 真机与休眠唤醒后的定时/投递；跨进程/多实例定时去重与持久化队列。P23 测试中的故障、慢服务、模型失败、损坏文件与外推均为受控注入或本地回环，`dispatched`、HTTP 200 或已排队不证明第三方送达；前端交互的历史无头 Chrome + dummy 假响应验证不能替代真实浏览器与真实保存路径验收。
+- **未覆盖（真实环境，转入 [IDEA-0003](../issues/ideas/IDEA-0003-real-third-party-delivery-and-outbound-safety.md)）**：真实公网 ICS/RSS 源（含复杂时区、重复规则、畸形/超大响应、真实证书与慢服务）；真实 Bark/飞书/企微/Telegram 收件端的展示、限流与业务错误码；真实 DNS rebinding、特殊地址段、HTTP 代理与 IPv6 网络的出站行为；macOS/Android 真机与休眠唤醒后的定时/投递；跨进程/多实例定时去重、跨进程文件锁与强杀/断电后的 Outbox 恢复。P23/Outbox 测试中的故障、慢服务、模型失败、损坏文件与外推均为受控注入或本地回环，`dispatched`、HTTP 200、`delivered` 或已排队不证明第三方送达；前端交互的历史无头 Chrome + dummy 假响应验证不能替代真实浏览器与真实保存路径验收。

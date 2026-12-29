@@ -3,9 +3,9 @@ id: SPEC-0001
 type: spec
 title: 准入、协调调度与同会话串行
 status: current
-date: 2026-12-27
-summary: 准入、调度、同会话串行与投机草稿的现行契约，覆盖 INTAKE-01～03、SERIAL-01～02、DRAFT-01、DISPATCH-01 稳定条款及实现与证据边界。
-related: [ADR-0003, INC-0001, INC-0002, VER-0002, VER-0003, VER-0004, VER-0005]
+date: 2026-12-29
+summary: 准入、调度、同会话串行、投机草稿与持久事件收件箱的现行契约，覆盖 INTAKE-01～03、SERIAL-01～02、DRAFT-01、DISPATCH-01、EVENT-INBOX-01 稳定条款及实现与证据边界。
+related: [ADR-0003, ADR-0008, INC-0001, INC-0002, VER-0002, VER-0003, VER-0004, VER-0005]
 ---
 
 # 准入、协调调度与同会话串行
@@ -24,7 +24,7 @@ related: [ADR-0003, INC-0001, INC-0002, VER-0002, VER-0003, VER-0004, VER-0005]
 
 非目标与前置条件：
 
-- 仅保证**单进程内**行为。跨进程/多实例协调、跨重启的幂等与在跑任务恢复不在本规格；`triggerId` 去重集合、草稿、台账、消息账本都在内存中，进程重启即清空。任务/会话落盘与 `interrupted` 语义见 [SPEC-0003](SPEC-0003-context-memory-models-and-persistence.md)。
+- 仅保证**单进程内**行为。跨进程/多实例协调、在跑任务自动恢复与 exactly-once 不在本规格；`RouterSession` 的待处理事件队列可通过注入 `DurableEventInbox` 持久化并在重启后重放 pending、按 `triggerId ?? event.id` 在 done 保留期内跨重启去重（CLI/`serve` 默认启用状态目录的 `router-inbox.json`，见 `EVENT-INBOX-01`）；准入台账、`accepted` Set、草稿、消息账本与观测环仍在内存中，进程重启即清空。任务/会话落盘与 `interrupted` 语义见 [SPEC-0003](SPEC-0003-context-memory-models-and-persistence.md)。
 - 准入策略对象默认是 `DEFAULT_INTAKE`：`mode: "auto"`、无 `allowedSenders`、无规则。当前 CLI 与 `serve` 构造 Router 时**没有**传入 `intake`，也没有配置项或 HTTP 管理接口调用 `setIntake()`；定制策略只能由嵌入调用方经 `RouterOptions.intake` 或 `setIntake()` 提供（现有测试与 `scripts/batch-probe.mjs` 这样使用）。默认部署形态下，非 bot、非静默且非空的 `user` 事件经 `post()` 判为 `explicit`。
 - 工具权限、审批、危险命令筛选与文件沙箱归 [SPEC-0005](SPEC-0005-clients-sync-and-tools.md)；Worker 循环、后台作业、阶段视图与 Watchdog 归 [SPEC-0002](SPEC-0002-worker-jobs-and-supervision.md)；上下文压缩、会话/任务持久化归 [SPEC-0003](SPEC-0003-context-memory-models-and-persistence.md)。
 - 无跨平台/多租户隔离；不实现按平台分别配置的准入表，不接入具体 IM SDK（`extractPayload()` 的字段归一在 [SPEC-0005](SPEC-0005-clients-sync-and-tools.md) 描述）。
@@ -33,6 +33,7 @@ related: [ADR-0003, INC-0001, INC-0002, VER-0002, VER-0003, VER-0004, VER-0005]
 | --- | --- | --- |
 | 准入纯函数、规则与台账 | `gate()` 三档强度、规则机械匹配与自检、策略指纹、凭据复核、决定台账 | [`src/intake.ts`](../../src/intake.ts) |
 | 事件总线与消息账本 | Thread 订阅多对多、消息 id 与 `replyTo` 引用链、显式缺口 | [`src/events.ts`](../../src/events.ts)、[`src/inbox.ts`](../../src/inbox.ts) |
+| 持久事件收件箱 | RouterSession 待处理事件落盘、完成标记、启动重放与有界跨重启去重 | [`src/event-inbox.ts`](../../src/event-inbox.ts)、[`src/router-session.ts`](../../src/router-session.ts)、[`src/router.ts`](../../src/router.ts) |
 | Router 调度 | `program` / `llm` 两形态、事件入口、队列泵、唯一串行入口、活跃会话上限、任务组聚合、任务交接 | [`src/router.ts`](../../src/router.ts) |
 | 常驻调度会话 | 工具表、积压批处理、主干落盘、现场提醒与策略注入、直通观测 | [`src/router-session.ts`](../../src/router-session.ts) |
 | 任务拆单 | 启发式与模型规划、顺序/依赖/长度/数量硬约束 | [`src/planner.ts`](../../src/planner.ts) |
@@ -143,6 +144,16 @@ related: [ADR-0003, INC-0001, INC-0002, VER-0002, VER-0003, VER-0004, VER-0005]
 
 **积压即批处理，不设时间窗。** `offer(event)` 只把事件压入队列；若当前没有在跑的推理就立即 `drain()`。`loop()` 每轮取队首事件的 Thread，**只合并同一 Thread 的积压事件**为一批（不混批不同会话，避免回复串台）；不同 Thread 的事件留在队列里下一批处理。第一批在空闲时立即开始，不等待凑数；推理期间到达的事件自然积压进下一轮。队列深度 `pendingCount()`、上一批条数 `lastBatchSize`、累计轮数 `turnCount`、是否忙 `busy` 均可观测。`hasQueuedForThread(threadId)` 用于判断某 Thread 是否还有待处理事件。
 
+<a id="event-inbox-contract"></a>
+
+**持久事件收件箱（`EVENT-INBOX-01`）。** [`src/event-inbox.ts`](../../src/event-inbox.ts) 的 `DurableEventInbox` 为 `RouterSession` 提供可选的持久待处理队列；`RouterOptions.eventInbox` 透传到 `RouterSessionDeps.eventInbox`，CLI 与 `serve` 默认在状态目录创建 `router-inbox.json` 并注入。未注入时队列仍是纯内存行为。
+
+- **入队即落盘、按 key 去重。** `offer(event)` 以 `triggerId ?? event.id` 为 key 调用 `enqueue()`：先写为 `pending`（`seq` 递增保证 FIFO），成功后才进入内存队列；同 key 已 `pending` 或 `done` 时返回 `duplicate`，不写盘、不入队、不唤醒模型。收件箱文件是 `{ version: 1, nextSeq, entries: [{ seq, key, event, status, enqueuedAt, doneAt? }] }`，也接受裸数组；权限 0600，同目录临时文件 + `rename` 原子写，失败不动原文件。`pending` 默认上限 5000，到顶时 `enqueue` 明确拒绝（`accepted:false, reason:"pending-limit:5000"`），不悄悄丢弃已有 pending。
+- **完成时机。** 批次在回复与会话主干落盘之后才把该批事件标 `done`；`markDone` 幂等、忽略不存在 key，默认只保留最近 500 条 done（按完成时间裁最旧，pending 永不参与裁剪）。`markDone` 落盘失败只经 `onError` 报告，不阻断已生成的回复与会话保存；失败批次（`runBatch` 抛错，如模型异常）不标 done，事件保持 pending。
+- **启动重放。** `RouterSession.replayPending()` 把磁盘上仍 pending、且不在当前内存队列/在途批次的 key 按入队顺序放回队列并启动 `drain()`，返回重放条数；已 done 的事件不重放。`Router.resumePendingEvents()` 仅在 `mode === "llm"` 时懒创建常驻会话并重放，`program` 模式返回 0 且 pending 留在磁盘。`serve` 在 HTTP/SSE 服务启动后调用，重放回复能实时广播；CLI 在回调与提示符就绪后、进入输入循环前调用；重放条数大于 0 时打印恢复提示。同进程失败事件不会自动无限重试，只有显式 `replayPending()` 或下一次启动才重试。`Fast Path` 直通给 Worker 的事件不进入该队列，不在此恢复范围；`/retry` 的任务快照语义仍归 [SPEC-0003](SPEC-0003-context-memory-models-and-persistence.md)。
+- **损坏与降级。** 文件不存在视为空队列；读失败、非法 JSON 或结构不合法时按空队列启动并设置 `loadWarning`，下一次写入前把坏文件重命名为 `${file}.corrupt`（已有备份则加时间戳/序号后缀，不覆盖旧备份），备份失败则拒绝本次写入；不阻断启动，也不静默覆盖原文件。`enqueue` 落盘抛错时回滚内存新增并抛错，`RouterSession.offer` 报告 `onError` 后 **fail-open** 仍把事件放入内存队列（可用性优先，但该事件没有持久化恢复与去重保障）；limits 拒绝同样 fail-open 并报告。
+- **至少一次与边界。** 本机制是 at-least-once：批次在派活/工具调用之后、`markDone` 之前崩溃或 `markDone` 落盘失败，重启可能重放整批，已创建的 Worker 任务或已发生的工具副作用可能重复出现；`done` 记录被裁剪后旧 key 可再次入队；同 key 的并发去重是单进程内存 + 文件检查，不提供跨进程锁或恰好一次。没有跨重启的在跑任务自动续跑、没有批次中间检查点。
+
 `renderBatch(batch)` 把一批事件渲染成一条 user 消息：每条头部为 `【事件 i/N】id=<triggerId 或 event.id> 来源=<source> [会话=...] [回复=...]`，可选信封字段 `发件人=... 信道=... 群=...`（缺字段就不写），若 `meta.taskId` 存在则追加 `任务=<id> 状态=<status>`；正文 `clip(..., 1200)`，超长提示“全文 N 字，需要时用 read_task 取”。单条事件无批处理头；多条时前置“以下 N 条事件在上一次推理期间积压，合并处理：”。`id` 优先用 `triggerId`，这样模型才能拿同一个 id 去 `read_message`；本进程 `event.id` 每次重投都会变，只作为全局观测/旁路概要用。
 
 **现场提醒（`renderReminder`）每批重算**，前缀固定为 `【系统提醒 · 不是用户说的话】`：当前本机时间与星期、触发来源释义（`user` 人说的话、`timer` 定时触发、`callback` 后台作业/任务完成后的回调、`watchdog` 巡检）、定时触发的“不是新需求”说明、群聊“需要你出面就回复，不需要就直接静默”的许可、信道、发件人；每个 Thread 最多列 3 个最近的非隐藏任务（id、状态、目标前 40 字，含 `originThreadId` 归属）；最多 2 个 Thread 各列最近 4 条消息账本记录（带 id 与回复指针，供 `read_message`）。缺失的字段不输出，不填“未知”占位。
@@ -215,7 +226,7 @@ Router 侧触发路径（**只在 `post()` 的 `llm` 路径**）：准入结果�
 - **模型异常不拖垮调度。** `RouterSession.runBatch` 的异常由 `loop()` 捕获并回调 `onError`，后续队列继续处理；planner 的 `llmSplit` 异常/非法输出一律回退单任务；`setIntake` 坏规则抛错且旧策略保留。`program` 形态中 `post()` 触发的 `ingest()` 错误被 `void ...catch(() => {})` 吞掉，调用方看不到异步失败；需要同步结果请用 `ingest()`/`ask()` 或观察任务状态。
 - **并发与队列。** 同 Thread 串行由 `runTask` 的 promise 链保证并保持到达顺序；跨 Thread 并发受 Worker 数限制；拆单子任务各占独立 Thread，可并行，但聚合要等全部子任务收尾。`pump()` 与 `runTaskExclusive` 的 `preset` 复查保证不双开同一 Worker；`workerBusy`/`threadBusy` 的释放与下一次 `pump()` 在 `finally` 中完成。`maxActiveThreads` 只限制新 Thread，不限制已有 Thread 的排队任务；超过时创建抛出固定错误，`dispatch_worker` 路径会把它作为工具错误返回给常驻会话。
 - **路由卡住会波及所有非直通事件。** 只有一个常驻 `RouterSession`；其模型调用或本地工具慢时，新事件先积压在队列（`pendingCount` 可见），已订阅 Thread 的事件仍可直通。`run_shell` 已拒绝明确的长时间等待并限制 30 秒预算，但模型响应慢、MCP/工具慢、审批等待仍可能让队列变长；没有请求超时或优先级抢占。[SPEC-0002](SPEC-0002-worker-jobs-and-supervision.md) 描述 Router 侧工具约束。
-- **进程重启不恢复。** 决定台账、`triggerTasks`、`accepted` Set、草稿区、消息账本、观测环、RouterSession 队列与在跑任务都在内存；进程重启后同一 `triggerId` 的重投不再被识别为重复，草稿与未决排队丢失。`tasks.json` 的 `interrupted` 与 `/retry` 只处理任务快照层面（见 [SPEC-0003](SPEC-0003-context-memory-models-and-persistence.md)），不是本规格的恢复保证。
+- **进程重启部分恢复。** 注入 `DurableEventInbox` 时，RouterSession 的 pending 事件可从磁盘重放，done 保留期内同一 key 的重投被忽略；`program` 形态的 pending 留在磁盘但不会被消费。其余状态——决定台账、`triggerTasks`、`accepted` Set、草稿区、消息账本、观测环、`inFlightKeys` 与在跑任务——仍在内存，进程重启后清空；同一 `triggerId` 若未进入事件收件箱（如被准入丢弃或仅直通 Worker 的事件）不在跨重启去重范围，`done` 记录被裁剪后也会重新接受。`tasks.json` 的 `interrupted` 与 `/retry` 只处理任务快照层面（见 [SPEC-0003](SPEC-0003-context-memory-models-and-persistence.md)），不是本规格的恢复保证；重放为至少一次，不保证不重复副作用。
 - **台账/账本有界。** `IntakeLedger` 200 条后丢最旧；`Inbox` 默认 500 条，被挤出的 id 记入有界 `evicted` 集合，`chain()` 遇到被挤出或不存在时返回 `gap: { at, why }`；`read_message` 把缺口转成 `chainStopsAt` 并在消息本身不可取时区分“已被挤出账本”与“账本里没有”。`observed`/`bypassed` 各 200 条，超出丢最旧。这些是有界内存观测，不是持久审计；持久审计/日志不在本规格。
 - **子任务失败/取消。** 子任务与普通任务同样走 `runTaskExclusive`；失败会照常进入 `settleGroup` 聚合（空结果或错误文本），没有重试；CLI 没有针对隐藏子任务的可见取消/纠偏入口（`/cancel`、`/steer` 只列运行中的非隐藏任务；常驻会话若知道任务 id 仍可 `cancel_task`/`steer_task`）。`settleGroup` 后子任务记录仍留在 `tasks` Map 中（状态置 `done`），聚合任务 `task_agg_*` 也在任务表；`/tasks` 过滤 hidden。
 - **草稿失败/取消路径的已知缺口。** 失败任务 `drafts.fail()` 删除草稿；`dropDraft()` 对 running 草稿调用 `abortTask()` 生效。但 `evict()`（超过 20 份）与 `DraftStore.expire()`（满 2 小时）只删除草稿记录，**不会中止对应任务**：`expireDrafts()` 中“对 `status === "running"` 的过期草稿再 `abortTask`”的分支永远不命中，因为 `expire()` 已先把状态改成 `dropped`；被淘汰/过期后任务完成时 `drafts.ready()` 找不到草稿，结果不进入草稿区，任务以 hidden 收尾。`adoptDraft()`/`dropDraft()` 对已移除草稿返回“没有草稿”，不会误转正。这是源码核对确认的当前边界，不写成“TTL 自动取消任务”。
@@ -228,7 +239,7 @@ Router 侧触发路径（**只在 `post()` 的 `llm` 路径**）：准入结果�
 2. **策略配置未接入默认运行时。** CLI 与 `serve` 不传 `intake`、不调用 `setIntake`，也没有配置字段/HTTP 接口；当前默认实例只有 `DEFAULT_INTAKE` 行为。`IntakePolicy` 的白名单、bot 名单、准入表与规则是源码/测试/探针级能力，不是已暴露的用户配置面；默认部署下 `/intake` 主要记录 `post()` 路径的判定（直接调用 `ingest()`/`planAndSubmit()` 也会写台账，但默认入口不这样调用）。
 3. **`instruction` 型规则仍靠模型自评。** 机械判据只覆盖写了 `match` 的规则；没有机械规则时 `inferred` 候选直接进入常驻会话，由 `renderPolicy()` 的说明引导判断。`validateRules()` 只挡四类坏规则，不等于验证规则能正确表达意图，也不保证模型遵守。
 4. **“只读投机”尚未由程序强制。** 没有 `readOnly` 字段/工具白名单；`speculative` 规则只保证在 `inferred + auto + 命中规则` 时起草稿，不保证任务没副作用；投机任务成功会写入内存历史（不落盘）。详见第 7 节。
-5. **草稿 TTL/淘汰不自动中止任务**；幂等、台账、草稿、队列不跨进程重启。
+5. **草稿 TTL/淘汰不自动中止任务**；只有 RouterSession 待处理队列在注入 `eventInbox` 后跨重启恢复（至少一次、有界去重），准入台账、草稿、消息账本不跨进程重启。
 6. **`mandate` 可见面**：只有 `read_task` 与内存任务对象返回；`/tasks` 与 `GET /tasks` 不返回。
 7. **`meta.mute`**：`gate()` 判 `none`，`post()` 已把它记入消息账本与准入台账；`defaultAdmission` 的 mute→observe 分支在 `post()` 路径不可达。
 8. **`maxActiveThreads` 默认值**：Router 默认 5，CLI 设 6，`serve` 使用默认 5；迁移前旧文档常以单一“默认 5（CLI 6）”概括，实际以各入口构造参数为准。
@@ -245,12 +256,13 @@ Router 侧触发路径（**只在 `post()` 的 `llm` 路径**）：准入结果�
 | 条款 ID | 条件与可观察结果（有效契约） | 实现入口 | 测试定位与实现 / 验证差距 |
 | --- | --- | --- | --- |
 | **INTAKE-01** | `gate()` 纯函数前置判出 `explicit`/`inferred`/`none`；存在启用机械规则时未命中候选必须降为 `none`；`validateRules()` 在 `setIntake()` 生效前拒收坏正则、空 `match`、全空关键词与缺失/重复 `id`。 | [`src/intake.ts`](../../src/intake.ts) 的 `gate`、`matchRules`、`validateRules`；[`src/router.ts`](../../src/router.ts) 的 `post`、`setIntake` | [`test/intake.test.ts`](../../test/intake.test.ts)：`配了机械判据却一条不命中 → 直接过滤，并说明是判据没过`、`setIntake 遇到写错的规则直接拒绝，不落一个静默失效的策略`。**实现差距**：`none` 拒绝与 `off`/`observe` 分流当前仅在 `Router.post()`（默认 `llm` 部署路径）强制，同步入口 `ingest()`/`planAndSubmit()` 未拦截 `none`；CLI/`serve` 未暴露策略配置面；纯 `instruction` 规则仍靠模型自评。 |
-| **INTAKE-02** | 携带稳定 `triggerId` 的来源消息在单进程内只处理一次；重投不得重复唤醒模型或新建重复任务（`post` 记忽略，`ingest`/`planAndSubmit` 返回原任务），决定与原因可由台账回查。 | [`src/intake.ts`](../../src/intake.ts) 的 `IntakeLedger.claim`/`record`/`find`；[`src/router.ts`](../../src/router.ts) 的 `post`、`ingest`、`planAndSubmit` | [`test/intake.test.ts`](../../test/intake.test.ts)：`同一条消息重投两次，只产生一次处理`；[`test/server.test.ts`](../../test/server.test.ts)：`webhook 带上发件人与 messageId：字段归一，重投只算一次`。**验证/实现边界**：去重 `Set` 与 200 条台账仅存内存，进程重启后清空，不含跨重启或跨实例幂等。 |
+| **INTAKE-02** | 携带稳定 `triggerId` 的来源消息在单进程内只处理一次；重投不得重复唤醒模型或新建重复任务（`post` 记忽略，`ingest`/`planAndSubmit` 返回原任务），决定与原因可由台账回查。 | [`src/intake.ts`](../../src/intake.ts) 的 `IntakeLedger.claim`/`record`/`find`；[`src/router.ts`](../../src/router.ts) 的 `post`、`ingest`、`planAndSubmit` | [`test/intake.test.ts`](../../test/intake.test.ts)：`同一条消息重投两次，只产生一次处理`；[`test/server.test.ts`](../../test/server.test.ts)：`webhook 带上发件人与 messageId：字段归一，重投只算一次`。**验证/实现边界**：准入去重 `Set` 与 200 条台账仅存内存，进程重启后清空；进入 RouterSession 队列的事件另由 `EVENT-INBOX-01` 在 done 保留期内跨重启去重，不含跨实例幂等。 |
 | **INTAKE-03** | 放行生成 `Mandate` 快照；策略变更不中止在办任务，只点名失效项；已完成任务仅允许非 bot 人话在非 `stoppedByPerson` 且通过当前策略 `revalidate()` 时续接（`findResumable`）。 | [`src/intake.ts`](../../src/intake.ts) 的 `policyVersion`、`revalidate`；[`src/router.ts`](../../src/router.ts) 的 `recordMandate`、`setIntake`、`findResumable` | [`test/intake.test.ts`](../../test/intake.test.ts)：`人移出名单后，旧凭据不再成立`、`bot 补话不唤醒已结束的任务`、`本人叫停过的任务不会被后一句话自己复活`、`换策略后版本变化，并点名受影响的在办任务`。**实现差距**：`Mandate` 当前仅在 `read_task` 与内存对象可见，CLI `/tasks` 与 HTTP `GET /tasks` 未输出；`abortTask()` 被 Watchdog 共用并总置 `stoppedByPerson=true`，使系统中止任务也无法自动续接。 |
 | **SERIAL-01** | 同一 `threadId` 的所有任务必须经唯一执行入口 `runTask` 按到达顺序串行执行（先替换 `threadChain` 队尾再等待），任意两次执行区间不得重叠，不得并发读-改-写覆盖会话历史。 | [`src/router.ts`](../../src/router.ts) 的 `runTask`、`runTaskExclusive`、`threadChain` | [`test/serial.test.ts`](../../test/serial.test.ts)：`8 条连发：全部跑完、按序、两两不重叠`；[`scripts/batch-probe.mjs`](../../scripts/batch-probe.mjs) 场景 A。**验证边界**：假模型进程内时间线断言，不含跨进程/多实例锁；历史缺陷闭环见 [INC-0001](../issues/incidents/INC-0001-same-session-overlap-after-ingest-bypassed-run-task.md)。 |
 | **SERIAL-02** | 不同 `threadId` 在 Worker 池容量内并行；排队期间预设 Worker 被占用时重新选空闲 Worker，抢不到则退回 `queued` 并 `emit`，不得双开同一 Worker。 | [`src/router.ts`](../../src/router.ts) 的 `pump`、`runTaskExclusive`、`workerBusy`、`threadBusy` | [`test/serial.test.ts`](../../test/serial.test.ts)：`不同会话并行，同一会话串行；并发峰值正好是 Worker 数`、`排队期间预设 Worker 被抢走时，重新挑空闲的，不双开`；[`scripts/batch-probe.mjs`](../../scripts/batch-probe.mjs) 场景 B/C。**验证边界**：单进程内存调度与假模型延迟，不证明真实慢响应模型下的端到端吞吐。 |
 | **DRAFT-01** | 投机候选结果必须先隔离在 `DraftStore`，未 `adopt` 前不作为正式任务结果通知用户、不进可见任务面板，且不应对外部环境或正式历史留下未授权副作用；`drop` 中止运行中任务。 | [`src/speculative.ts`](../../src/speculative.ts) 的 `DraftStore`；[`src/router.ts`](../../src/router.ts) 的 `speculate`、`adoptDraft`、`dropDraft`、`expireDrafts` | [`test/speculative.test.ts`](../../test/speculative.test.ts)：`结果就绪后进暂存，任务表里看不见`、`采用才转正：从这一刻起它是一件真发生过的事`、`丢掉：草稿消失，还在跑的连任务一起停`。**实现差距**（不降低目标要求）：当前源码无 `readOnly` 工具白名单强制，成功收尾仍追加同 Thread 内存 `histories`，且 `expireDrafts()` 因 `expire()` 先改状态而未中止运行中任务。 |
 | **DISPATCH-01** | 模型文本声称已派活必须与程序事实一致：没有真实 `dispatch_worker` 落地且无可指代活跃任务时，不得向用户声称已派出；引用真实形态但不存在的 task id 不得当作事实输出。未落地声明必须被拦截并触发有限次纠偏重说，重试用尽由程序发出诚实校验提示，不写入回复/会话落盘。 | [`src/router-session.ts`](../../src/router-session.ts) 的 `claimsUnlandedDispatch`、`runBatch`、`DISPATCH_CLAIM_REPAIR` | [`test/router-session.test.ts`](../../test/router-session.test.ts)：`识别两类真实失败文本：编造 taskId、没调工具却称已换档重派`、`真派发、将来意愿、否定与疑问都不误伤`、`模型声称已派活却没调工具：拦截不实回复，纠偏后真正派出`、`反复只说不派：重试用尽后给出诚实提示，不把编造的任务号交给用户`。**验证边界**：假模型脚本验证程序护栏；真实模型是否采纳纠偏不在单测保证内（程序兜底），流式草稿在拦截前可能短暂外显。 |
+| **EVENT-INBOX-01** | 注入 `eventInbox` 时，进入 RouterSession 的事件先按 `triggerId ?? event.id` 幂等写入持久 pending，批次成功结束才标 done；同 key 已 pending/done 不重复入队或唤醒模型；启动/显式重放只恢复 pending，`program` 模式不消费；`markDone` 默认保留 500 条 done、pending 默认上限 5000、损坏文件安全降级并备份、落盘失败 fail-open 并报告。恢复语义为至少一次，不保证不重复副作用、跨进程锁或恰好一次。 | [`src/event-inbox.ts`](../../src/event-inbox.ts) 的 `DurableEventInbox`；[`src/router-session.ts`](../../src/router-session.ts) 的 `offer`/`replayPending`/`markDone`；[`src/router.ts`](../../src/router.ts) 的 `resumePendingEvents`；[`src/serve.ts`](../../src/serve.ts)、[`src/cli.ts`](../../src/cli.ts) 的状态文件与启动重放 | [`test/run-inbox.test.ts`](../../test/run-inbox.test.ts)：`文件不存在视为空；enqueue 自动建目录并落盘，新实例按入队顺序读回 pending`、`损坏/非 JSON 文件降级为空并记录 loadWarning，下次写入前备份 .corrupt 且不覆盖已有备份`、`首轮模型失败事件保持 pending；新会话 replayPending 后重新处理并标 done；再次 replay 不调模型`、`跨重启去重：已 done 的同 triggerId 被忽略且不唤醒模型；不同 triggerId 正常处理`、`失败批次不误标 done`、`markDone 抛错只经 onError 报告，不阻断回复、会话保存与 onTurn`、`llm 模式重放 pending 并正常回复、标 done`、`program 模式返回 0、不创建会话、不调模型，pending 留在磁盘`、`Router.post 端到端跨重启去重：完成后的 triggerId 重投不再调模型，新事件正常处理`。**验证边界**：临时目录 + 假模型验证控制流与文件行为；不证明真实进程强杀/断电后的文件系统语义，也不覆盖批次中途崩溃后已派任务的幂等去重。 |
 
 ### 全量回归入口与运行证据
 
@@ -260,6 +272,7 @@ Router 侧触发路径（**只在 `post()` 的 `llm` 路径**）：准入结果�
 | --- | --- |
 | [`test/intake.test.ts`](../../test/intake.test.ts) | 纯函数三档与准入表；bot 与系统触发；`claim` 幂等与台账回查；白名单不叫醒模型、重投只处理一次；凭据字段；`off`/`observe`；`policyVersion` 变化与 `revalidate`；`findResumable`（任何人续接、bot 不唤醒、被叫停不复活、策略变更点名受影响）；`renderReminder` 现场信息；`renderPolicy` 每轮更新；机械判据硬拦与 `instruction` 不硬拦；`validateRules` 四类坏规则与 `setIntake` 拒绝落地 |
 | [`test/router-session.test.ts`](../../test/router-session.test.ts) | `renderBatch` 单条/多条与回调截断；`trunkOnly` 只留主干；直答不派活；`dispatch_worker` 回填 taskId；忙时积压合并为一次模型调用；派活说明文字保留；模型异常后会话继续；llm 形态派活→回调→统一汇报；同 Thread 在跑时直通不唤醒模型；`program` 形态不创建常驻会话；未落地派活声明的识别、拦截、纠偏重试与诚实兜底（`DISPATCH-01`） |
+| [`test/run-inbox.test.ts`](../../test/run-inbox.test.ts) | `DurableEventInbox` 存储/去重/上限/损坏备份/落盘失败回滚；RouterSession 的 pending 重放、批次成功才 done、跨重启去重、fail-open 与 `markDone` 容错；`Router.resumePendingEvents` 在 llm/program 的行为；`Router.post` 端到端跨重启去重 |
 | [`test/planner.test.ts`](../../test/planner.test.ts) | 并列切分、单件事不拆、过短误拆、顺序表达（然后/先再）与依赖指代不拆、模型规划与过度拆分拦截、非法 JSON 回退、`off`/`heuristic` 不调模型；Router 拆成独立 Thread 并聚合；同会话串行/跨会话并行；会话落盘与工具中间态不落盘 |
 | [`test/serial.test.ts`](../../test/serial.test.ts) | 8 条连发按序、两两不重叠（只看时间线不看内部标志）；不同会话并发峰值等于 Worker 数；排队期间 Worker 名额被占用不双开 |
 | [`test/speculative.test.ts`](../../test/speculative.test.ts) | 草稿就绪不进可见任务表；adopt 转正；drop 连带中止运行中任务；运行中不能采用且原因明确；失败不留空壳；TTL 常量与 `expire`；面板状态 |
@@ -271,9 +284,9 @@ Router 侧触发路径（**只在 `post()` 的 `llm` 路径**）：准入结果�
 **未覆盖与未验收：**
 
 - 未在本次迁移中执行真实 IM（飞书/Slack 等）、真实 webhook 重投、真实时钟下的长会话与多会话并发；上述测试以脚本化假模型、内存/临时目录与本地子进程为主。历史 `batch-probe` 的墙钟、吞吐与分摊曲线只代表当时机器与假模型条件（见 [VER-0004](../issues/verifications/VER-0004-batch-probe-historical-evidence.md)）。
-- 跨进程/多实例、跨重启幂等、持久化台账与草稿、多租户/按平台准入表均未实现；`unavailable` 决定类型未产生。
+- 跨进程/多实例、exactly-once、持久化准入台账与草稿、多租户/按平台准入表均未实现；跨重启仅覆盖注入 `eventInbox` 后的待处理事件重放与有界 key 去重（`EVENT-INBOX-01`）；`unavailable` 决定类型未产生。
 - `instruction` 规则与常驻会话候选判断的真实模型质量未验收；不做模型不可用时的 Eval 超时/`unavailable` 记账（旧 `docs/ALIGNMENT.md` 中列为未做，现行源码仍无此机制）。
 - 投机任务的副作用边界、TTL/淘汰与运行中任务联动、内存历史污染如第 7 节与“源码核对边界”所列，是当前实现的已知缺口；在补上 `readOnly` 程序约束、工具白名单与对应回归前，不把“只读投机”宣传为已强制保证。真实环境、第三方通道与整体阶段的未验收项见 [VER-0003](../issues/verifications/VER-0003-historical-phase-acceptance-and-gaps.md) 的汇总与相关 Idea；本规格自身的未覆盖项以本段为准。
 - `docs/BATCH.md`、`docs/ROADMAP.md` 中的历史事故叙事与修复数字只作背景，由 [INC-0001](../issues/incidents/INC-0001-same-session-overlap-after-ingest-bypassed-run-task.md) 与 [VER-0004](../issues/verifications/VER-0004-batch-probe-historical-evidence.md) 承接；当前时间线回归只证明测试所构造的条件，不证明真实模型或任意插件入口都不会绕过 `runTask`。
 
-本领域兼容演进原地更新本规格并保留条款 ID；仅当职责拆分或整体替代旧契约时才新建规格并将旧文件标 `superseded`。相关决定见 [ADR-0003](../decisions/ADR-0003-programmatic-guardrails-for-intake-and-execution.md)，执行/监督部分见 [SPEC-0002](SPEC-0002-worker-jobs-and-supervision.md)。
+本领域兼容演进原地更新本规格并保留条款 ID；仅当职责拆分或整体替代旧契约时才新建规格并将旧文件标 `superseded`。相关决定见 [ADR-0003](../decisions/ADR-0003-programmatic-guardrails-for-intake-and-execution.md) 与 [ADR-0008](../decisions/ADR-0008-durable-run-inbox-and-outbox-at-least-once.md)，执行/监督部分见 [SPEC-0002](SPEC-0002-worker-jobs-and-supervision.md)。
