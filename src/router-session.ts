@@ -123,6 +123,7 @@ const ROUTER_PROMPT = `你是 PocketAgent 的 Router，一个常驻的调度中�
    - goal 要写成完整可独立执行的指令，Worker 看不到你和用户的对话。
    - 同一件事的后续用同一个 threadId；不同的事用不同 threadId，它们会并行跑。
    - 按难度选 modelTier：简单查询用 fast，常规执行默认 smart，深度推演/复杂方案/长文写作传 reasoning，识图传 vision。
+   - 派活只能靠真正发起 dispatch_worker 工具调用；没有拿到工具返回的 taskId 之前，不要声称「已派出」「已在后台」，也不要自行编造 taskId 或替工具宣布结果。
 3. 用户在给正在跑的任务补充要求或改变方向——用 steer_task，不要重复派一遍。
 4. 问进度、问有哪些任务——用 list_tasks 查现状再回答，不要凭印象。
 5. 要旧任务的细节——用 read_task 按 id 取，不要猜。
@@ -408,6 +409,73 @@ export function trunkOnly(messages: ChatMessage[]): ChatMessage[] {
   return out;
 }
 
+/** 真实任务 id 的形态：task_<时间戳>_<随机串>；占位写法 task_xxx 不在此列 */
+const TASK_ID_PATTERN = /\btask_\d+_[A-Za-z0-9]+\b/g;
+/** 明确说某个任务「没找到/不存在」时，引用未知任务 id 是诚实回答，不算冒领；必须和任务 id 挂钩，不能把「模型不存在」误当否定 */
+const TASK_NOT_FOUND_PATTERN =
+  /(?:没有找到|未找到|找不到|查不到|没有这个任务|并无此任务|没有名为)[^。！？\n]{0,10}(?:task_|任务)|task_\d+_[A-Za-z0-9]+[^。！？\n]{0,12}(?:不存在|没有找到|未找到|查不到)/;
+/** 「已完成派活」的措辞（将来/意愿句如「我这就重新派一次」「要不要我派」不匹配） */
+const DISPATCH_CLAIM_PATTERNS: RegExp[] = [
+  /已(?:经)?[^。！？\n]{0,8}?派(?:\s*Worker|出去?|发|给|下去|了|单)/gi,
+  /派出去了?/g,
+  /已(?:经)?[^。！？\n]{0,8}?(?:交给|安排给)[^。！？\n]{0,12}(?:Worker|后台|执行)/gi,
+  /(?:正在|已经在?)后台[^。！？\n]{0,8}(?:跑|查|调研|执行|处理|搜索)/g,
+  /在后台(?:跑|查|调研|执行|处理|搜索)/g,
+  /(?:Worker|任务)[^。！？\n]{0,16}(?:正在|已经在?)(?:跑|查|调研|执行|处理|搜索)/g,
+  /(?:Worker|任务)[^。！？\n]{0,24}(?:在跑|正在跑|正在执行)/g,
+];
+/** 回顾旧事时说「已经派出」不算本轮的新派活声明 */
+const PAST_REFERENCE_PATTERN = /上次|之前|刚才|此前|上一次|前面那个|早先|原先|之前那个/;
+
+function isNegatedClaim(text: string, match: RegExpExecArray): boolean {
+  const before = text.slice(Math.max(0, match.index - 8), match.index);
+  const after = text.slice(match.index + match[0].length, match.index + match[0].length + 8);
+  if (/(?:没有|没|未|并未|并没有|未能|没能|无法|不会|并非|不是|是否|要不要|需不需要|打算|准备|计划)/.test(before)) return true;
+  if (/(?:没有|没|未|并未|并非)/.test(match[0])) return true;
+  if (/^(?:了|出去|去|过|的)*(?:吗|么|没有|没|失败|不成功|未成功|出错|报错|[?？])/.test(after)) return true;
+  return false;
+}
+
+/**
+ * 拦截「声称已派活、但程序里没有对应任务」的回复。
+ *
+ * 模型偶尔会替工具把结果写进正文：例如只输出「已派出，任务 task_...（reasoning 档，会话 life）」，
+ * 却没有发出任何 dispatch_worker 工具调用。此时任务根本没创建，Worker 也从未接到它；
+ * 用户看到「已派出」只会一直等一个不存在的任务。程序必须按事实校验，不能靠模型自觉。
+ *
+ * 判定规则：
+ * 1. 引用了真实形态但不存在的 task id，且没有明确说「没找到/不存在」→ 拦截；
+ * 2. 没有引用 task id、本轮也没有任何真实派活、且没有可指代的活跃任务，却声称已完成派活 → 拦截。
+ */
+export function claimsUnlandedDispatch(
+  text: string,
+  dispatched: readonly string[],
+  knownTaskIds: Iterable<string>,
+  hasActiveTask = false,
+): boolean {
+  const known = new Set<string>(dispatched);
+  for (const id of knownTaskIds) known.add(id);
+  const ids = text.match(TASK_ID_PATTERN) ?? [];
+  const unknown = ids.filter((id) => !known.has(id));
+  if (unknown.length > 0) return !TASK_NOT_FOUND_PATTERN.test(text);
+  if (ids.length > 0) return false;
+  if (dispatched.length > 0 || hasActiveTask) return false;
+  for (const pattern of DISPATCH_CLAIM_PATTERNS) {
+    pattern.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = pattern.exec(text))) {
+      const before = text.slice(Math.max(0, match.index - 16), match.index);
+      if (!PAST_REFERENCE_PATTERN.test(before) && !isNegatedClaim(text, match)) return true;
+      if (match[0].length === 0) pattern.lastIndex++;
+    }
+  }
+  return false;
+}
+
+/** 模型声称已派活但未调用 dispatch_worker 时，回注给它的程序纠偏提示 */
+const DISPATCH_CLAIM_REPAIR =
+  "【程序校验｜不是用户输入】你上一条回复声称任务已经派出、或引用了不存在的任务编号，但本轮没有任何成功的 dispatch_worker 调用，该回复已被拦截，用户没有看到。taskId 只能来自 dispatch_worker 的工具返回，严禁自己编造任务 ID，也不要替工具宣布结果。现在请：若确实要派活，立即发起 dispatch_worker 工具调用（goal 写完整，按需填 modelTier/threadId）；若不需要派活，就如实回答，不要声称已派出。";
+
 export class RouterSession {
   readonly threadId: string;
   private deps: RouterSessionDeps;
@@ -549,14 +617,50 @@ export class RouterSession {
     let replied = false;
     const spoken: string[] = [];
     let steps = 0;
+    /** 有未落地的派活声明被拦截，且还没有被后续真实答复覆盖 */
+    let unlandedClaim = false;
+    let claimRepairs = 0;
+    const maxClaimRepairs = 2;
 
     while (steps < this.maxSteps) {
       steps++;
       const response = await this.chat(messages, batchImages.length > 0, this.batchThreadIds[0]);
 
-      // 有话说就说，调度轮里也可以先安抚一句
-      if (response.content?.trim()) {
-        const cleanReply = response.content.trim();
+      // 先把工具动作落地，再判断模型的话有没有事实依据：同一回复里既说话又调用
+      // dispatch_worker 的「好，我去查」不会被误判；只写「已派出」却没调用工具才会被拦下。
+      if (response.toolCalls.length > 0) {
+        messages.push({
+          role: "assistant",
+          content: response.content || null,
+          tool_calls: response.toolCalls,
+        });
+        for (const call of response.toolCalls) {
+          const output = await this.execTool(call, dispatched);
+          messages.push({ role: "tool", tool_call_id: call.id, content: output });
+        }
+      }
+
+      const cleanReply = response.content?.trim() ?? "";
+      if (cleanReply) {
+        const visibleTasks = this.deps.listTasks();
+        const knownTaskIds = visibleTasks.map((t) => t.id);
+        const batchThread = this.batchThreadIds[0];
+        const hasActiveTask = visibleTasks.some(
+          (t) =>
+            (t.status === "running" || t.status === "queued") &&
+            (!batchThread || t.threadId === batchThread || t.originThreadId === batchThread),
+        );
+        if (claimsUnlandedDispatch(cleanReply, dispatched, knownTaskIds, hasActiveTask)) {
+          // 模型替工具宣布了结果，但程序里没有对应事实：这条不能给用户看。
+          unlandedClaim = true;
+          claimRepairs++;
+          if (claimRepairs <= maxClaimRepairs && steps < this.maxSteps) {
+            messages.push({ role: "system", content: DISPATCH_CLAIM_REPAIR });
+            continue;
+          }
+          break;
+        }
+        // 有话说就说，调度轮里也可以先安抚一句；只放行与程序事实一致的回复
         this.deps.reply(
           cleanReply,
           this.batchThreadIds[0],
@@ -564,23 +668,24 @@ export class RouterSession {
         );
         spoken.push(cleanReply);
         replied = true;
+        unlandedClaim = false;
       }
 
       if (response.toolCalls.length === 0) {
         messages.push({ role: "assistant", content: response.content || "" });
         break;
       }
+    }
 
-      messages.push({
-        role: "assistant",
-        content: response.content || null,
-        tool_calls: response.toolCalls,
-      });
-
-      for (const call of response.toolCalls) {
-        const output = await this.execTool(call, dispatched);
-        messages.push({ role: "tool", tool_call_id: call.id, content: output });
-      }
+    if (unlandedClaim) {
+      // 重试用尽仍没有诚实结论：由程序兜底告知，不能让用户继续等一个不存在的任务
+      const notice =
+        dispatched.length > 0
+          ? `⚠️ 调度校验：任务已实际派出（${dispatched.map((id) => `\`${id}\``).join("、")}），但刚才的回复引用了不存在的任务编号，已拦截；完成后我会把结果发你。`
+          : "⚠️ 调度校验：刚才没有真正派出任务（模型未调用 dispatch_worker），已拦截不实回复；请重试。";
+      this.deps.reply(notice, this.batchThreadIds[0]);
+      spoken.push(notice);
+      replied = true;
     }
 
     // 落盘只留主干：下一轮从「人说了什么 / 我说了什么」继续

@@ -2,13 +2,13 @@
 
 > 本文件由 `node scripts/spec.mjs --write` 确定性生成，请勿手动编辑。运行 `pnpm spec:check` 校验记录、链接与本索引。
 
-共 23 条有效记录；`spec/_templates/` 下的空白模板不是记录，不参与编号、引用或本索引。日期为记录日期，不代表历史决定或测试发生日期。权威说明与生命周期见 [工程上下文指南](README.md)。
+共 24 条有效记录；`spec/_templates/` 下的空白模板不是记录，不参与编号、引用或本索引。日期为记录日期，不代表历史决定或测试发生日期。权威说明与生命周期见 [工程上下文指南](README.md)。
 
 ## 行为规格
 
 | 编号 | 状态 | 日期 | 标题 | 摘要 |
 | --- | --- | --- | --- | --- |
-| [SPEC-0001](specs/SPEC-0001-intake-routing-and-session-serial-execution.md) | `current` | 2026-12-27 | 准入、协调调度与同会话串行 | 准入、调度、同会话串行与投机草稿的现行契约，覆盖 INTAKE-01～03、SERIAL-01～02、DRAFT-01 稳定条款及实现与证据边界。 |
+| [SPEC-0001](specs/SPEC-0001-intake-routing-and-session-serial-execution.md) | `current` | 2026-12-27 | 准入、协调调度与同会话串行 | 准入、调度、同会话串行与投机草稿的现行契约，覆盖 INTAKE-01～03、SERIAL-01～02、DRAFT-01、DISPATCH-01 稳定条款及实现与证据边界。 |
 | [SPEC-0002](specs/SPEC-0002-worker-jobs-and-supervision.md) | `current` | 2026-12-27 | 隔离 Worker、全双工后台作业与模型化监督 | ReAct 执行、步数与输出预算、后台作业等待与归属、阶段视图、Watchdog 判官与硬阈值兜底。 |
 | [SPEC-0003](specs/SPEC-0003-context-memory-models-and-persistence.md) | `current` | 2026-12-27 | 上下文压缩、个人记忆、模型路由与持久化 | 按体积压缩、三层个人记忆与检索、模型分层与容灾、任务/会话原子快照及可选状态后端边界。 |
 | [SPEC-0004](specs/SPEC-0004-proactive-butler-and-external-integrations.md) | `current` | 2026-12-27 | 主动管家、外部信息源与推送 | 早晚简报、目标心跳、免打扰与冷却、ICS/RSS 有界拉取、四通道外推及设置写入与失败隔离边界。 |
@@ -43,6 +43,7 @@
 | 编号 | 状态 | 日期 | 标题 | 摘要 |
 | --- | --- | --- | --- | --- |
 | [INC-0001](issues/incidents/INC-0001-same-session-overlap-after-ingest-bypassed-run-task.md) | `closed` | 2026-12-27 | ingest 绕过队列导致同会话任务重叠执行 | 阻塞入口 ingest 绕过队列导致单进程同会话任务并发覆盖历史（修复提交 5f8d75f）；有界关闭条件经重编探针与时间线回归核验满足，关闭并单列跨进程残余边界。 |
+| [INC-0002](issues/incidents/INC-0002-router-false-dispatch-claim-without-tool-call.md) | `resolved` | 2026-12-29 | Router 声称已派出 Worker 但未调用工具，任务从未创建 | qwen3.8-flash 两度在 Router 回复中声称已派出/已重派 Worker，却未发起 dispatch_worker，任务从未创建；已加程序校验、纠偏重试与诚实兜底及回归，真实模型部署复验未做。 |
 
 ## Verification 与测试证据
 

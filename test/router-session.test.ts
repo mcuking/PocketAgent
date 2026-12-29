@@ -1,5 +1,10 @@
 import { describe, it, expect } from "vitest";
-import { RouterSession, renderBatch, trunkOnly } from "../src/router-session.js";
+import {
+  RouterSession,
+  claimsUnlandedDispatch,
+  renderBatch,
+  trunkOnly,
+} from "../src/router-session.js";
 import { Router } from "../src/router.js";
 import { ReActWorker, type WorkerHandle } from "../src/worker.js";
 import { InMemoryLongTerm, InMemoryWorking } from "../src/memory.js";
@@ -57,6 +62,34 @@ function event(text: string, extra?: Partial<AgentEvent>): AgentEvent {
 
 const tick = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms));
 
+function makeSession(llm: LLM) {
+  const replies: string[] = [];
+  const dispatched: { goal: string; threadId?: string }[] = [];
+  const tasks: Task[] = [];
+  const session = new RouterSession({
+    llm,
+    reply: (text) => replies.push(text),
+    dispatch: (goal, threadId) => {
+      dispatched.push({ goal, threadId });
+      const task: Task = {
+        id: `task_${tasks.length + 1}`,
+        threadId: threadId ?? `th_${tasks.length + 1}`,
+        goal,
+        status: "queued",
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      };
+      tasks.push(task);
+      return task;
+    },
+    listTasks: () => tasks,
+    getTask: (id) => tasks.find((t) => t.id === id),
+    steer: () => true,
+    cancel: () => true,
+  });
+  return { session, replies, dispatched, tasks };
+}
+
 describe("RouterSession 上下文形状", () => {
   it("单条事件渲染出 id 与来源，保留原话", () => {
     const text = renderBatch([{ event: event("帮我看下 README", { threadId: "work" }), at: 0 }]);
@@ -107,34 +140,6 @@ describe("RouterSession 上下文形状", () => {
 });
 
 describe("RouterSession 决策", () => {
-  function makeSession(llm: LLM) {
-    const replies: string[] = [];
-    const dispatched: { goal: string; threadId?: string }[] = [];
-    const tasks: Task[] = [];
-    const session = new RouterSession({
-      llm,
-      reply: (text) => replies.push(text),
-      dispatch: (goal, threadId) => {
-        dispatched.push({ goal, threadId });
-        const task: Task = {
-          id: `task_${tasks.length + 1}`,
-          threadId: threadId ?? `th_${tasks.length + 1}`,
-          goal,
-          status: "queued",
-          createdAt: Date.now(),
-          updatedAt: Date.now(),
-        };
-        tasks.push(task);
-        return task;
-      },
-      listTasks: () => tasks,
-      getTask: (id) => tasks.find((t) => t.id === id),
-      steer: () => true,
-      cancel: () => true,
-    });
-    return { session, replies, dispatched, tasks };
-  }
-
   it("简单问题直接回答，不派任务", async () => {
     const llm = new ScriptedLLM([{ content: "现在是下午五点。" }]);
     const { session, replies, dispatched } = makeSession(llm);
@@ -258,6 +263,124 @@ describe("RouterSession 决策", () => {
 
     expect(errors.map((e) => e.message)).toEqual(["模型不可用"]);
     expect(replies).toEqual(["恢复后正常回答"]);
+  });
+});
+
+describe("派活声明与程序事实一致", () => {
+  it("识别两类真实失败文本：编造 taskId、没调工具却称已换档重派", () => {
+    // 2026-12-26 22:34 真实回复：没有 function_call，却编出了未来 14 秒的 taskId
+    expect(
+      claimsUnlandedDispatch(
+        "已派出，任务 `task_1798295694621_903r`（reasoning 档，会话 life）。跑完我把结果发你；若仍报模型不存在的错，我会马上告诉你。",
+        [],
+        ["task_1798199281040_wes4"],
+        false,
+      ),
+    ).toBe(true);
+    // 2026-12-25 19:48 真实回复：只说「已经换档重新派了」，没有调用 dispatch_worker
+    expect(
+      claimsUnlandedDispatch(
+        "上一个任务因为模型配置问题跑失败了，我换个档位重新派一次。\n\n\n\n刚才模型路由配置有问题（指定了一个不存在的模型），我已经换档重新派了，等结果出来发你。",
+        [],
+        ["task_1798199281040_wes4"],
+        false,
+      ),
+    ).toBe(true);
+  });
+
+  it("真派发、将来意愿、否定与疑问都不误伤", () => {
+    const realId = "task_1798199609907_rb5t";
+    // 有真实任务 id 且有派活事实
+    expect(
+      claimsUnlandedDispatch(
+        `唐工，这次是真派出去了（任务 \`${realId}\`，reasoning 档在跑）。跑完我把方案发你。`,
+        [realId],
+        [realId],
+        true,
+      ),
+    ).toBe(false);
+    // 将来意愿，不是在宣布已经完成
+    expect(claimsUnlandedDispatch("我这就重新派一次。", [], [], false)).toBe(false);
+    expect(claimsUnlandedDispatch("好，这次我派 Worker 来做。", [], [], false)).toBe(false);
+    // 如实说没找到 / 没派出 / 回顾旧事
+    expect(
+      claimsUnlandedDispatch("没有找到任务 task_1798295694621_903r，应该没有创建成功。", [], [], false),
+    ).toBe(false);
+    expect(claimsUnlandedDispatch("抱歉，刚才没有真正派出任务。", [], [], false)).toBe(false);
+    expect(claimsUnlandedDispatch("上次已经派出的任务失败了。", [], [], false)).toBe(false);
+    // 已有活跃任务时，「任务还在查」可能是在如实汇报旧任务
+    expect(claimsUnlandedDispatch("之前那个任务还在跑，我再等等。", [], [], true)).toBe(false);
+  });
+
+  it("模型声称已派活却没调工具：拦截不实回复，纠偏后真正派出", async () => {
+    const realId = "task_1798300000000_real";
+    const fakeId = "task_1798295694621_903r";
+    const llm = new ScriptedLLM([
+      { content: `已派出，任务 \`${fakeId}\`（reasoning 档，会话 life）。跑完我把方案发你。` },
+      {
+        content: "刚才还没真正派出去，我现在调用 dispatch_worker。",
+        toolCalls: [
+          call("dispatch_worker", { goal: "调研一条骑行路线", modelTier: "reasoning", threadId: "life" }),
+        ],
+      },
+      { content: `已派出，任务 \`${realId}\`（reasoning 档，会话 life）。跑完我把结果发你。` },
+    ]);
+    const replies: string[] = [];
+    const dispatched: { goal: string; threadId?: string; modelTier?: string }[] = [];
+    const tasks: Task[] = [];
+    const session = new RouterSession({
+      llm,
+      reply: (text) => replies.push(text),
+      dispatch: (goal, threadId, modelTier) => {
+        dispatched.push({ goal, threadId, modelTier });
+        const task: Task = {
+          id: realId,
+          threadId: threadId ?? "th_1",
+          goal,
+          status: "queued",
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+          ...(modelTier ? { modelTier } : {}),
+          originThreadId: "life",
+        };
+        tasks.push(task);
+        return task;
+      },
+      listTasks: () => tasks,
+      getTask: (id) => tasks.find((t) => t.id === id),
+      steer: () => true,
+      cancel: () => true,
+      contextBudget: false,
+    });
+
+    session.offer(event("帮我调研一条骑行路线，这次调 worker 来做任务", { threadId: "life" }));
+    await session.drain();
+
+    expect(dispatched).toEqual([{ goal: "调研一条骑行路线", threadId: "life", modelTier: "reasoning" }]);
+    expect(replies.some((r) => r.includes(fakeId))).toBe(false);
+    expect(replies[0]).toBe("刚才还没真正派出去，我现在调用 dispatch_worker。");
+    expect(replies.at(-1)).toContain(realId);
+    expect(llm.calls).toHaveLength(3);
+    const repair = llm.calls[1].find((m) => m.role === "system" && m.content.includes("程序校验"));
+    expect(repair).toBeTruthy();
+  });
+
+  it("反复只说不派：重试用尽后给出诚实提示，不把编造的任务号交给用户", async () => {
+    const llm = new ScriptedLLM([
+      { content: "已派出，任务 `task_1798295694621_903r`（reasoning 档，会话 life）。" },
+      { content: "已经换档重新派了，等结果出来发你。" },
+      { content: "已经派给后台 Worker 了，跑完发你。" },
+    ]);
+    const { session, replies, dispatched } = makeSession(llm);
+    session.offer(event("帮我调研一条骑行路线，这次调 worker 来做任务", { threadId: "life" }));
+    await session.drain();
+
+    expect(dispatched).toHaveLength(0);
+    expect(llm.calls).toHaveLength(3);
+    expect(replies).toHaveLength(1);
+    expect(replies[0]).toContain("没有真正派出任务");
+    expect(replies[0]).not.toContain("1798295694621");
+    expect(replies[0]).not.toMatch(/已派出，任务/);
   });
 });
 

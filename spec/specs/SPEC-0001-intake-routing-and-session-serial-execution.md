@@ -4,8 +4,8 @@ type: spec
 title: 准入、协调调度与同会话串行
 status: current
 date: 2026-12-27
-summary: 准入、调度、同会话串行与投机草稿的现行契约，覆盖 INTAKE-01～03、SERIAL-01～02、DRAFT-01 稳定条款及实现与证据边界。
-related: [ADR-0003, INC-0001, VER-0002, VER-0003, VER-0004, VER-0005]
+summary: 准入、调度、同会话串行与投机草稿的现行契约，覆盖 INTAKE-01～03、SERIAL-01～02、DRAFT-01、DISPATCH-01 稳定条款及实现与证据边界。
+related: [ADR-0003, INC-0001, INC-0002, VER-0002, VER-0003, VER-0004, VER-0005]
 ---
 
 # 准入、协调调度与同会话串行
@@ -137,6 +137,8 @@ related: [ADR-0003, INC-0001, VER-0002, VER-0003, VER-0004, VER-0005]
 
 说话不是一个工具：模型输出文本即 `deps.reply()`（Router 同时把这条回复以 `outgoing: true` 记入消息账本），工具调用即动作，同一轮 assistant 消息可同时含文本与工具调用。每批最多 `routerMaxSteps`（默认 6）轮模型调用；模型异常由 `runBatch` 外层捕获并 `onError`，常驻会话不因此停摆，后续事件照常处理。
 
+**回复与派活事实必须一致（`DISPATCH-01`）。** `runBatch` 每一步先执行模型返回的工具调用（`dispatch_worker` 成功才把真实 task id 记入本轮 `dispatched`），再校验模型文本：若文本引用真实形态 `task_<时间戳>_<随机>` 但不存在于任务表/本轮 `dispatched`，且没有明确说「没找到/不存在」；或本轮没有任何真实派活、同会话也没有活跃任务可指代，却声称已完成派活（如「已派出」「已经在后台查」「已换档重新派了」「任务在跑」），则视为未落地声明，不调用 `deps.reply()`，改为向消息追加 `system` 纠偏提示 `DISPATCH_CLAIM_REPAIR` 要求模型重说；最多修复 2 次，仍受 `routerMaxSteps` 限制。重试用尽仍不落地时，由程序发送 `⚠️ 调度校验…` 诚实提示，不把编造 task id 写入回复或会话落盘；`onTurn().dispatched` 只包含真实创建的任务 id。**边界**：流式增量（`stream_delta`）在拦截前可能短暂展示，最终正式回复与落盘轨迹不含被拦截文本；程序不保证模型一定采纳纠偏，但不会在未派出时向用户声称已派出。
+
 **落盘只留主干。** 一轮结束时 `trunkOnly()` 过滤：丢掉 `system` 与 `tool` 消息；带 `tool_calls` 的 assistant 消息只保留其中的说明文字（没有文字则丢）；空 assistant 回复丢掉。结果保存在 `RouterSession.threadId` 对应的会话文件；下一轮从磁盘恢复并重新拼系统提示词，系统提示词不入盘。细节靠 `read_task` 按 id 召回。
 
 **积压即批处理，不设时间窗。** `offer(event)` 只把事件压入队列；若当前没有在跑的推理就立即 `drain()`。`loop()` 每轮取队首事件的 Thread，**只合并同一 Thread 的积压事件**为一批（不混批不同会话，避免回复串台）；不同 Thread 的事件留在队列里下一批处理。第一批在空闲时立即开始，不等待凑数；推理期间到达的事件自然积压进下一轮。队列深度 `pendingCount()`、上一批条数 `lastBatchSize`、累计轮数 `turnCount`、是否忙 `busy` 均可观测。`hasQueuedForThread(threadId)` 用于判断某 Thread 是否还有待处理事件。
@@ -248,6 +250,7 @@ Router 侧触发路径（**只在 `post()` 的 `llm` 路径**）：准入结果�
 | **SERIAL-01** | 同一 `threadId` 的所有任务必须经唯一执行入口 `runTask` 按到达顺序串行执行（先替换 `threadChain` 队尾再等待），任意两次执行区间不得重叠，不得并发读-改-写覆盖会话历史。 | [`src/router.ts`](../../src/router.ts) 的 `runTask`、`runTaskExclusive`、`threadChain` | [`test/serial.test.ts`](../../test/serial.test.ts)：`8 条连发：全部跑完、按序、两两不重叠`；[`scripts/batch-probe.mjs`](../../scripts/batch-probe.mjs) 场景 A。**验证边界**：假模型进程内时间线断言，不含跨进程/多实例锁；历史缺陷闭环见 [INC-0001](../issues/incidents/INC-0001-same-session-overlap-after-ingest-bypassed-run-task.md)。 |
 | **SERIAL-02** | 不同 `threadId` 在 Worker 池容量内并行；排队期间预设 Worker 被占用时重新选空闲 Worker，抢不到则退回 `queued` 并 `emit`，不得双开同一 Worker。 | [`src/router.ts`](../../src/router.ts) 的 `pump`、`runTaskExclusive`、`workerBusy`、`threadBusy` | [`test/serial.test.ts`](../../test/serial.test.ts)：`不同会话并行，同一会话串行；并发峰值正好是 Worker 数`、`排队期间预设 Worker 被抢走时，重新挑空闲的，不双开`；[`scripts/batch-probe.mjs`](../../scripts/batch-probe.mjs) 场景 B/C。**验证边界**：单进程内存调度与假模型延迟，不证明真实慢响应模型下的端到端吞吐。 |
 | **DRAFT-01** | 投机候选结果必须先隔离在 `DraftStore`，未 `adopt` 前不作为正式任务结果通知用户、不进可见任务面板，且不应对外部环境或正式历史留下未授权副作用；`drop` 中止运行中任务。 | [`src/speculative.ts`](../../src/speculative.ts) 的 `DraftStore`；[`src/router.ts`](../../src/router.ts) 的 `speculate`、`adoptDraft`、`dropDraft`、`expireDrafts` | [`test/speculative.test.ts`](../../test/speculative.test.ts)：`结果就绪后进暂存，任务表里看不见`、`采用才转正：从这一刻起它是一件真发生过的事`、`丢掉：草稿消失，还在跑的连任务一起停`。**实现差距**（不降低目标要求）：当前源码无 `readOnly` 工具白名单强制，成功收尾仍追加同 Thread 内存 `histories`，且 `expireDrafts()` 因 `expire()` 先改状态而未中止运行中任务。 |
+| **DISPATCH-01** | 模型文本声称已派活必须与程序事实一致：没有真实 `dispatch_worker` 落地且无可指代活跃任务时，不得向用户声称已派出；引用真实形态但不存在的 task id 不得当作事实输出。未落地声明必须被拦截并触发有限次纠偏重说，重试用尽由程序发出诚实校验提示，不写入回复/会话落盘。 | [`src/router-session.ts`](../../src/router-session.ts) 的 `claimsUnlandedDispatch`、`runBatch`、`DISPATCH_CLAIM_REPAIR` | [`test/router-session.test.ts`](../../test/router-session.test.ts)：`识别两类真实失败文本：编造 taskId、没调工具却称已换档重派`、`真派发、将来意愿、否定与疑问都不误伤`、`模型声称已派活却没调工具：拦截不实回复，纠偏后真正派出`、`反复只说不派：重试用尽后给出诚实提示，不把编造的任务号交给用户`。**验证边界**：假模型脚本验证程序护栏；真实模型是否采纳纠偏不在单测保证内（程序兜底），流式草稿在拦截前可能短暂外显。 |
 
 ### 全量回归入口与运行证据
 
@@ -256,7 +259,7 @@ Router 侧触发路径（**只在 `post()` 的 `llm` 路径**）：准入结果�
 | 验证入口 | 覆盖的契约点 |
 | --- | --- |
 | [`test/intake.test.ts`](../../test/intake.test.ts) | 纯函数三档与准入表；bot 与系统触发；`claim` 幂等与台账回查；白名单不叫醒模型、重投只处理一次；凭据字段；`off`/`observe`；`policyVersion` 变化与 `revalidate`；`findResumable`（任何人续接、bot 不唤醒、被叫停不复活、策略变更点名受影响）；`renderReminder` 现场信息；`renderPolicy` 每轮更新；机械判据硬拦与 `instruction` 不硬拦；`validateRules` 四类坏规则与 `setIntake` 拒绝落地 |
-| [`test/router-session.test.ts`](../../test/router-session.test.ts) | `renderBatch` 单条/多条与回调截断；`trunkOnly` 只留主干；直答不派活；`dispatch_worker` 回填 taskId；忙时积压合并为一次模型调用；派活说明文字保留；模型异常后会话继续；llm 形态派活→回调→统一汇报；同 Thread 在跑时直通不唤醒模型；`program` 形态不创建常驻会话 |
+| [`test/router-session.test.ts`](../../test/router-session.test.ts) | `renderBatch` 单条/多条与回调截断；`trunkOnly` 只留主干；直答不派活；`dispatch_worker` 回填 taskId；忙时积压合并为一次模型调用；派活说明文字保留；模型异常后会话继续；llm 形态派活→回调→统一汇报；同 Thread 在跑时直通不唤醒模型；`program` 形态不创建常驻会话；未落地派活声明的识别、拦截、纠偏重试与诚实兜底（`DISPATCH-01`） |
 | [`test/planner.test.ts`](../../test/planner.test.ts) | 并列切分、单件事不拆、过短误拆、顺序表达（然后/先再）与依赖指代不拆、模型规划与过度拆分拦截、非法 JSON 回退、`off`/`heuristic` 不调模型；Router 拆成独立 Thread 并聚合；同会话串行/跨会话并行；会话落盘与工具中间态不落盘 |
 | [`test/serial.test.ts`](../../test/serial.test.ts) | 8 条连发按序、两两不重叠（只看时间线不看内部标志）；不同会话并发峰值等于 Worker 数；排队期间 Worker 名额被占用不双开 |
 | [`test/speculative.test.ts`](../../test/speculative.test.ts) | 草稿就绪不进可见任务表；adopt 转正；drop 连带中止运行中任务；运行中不能采用且原因明确；失败不留空壳；TTL 常量与 `expire`；面板状态 |
