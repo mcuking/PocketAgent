@@ -50,6 +50,7 @@ import { planTasks, type PlannerMode, type TaskPlan } from "./planner.js";
 import { compactHistory, DEFAULT_BUDGET, type ContextBudget } from "./context.js";
 import { RouterSession, type RouterTurnInfo } from "./router-session.js";
 import type { ObservedEvent } from "./router-session.js";
+import type { DurableEventInbox } from "./event-inbox.js";
 import { JobManager, renderJobEvent, type JobInfo } from "./jobs.js";
 import { TaskTrace, type TraceEntry } from "./trace.js";
 import { GuidanceQueue } from "./guidance.js";
@@ -106,6 +107,11 @@ export interface RouterOptions {
   onReply?: (text: string, info: RouterTurnInfo) => void;
   /** llm 模式下 Router 单轮最多几次模型调用（默认 6） */
   routerMaxSteps?: number;
+  /**
+   * 持久化事件收件箱（可选，llm 模式用）：交给常驻 RouterSession 做入队落盘、
+   * 完成后标 done 与启动重放；不传时 RouterSession 仍是纯内存队列。
+   */
+  eventInbox?: DurableEventInbox;
   /** 每次派活前取一份上下文（长期记忆摘要），避免调度决策脱离事实 */
   notes?: (ctx?: { query?: string; threadId?: string }) => Promise<string[]> | string[];
   /** Router 会话本身出错时通知（模型不可用等）；不影响后续事件 */
@@ -225,6 +231,7 @@ export class Router {
   private onRouterError?: (err: Error) => void;
   private onRouterTurn?: (info: RouterTurnInfo) => void;
   private routerSession?: RouterSession;
+  private eventInbox?: DurableEventInbox;
   /** llm 模式下自动分配的会话序号 */
   private autoThreadSeq = 0;
   /** 事件观测环：直通给 Worker 的事件 Router 也留一份，用于 read_events */
@@ -329,6 +336,7 @@ export class Router {
     this.notesProvider = opts.notes;
     this.onRouterError = opts.onRouterError;
     this.onRouterTurn = opts.onRouterTurn;
+    this.eventInbox = opts.eventInbox;
     this.interrupted = opts.tasks?.loadInterrupted() ?? [];
     this.admit = opts.admit ?? defaultAdmission;
     this.intake = { ...DEFAULT_INTAKE, ...(opts.intake ?? {}) };
@@ -373,6 +381,16 @@ export class Router {
       for (const off of this.subs.values()) off();
       this.subs.clear();
     }
+  }
+
+  /**
+   * 启动时恢复上次进程遗留的 pending 事件：仅 llm 形态需要常驻会话，
+   * program 形态不创建会话、直接返回 0（事件仍留在磁盘上，等切到 llm 再恢复）。
+   * 返回本次实际放回内存队列的条数；重放走正常 drain，回复经 onReply/SSE 广播。
+   */
+  resumePendingEvents(): number {
+    if (this.mode !== "llm") return 0;
+    return this.ensureRouterSession().replayPending();
   }
 
   /** 运行时补齐下发参数（CLI 先建 Router、后建权限与工具，只能后挂） */
@@ -1266,6 +1284,7 @@ export class Router {
           }
           this.onRouterError?.(err);
         },
+        eventInbox: this.eventInbox,
       });
       for (const item of this.pendingBypassed.splice(0, this.pendingBypassed.length)) {
         this.routerSession.noteBypassed(

@@ -26,6 +26,7 @@ import type { ToolContext, ToolRegistry } from "./tools.js";
 import { compactHistory, DEFAULT_BUDGET, type ContextBudget } from "./context.js";
 import { JOB_TOOLS } from "./agent.js";
 import type { JobManager } from "./jobs.js";
+import { eventKey, type DurableEventInbox } from "./event-inbox.js";
 
 /** 一轮调度结束后的度量，供日志与测试观察批处理是否生效 */
 export interface RouterTurnInfo {
@@ -97,6 +98,12 @@ export interface RouterSessionDeps {
     assistantText: string;
     threadId?: string;
   }) => void;
+  /**
+   * 持久化事件收件箱（可选）：入队先落盘并按 triggerId ?? id 去重，
+   * 批次成功后标 done，启动时可用 replayPending 恢复上次未处理的事件。
+   * 不注入时行为与改造前完全一致（纯内存队列）。
+   */
+  eventInbox?: DurableEventInbox;
 }
 
 /** Router 观测到的一条事件：知道「有这件事、投给了几个 Worker」，细节按 id 取 */
@@ -113,6 +120,8 @@ export interface ObservedEvent {
 interface QueuedEvent {
   event: AgentEvent;
   at: number;
+  /** 持久化收件箱里的去重键；仅内存队列时可缺省（按 eventKey(event) 现算） */
+  key?: string;
 }
 
 const ROUTER_PROMPT = `你是 PocketAgent 的 Router，一个常驻的调度中枢。用户面对的始终只有你。
@@ -481,6 +490,8 @@ export class RouterSession {
   private deps: RouterSessionDeps;
   private queue: QueuedEvent[] = [];
   private running: Promise<void> | null = null;
+  /** 当前批次已从内存队列取出、但尚未成功结束的事件 key（防 replay 与在途批次重复） */
+  private inFlightKeys = new Set<string>();
   private messages: ChatMessage[] | null = null;
   /** 本轮批事件涉及的会话（回复登记归属用） */
   private batchThreadIds: string[] = [];
@@ -516,10 +527,69 @@ export class RouterSession {
     this.tools = [...MANAGEMENT_TOOLS, ...local, ...(deps.jobs ? JOB_TOOLS : [])];
   }
 
-  /** 投一条事件进队列；Router 空闲就立刻开始处理 */
+  /**
+   * 投一条事件进队列；Router 空闲就立刻开始处理。
+   *
+   * 配置了 eventInbox 时先落盘：同 key 已 pending/done（重复投递或重启后重投）直接忽略，
+   * 既不进内存队列也不唤醒模型。落盘失败（或 pending 到顶被明确拒绝）时通过 onError
+   * 报告后仍 fail-open 入内存队列——可用性优先：磁盘写不进去时宁可少一层重启保护，
+   * 也不能让用户已经发来的事件凭空消失。代价是这类事件没有持久化去重/恢复保障。
+   */
   offer(event: AgentEvent): void {
-    this.queue.push({ event, at: Date.now() });
+    const key = eventKey(event);
+    const inbox = this.deps.eventInbox;
+    if (inbox) {
+      try {
+        const result = inbox.enqueue(event);
+        if (result.duplicate) return;
+        if (!result.accepted) {
+          // pending 上限等明确拒绝：不静默丢事件，报告后按 fail-open 走内存队列
+          this.deps.onError?.(
+            new Error(`事件未被持久化收件箱接受（${result.reason ?? "未知原因"}），已退回内存队列：${result.key}`),
+            event.threadId,
+          );
+        }
+      } catch (err) {
+        this.deps.onError?.(err instanceof Error ? err : new Error(String(err)), event.threadId);
+      }
+    }
+    this.pushQueued(event, key);
+  }
+
+  /** 内部入队：只进内存队列并启动 drain，不重复走持久化去重逻辑 */
+  private pushQueued(event: AgentEvent, key = eventKey(event)): void {
+    this.queue.push({ event, at: Date.now(), key });
     if (!this.running) void this.drain().catch(() => {});
+  }
+
+  /**
+   * 把持久化收件箱里仍 pending、且不在当前内存队列/在途批次里的事件按入队顺序放回队列。
+   * 返回本次实际重放的条数；已 done 的事件不在 pendingEvents 里，重复 key 不会二次入队。
+   * 重放后由 drain 正常处理，成功后标记 done；失败则继续留在 pending 等下次显式恢复。
+   */
+  replayPending(): number {
+    const inbox = this.deps.eventInbox;
+    if (!inbox) return 0;
+    let pending: AgentEvent[];
+    try {
+      pending = inbox.pendingEvents();
+    } catch (err) {
+      this.deps.onError?.(err instanceof Error ? err : new Error(String(err)));
+      return 0;
+    }
+    const known = new Set<string>();
+    for (const q of this.queue) known.add(q.key ?? eventKey(q.event));
+    for (const key of this.inFlightKeys) known.add(key);
+    let replayed = 0;
+    for (const event of pending) {
+      const key = eventKey(event);
+      if (known.has(key)) continue;
+      known.add(key);
+      this.queue.push({ event, at: Date.now(), key });
+      replayed++;
+    }
+    if (replayed > 0 && !this.running) void this.drain().catch(() => {});
+    return replayed;
   }
 
   /**
@@ -587,12 +657,16 @@ export class RouterSession {
       }
       this.lastBatch = batch.length;
       this.turns++;
+      const batchKeys = batch.map((q) => q.key ?? eventKey(q.event));
+      for (const key of batchKeys) this.inFlightKeys.add(key);
       try {
         await this.runBatch(batch);
       } catch (err) {
         // 一条事件处理失败不能让常驻会话停摆
         const errThread = batch.find((q) => q.event.threadId)?.event.threadId;
         this.deps.onError?.(err instanceof Error ? err : new Error(String(err)), errThread);
+      } finally {
+        for (const key of batchKeys) this.inFlightKeys.delete(key);
       }
     }
   }
@@ -691,6 +765,16 @@ export class RouterSession {
     // 落盘只留主干：下一轮从「人说了什么 / 我说了什么」继续
     this.messages = trunkOnly(messages.filter((m) => m.role !== "system"));
     this.deps.sessions?.save(this.threadId, this.messages);
+    // 批次成功结束才把事件标 done：失败批次留在 pending，等重启/显式 replay 重试
+    if (this.deps.eventInbox) {
+      try {
+        this.deps.eventInbox.markDone(batch.map((q) => q.key ?? eventKey(q.event)));
+      } catch (err) {
+        // 只报告、不阻断已经生成的回复与后续 onUserExchange/onTurn；
+        // 不传 threadId：避免上层 onError 把它当成「模型请求失败」再给用户发一条误导提示
+        this.deps.onError?.(err instanceof Error ? err : new Error(String(err)));
+      }
+    }
     if (userQuery) {
       this.deps.onUserExchange?.({
         userText: userQuery,
@@ -1139,11 +1223,14 @@ export class RouterSession {
       if (!jobs) return await spec.run(args, local.context);
       // 与 Worker 走同一道闸门：危险命令照样拦、该审批照样问。
       // 绕过它等于给调度层开了一个没有审批的后门。
-      const verdict = await local.permissions?.check({
-        tool: name,
-        summary: `执行命令：${command.slice(0, 120)}`,
-        args,
-      });
+      const verdict = await local.permissions?.check(
+        {
+          tool: name,
+          summary: `执行命令：${command.slice(0, 120)}`,
+          args,
+        },
+        { threadId: this.batchThreadIds[0] ?? local.context.threadId },
+      );
       if (verdict?.decision === "deny") {
         return `已被拒绝：${verdict.reason ?? "用户不允许"}。不要重复调用，换个方式或说明做不了。`;
       }
@@ -1174,7 +1261,10 @@ export class RouterSession {
     } catch {
       // 摘要失败不影响执行
     }
-    const verdict = await local.permissions?.check({ tool: name, summary, args });
+    const verdict = await local.permissions?.check(
+      { tool: name, summary, args },
+      { threadId: this.batchThreadIds[0] ?? local.context.threadId },
+    );
     if (verdict?.decision === "deny") {
       return `已被拒绝：${verdict.reason ?? "用户不允许"}。不要重复调用，换个方式或说明做不了。`;
     }
