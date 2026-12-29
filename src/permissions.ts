@@ -31,18 +31,57 @@ export interface PermissionContext {
   taskId?: string;
   /** 发起工具调用的会话 id */
   threadId?: string;
+  /**
+   * 审批模式偏好：
+   *  - `defer`（默认）：走注入的审批钩子；serve 下 ask 工具会挂起为 deferred 票据并结束 Run；
+   *  - `blocking`：没有 ReAct 检查点可保存的调用点（例如 Router 调度层自己动手调工具）强制走
+   *    阻塞式审批（`PermissionManager` 的 blockingApproval，若配置了），保持改造前的等待语义。
+   */
+  approvalMode?: "defer" | "blocking";
 }
 
-/** 由 CLI/UI 实现：弹出一次审批交互 */
+/**
+ * 审批结果：
+ *  - `allow` / `deny` / `always`：用户当场给出决定（CLI 终端、旧调用点）；
+ *  - `{ deferred: true; ticketId }`：审批被挂起为延迟票据，当前调用不执行、不等待，
+ *    由上层保存检查点并结束 Run，审批结果稍后以事件回来再恢复。
+ */
+export type ApprovalDecision = Decision | "always" | { deferred: true; ticketId: string };
+
+/** 由 CLI/UI 实现：弹出一次审批交互（或登记延迟审批票据） */
 export type ApprovalHandler = (
   req: PermissionRequest,
   ctx?: PermissionContext,
-) => Promise<Decision | "always">;
+) => Promise<ApprovalDecision>;
+
+/** 判断审批结果是不是「已挂起为延迟票据」 */
+export function isDeferredApproval(
+  value: unknown,
+): value is { deferred: true; ticketId: string } {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    (value as { deferred?: unknown }).deferred === true
+  );
+}
 
 export interface PermissionOutcome {
   decision: Decision;
   /** 拒绝原因（回灌给模型） */
   reason?: string;
+  /**
+   * 本次调用已被挂起等待用户确认（decision 恒为 deny，绝不执行）。
+   * Worker 据此抛出 DeferredToolCallError 保存检查点；普通调用方忽略它即可按拒绝处理。
+   */
+  deferred?: { ticketId: string };
+}
+
+export interface PermissionManagerOptions {
+  /**
+   * 阻塞式审批钩子。仅当调用点显式传 `ctx.approvalMode === "blocking"` 时使用；
+   * 不传则回退到主审批钩子（旧行为：主钩子本身就是阻塞式的）。
+   */
+  blockingApproval?: ApprovalHandler;
 }
 
 /** 危险命令黑名单：不进审批，直接拒绝 */
@@ -70,14 +109,24 @@ export class PermissionManager {
   /** 本会话内「总是允许」的工具集合，不落盘 */
   private sessionAllow = new Set<string>();
   private approval?: ApprovalHandler;
+  private blockingApproval?: ApprovalHandler;
 
-  constructor(policies: Record<string, PermissionAction>, approval?: ApprovalHandler) {
+  constructor(
+    policies: Record<string, PermissionAction>,
+    approval?: ApprovalHandler,
+    opts: PermissionManagerOptions = {},
+  ) {
     this.policies = policies;
     this.approval = approval;
+    this.blockingApproval = opts.blockingApproval;
   }
 
   setApprovalHandler(handler: ApprovalHandler | undefined): void {
     this.approval = handler;
+  }
+
+  setBlockingApprovalHandler(handler: ApprovalHandler | undefined): void {
+    this.blockingApproval = handler;
   }
 
   setPolicy(tool: string, action: PermissionAction): void {
@@ -118,18 +167,34 @@ export class PermissionManager {
       return { decision: "allow" };
     }
 
-    if (!this.approval) {
+    // 没有检查点可挂起的调用点（Router 调度层自己调工具）强制走阻塞审批；
+    // 其余情况走主审批钩子（serve 下是 deferred）。
+    const handler =
+      ctx.approvalMode === "blocking" && this.blockingApproval ? this.blockingApproval : this.approval;
+    if (!handler) {
       // 无交互界面（脚本/测试）时按拒绝处理，绝不放行
       this.audit(req, "deny", "无审批通道", started, ctx);
       return { decision: "deny", reason: "当前环境无法弹出审批，已拒绝" };
     }
 
-    const pending = Promise.resolve().then(() => this.approval!(req, ctx));
+    const pending = Promise.resolve().then(() => handler(req, ctx));
     const answer = await raceWithAbort(pending, ctx.signal);
     // 审批期间任务被取消：即使审批端稍后点了允许，也按失败关闭处理，绝不执行
     if (answer === "aborted" || ctx.signal?.aborted) {
       this.audit(req, "deny", "审批期间任务已中止", started, ctx);
       return { decision: "deny", reason: "任务已中止，未执行该操作" };
+    }
+    if (isDeferredApproval(answer)) {
+      // 审批被挂起为延迟票据：本次不执行、不写 sessionAllow，把票据 id 交给上层保存检查点
+      if (!answer.ticketId) {
+        this.audit(req, "deny", "审批期间任务已中止", started, ctx);
+        return { decision: "deny", reason: "任务已中止，未执行该操作" };
+      }
+      this.audit(req, "deny", `已挂起等待用户确认（票据 ${answer.ticketId}）`, started, ctx, {
+        deferred: true,
+        ticketId: answer.ticketId,
+      });
+      return { decision: "deny", deferred: { ticketId: answer.ticketId }, reason: "等待用户确认" };
     }
     if (answer === "always") {
       this.sessionAllow.add(req.tool);
@@ -144,12 +209,85 @@ export class PermissionManager {
     return { decision: "deny", reason: "用户拒绝执行该操作" };
   }
 
+  /**
+   * 恢复已挂起的调用时的权限复核：审批结果从检查点/事件回来，但真正执行前仍必须重过一遍闸门。
+   *
+   * 绝不只是“凭检查点直接执行”：
+   *  - 任务已中止 → 拒绝；
+   *  - 策略在这期间被改成 deny → 拒绝（用户放行过也不能越过新策略）；
+   *  - run_shell 危险命令黑名单 → 拒绝（即使审批端点了允许）；
+   *  - `always` 写入同一 PermissionManager 实例的 sessionAllow，后续同名工具不再询问；
+   *  - `allow` 仅本次生效，不写 sessionAllow；
+   *  - `deny` 返回可回灌给模型的原因（用户拒绝 / 审批超时 / 已取消说明由 reason 传入）。
+   */
+  async checkResolved(
+    req: PermissionRequest,
+    answer: ApprovalDecision,
+    ctx: PermissionContext = {},
+    reason?: string,
+  ): Promise<PermissionOutcome> {
+    const started = Date.now();
+    const policy = this.policies[req.tool] ?? "ask";
+
+    if (ctx.signal?.aborted) {
+      this.audit(req, "deny", "任务已中止", started, ctx);
+      return { decision: "deny", reason: "任务已中止，未执行该操作" };
+    }
+    if (policy === "deny") {
+      this.audit(req, "deny", "策略禁止", started, ctx);
+      return { decision: "deny", reason: `工具 ${req.tool} 已被策略禁止` };
+    }
+    if (req.tool === "run_shell") {
+      const command = String((req.args as { command?: string })?.command ?? "");
+      const screen = screenCommand(command);
+      if (!screen.ok) {
+        this.audit(req, "deny", `危险命令：${screen.reason}`, started, ctx);
+        return { decision: "deny", reason: `命令被安全策略拒绝（${screen.reason}）` };
+      }
+    }
+
+    if (isDeferredApproval(answer)) {
+      // 恢复路径不接受新的挂起：按失败关闭处理（正常调用链不会走到这里）
+      if (!answer.ticketId) {
+        this.audit(req, "deny", "审批结果无效", started, ctx);
+        return { decision: "deny", reason: "审批结果无效，已拒绝" };
+      }
+      // 已是 deferred 结果不再二次挂起：本次按 deny 结束，票据保持原样交由上层处理
+      this.audit(req, "deny", "审批结果仍为挂起状态，未执行", started, ctx, {
+        deferred: true,
+        ticketId: answer.ticketId,
+      });
+      return {
+        decision: "deny",
+        deferred: { ticketId: answer.ticketId },
+        reason: "等待用户确认",
+      };
+    }
+    if (answer === "deny") {
+      const why = reason?.trim() || "用户拒绝执行该操作";
+      this.audit(req, "deny", why, started, ctx);
+      return { decision: "deny", reason: why };
+    }
+    if (answer === "always") {
+      this.sessionAllow.add(req.tool);
+      this.audit(req, "allow", "用户选择本会话总是允许（恢复审批）", started, ctx);
+      return { decision: "allow" };
+    }
+    if (answer === "allow") {
+      this.audit(req, "allow", "用户本次允许（恢复审批）", started, ctx);
+      return { decision: "allow" };
+    }
+    this.audit(req, "deny", "审批结果无效", started, ctx);
+    return { decision: "deny", reason: "审批结果无效，已拒绝" };
+  }
+
   private audit(
     req: PermissionRequest,
     decision: Decision,
     reason: string,
     started: number,
     ctx: PermissionContext = {},
+    extra?: Record<string, unknown>,
   ): void {
     try {
       const line = JSON.stringify({
@@ -162,6 +300,7 @@ export class PermissionManager {
         ms: Date.now() - started,
         ...(ctx.taskId ? { taskId: ctx.taskId } : {}),
         ...(ctx.threadId ? { threadId: ctx.threadId } : {}),
+        ...(extra ?? {}),
       });
       fs.appendFileSync(auditPath(), line + "\n", "utf8");
     } catch {

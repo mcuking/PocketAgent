@@ -50,11 +50,19 @@ import { planTasks, type PlannerMode, type TaskPlan } from "./planner.js";
 import { compactHistory, DEFAULT_BUDGET, type ContextBudget } from "./context.js";
 import { RouterSession, type RouterTurnInfo } from "./router-session.js";
 import type { ObservedEvent } from "./router-session.js";
-import type { DurableEventInbox } from "./event-inbox.js";
+import { eventKey, type DurableEventInbox } from "./event-inbox.js";
+import type { RunMemoryStore } from "./run-memory.js";
 import { JobManager, renderJobEvent, type JobInfo } from "./jobs.js";
 import { TaskTrace, type TraceEntry } from "./trace.js";
 import { GuidanceQueue } from "./guidance.js";
-import type { ToolEvent } from "./agent.js";
+import { DeferredToolCallError, type DeferredResumeState, type ToolEvent } from "./agent.js";
+import {
+  DeferredCheckpointStore,
+  hashApprovalArgs,
+  type DeferredCheckpoint,
+  type DeferredDecision,
+} from "./deferred-checkpoints.js";
+import type { ApprovalTicket } from "./approvals.js";
 
 /** program = 程序分发（默认，兼容脚本）；llm = 常驻模型调度会话 */
 export type RouterMode = "program" | "llm";
@@ -80,6 +88,8 @@ export interface RouterOptions {
   scheduler?: Scheduler;
   /** 个人场景技能包目录（P10，按需向 Worker 展示技能索引） */
   skills?: SkillRegistry;
+  /** 跨 Run 记忆文件层（可选）：instructions / progress / reported，每轮注入并自动记录 */
+  runMemory?: RunMemoryStore;
   /** 主动式管家实例（P11，供早晚简报、目标心跳与免打扰查询/配置使用） */
   butler?: ProactiveButler;
   workers: WorkerHandle[];
@@ -129,6 +139,18 @@ export interface RouterOptions {
    * 单机场景全部默认值即"谁说话都算明确请求"，行为与不设准入完全一致。
    */
   intake?: IntakePolicy;
+  /**
+   * 延迟审批检查点存储（serve 传文件型 `DeferredCheckpointStore(stateDir/deferred.json)`）。
+   * 不传时退回纯内存实例：进程内仍可挂起/恢复，但重启后丢失（测试与无状态调用点友好）。
+   */
+  deferredApprovals?: DeferredCheckpointStore;
+  /**
+   * 撤销 pending 的 deferred 审批票据（serve 接 `ApprovalBroker.cancelDeferred`）。
+   * blocked 任务被 abortTask/删除会话时调用，保证迟到审批无法恢复已取消的任务。
+   */
+  onCancelDeferred?: (ticketId: string) => void;
+  /** 任务因 ask 工具挂起为 blocked 时通知（观测/CLI/UI） */
+  onDeferred?: (task: Task, ticketId: string) => void;
 }
 
 export interface CompactInfo {
@@ -215,6 +237,7 @@ export class Router {
   private todoStore?: PersonalTodoStore;
   private scheduler?: Scheduler;
   private skills?: SkillRegistry;
+  private runMemory?: RunMemoryStore;
   private butler?: ProactiveButler;
   private workers: WorkerHandle[];
   private maxActiveThreads: number;
@@ -273,6 +296,28 @@ export class Router {
   private traces = new Map<string, TaskTrace>();
   /** 每个任务的立即指示通道：纠偏下一步生效，不排队等这一轮结束 */
   private guidance = new Map<string, GuidanceQueue>();
+  /** 延迟审批检查点（见 src/deferred-checkpoints.ts） */
+  private deferredApprovals: DeferredCheckpointStore;
+  private onCancelDeferred?: (ticketId: string) => void;
+  private onDeferred?: (task: Task, ticketId: string) => void;
+  /**
+   * threadId -> 正在等待用户审批的票据 id。
+   * blocked 任务已结束本轮 Run、不在 threadBusy 里，所以串行保护要单独记：
+   * pump 跳过这些会话，Fast Path 事件/steer 排出的同会话任务都必须等恢复/取消后再轮到。
+   */
+  private deferredThreads = new Map<string, string>();
+  /** taskId -> 等待中/恢复中的票据 id：取消与清理时据此定位检查点 */
+  private deferredTaskTickets = new Map<string, string>();
+  /** 已决定恢复、正在等 Worker 或正在跑恢复 Run 的任务/会话（恢复期间同会话仍不可并发） */
+  private resumingTasks = new Set<string>();
+  private resumingThreads = new Set<string>();
+  /** resumeDeferredApproval 的等待者：恢复 Run 结束（done/failed/再次 blocked）后兑现 */
+  private recoveryWaiters = new Map<string, () => void>();
+  /**
+   * 极窄竞态兜底：审批结果在检查点落盘之前就被同步决定（decide 先于 save 完成）时，
+   * 先把 resolved 票据暂存在这里；检查点保存后立刻补一次 notifyApprovalResolved。
+   */
+  private earlyApprovalResolutions = new Map<string, ApprovalTicket>();
 
   private tasks = new Map<string, Task>();
   /** 每个任务的中止控制器（Watchdog 硬超时用） */
@@ -316,6 +361,7 @@ export class Router {
     this.todoStore = opts.todoStore;
     this.scheduler = opts.scheduler;
     this.skills = opts.skills;
+    this.runMemory = opts.runMemory;
     this.butler = opts.butler;
     this.workers = opts.workers;
     this.maxActiveThreads = opts.maxActiveThreads ?? 5;
@@ -341,6 +387,9 @@ export class Router {
     this.admit = opts.admit ?? defaultAdmission;
     this.intake = { ...DEFAULT_INTAKE, ...(opts.intake ?? {}) };
     this.intakeVersion = policyVersion(this.intake);
+    this.deferredApprovals = opts.deferredApprovals ?? new DeferredCheckpointStore();
+    this.onCancelDeferred = opts.onCancelDeferred;
+    this.onDeferred = opts.onDeferred;
 
     // Router 自己起的后台命令（owner=router）跑完后作为事件回到调度会话；
     // Worker 内部的命令由它自己的循环等结果，不往 Router 这里搅。
@@ -427,20 +476,29 @@ export class Router {
   }
 
   private async resolveNotes(query: string, threadId?: string): Promise<string[] | undefined> {
-    if (this.notesProvider) {
-      return await this.notesProvider({ query, threadId });
-    }
     const lines: string[] = [];
-    if (this.memoryStore) {
-      const scope = threadId ? this.scopeFor(threadId) : undefined;
-      // P19：异步预取远程查询向量；失败时静默降级为本地特征哈希
-      if (query.trim()) {
-        await this.memoryStore.primeQueryVector(query);
+    if (this.notesProvider) {
+      lines.push(...((await this.notesProvider({ query, threadId })) ?? []));
+    } else {
+      if (this.memoryStore) {
+        const scope = threadId ? this.scopeFor(threadId) : undefined;
+        // P19：异步预取远程查询向量；失败时静默降级为本地特征哈希
+        if (query.trim()) {
+          await this.memoryStore.primeQueryVector(query);
+        }
+        lines.push(...this.memoryStore.buildContextNotes(query, scope));
       }
-      lines.push(...this.memoryStore.buildContextNotes(query, scope));
+      if (this.skills) {
+        lines.push(...this.skills.buildCatalogLines());
+      }
     }
-    if (this.skills) {
-      lines.push(...this.skills.buildCatalogLines());
+    // 跨 Run 记忆（独立指令 / 任务进度 / 已报告清单）：每次 Run 现读，失败绝不阻断调度或干活
+    if (this.runMemory) {
+      try {
+        lines.push(...this.runMemory.buildContext(threadId, { query }));
+      } catch {
+        // 记忆文件损坏/读取失败时降级为无跨 Run 记忆
+      }
     }
     return lines.length > 0 ? lines : undefined;
   }
@@ -594,6 +652,23 @@ export class Router {
     }
   }
 
+  /**
+   * 该会话（或它派出的任务）是否正卡在审批上/恢复中。
+   * 用于避免新事件/排队任务把“等待授权”的思考态覆盖成“正在思考…/正在执行任务…”。
+   */
+  private threadWaitingApproval(threadId: string): boolean {
+    if (this.deferredThreads.has(threadId) || this.resumingThreads.has(threadId)) return true;
+    for (const t of this.tasks.values()) {
+      if (
+        (t.status === "blocked" || this.resumingTasks.has(t.id)) &&
+        (t.threadId === threadId || t.originThreadId === threadId)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /** 获取指定会话正在流式吐字中的实时草稿与思考流（供 /sync 轮询与切页恢复） */
   getThreadStreaming(threadId: string): { content: string; reasoning: string } | null {
     return this.streamingDrafts.get(threadId) ?? null;
@@ -617,7 +692,7 @@ export class Router {
   private hasActiveTaskForUiThread(uiThread: string): boolean {
     for (const t of this.tasks.values()) {
       if (
-        (t.status === "running" || t.status === "queued") &&
+        (t.status === "running" || t.status === "queued" || t.status === "blocked") &&
         (t.threadId === uiThread || t.originThreadId === uiThread)
       ) {
         return true;
@@ -634,6 +709,12 @@ export class Router {
   private emitReply(threadId: string, text: string, reasoning?: string): void {
     const at = Date.now();
     this.streamingDrafts.delete(threadId);
+    // 已报告清单：终态回复统一出口（RouterSession 回复与 program 模式 Worker 结果都会经过这里）
+    try {
+      this.runMemory?.recordReported(threadId, text, { kind: "reply", at });
+    } catch {
+      // 跨 Run 记忆写入失败不能影响用户收到回复
+    }
     this.appendTranscript(threadId, {
       role: "assistant",
       content: text,
@@ -748,6 +829,24 @@ export class Router {
       if (t.threadId === from) t.threadId = to;
       if (t.originThreadId === from) t.originThreadId = to;
     }
+    // 延迟审批：blocked/恢复中的会话标记与检查点里的任务快照也要跟着改名，
+    // 否则恢复出来的任务会回到旧会话名、同会话串行保护也会脱靶。
+    const deferredTicket = this.deferredThreads.get(from);
+    if (deferredTicket) {
+      this.deferredThreads.delete(from);
+      this.deferredThreads.set(to, deferredTicket);
+    }
+    if (this.resumingThreads.delete(from)) this.resumingThreads.add(to);
+    for (const rec of this.deferredApprovals.list()) {
+      if (rec.task.threadId !== from && rec.task.originThreadId !== from) continue;
+      this.deferredApprovals.update(rec.ticketId, {
+        task: {
+          ...rec.task,
+          ...(rec.task.threadId === from ? { threadId: to } : {}),
+          ...(rec.task.originThreadId === from ? { originThreadId: to } : {}),
+        },
+      });
+    }
     for (const fn of this.activityListeners) {
       fn({ type: "session_renamed", oldThreadId: from, newThreadId: to });
     }
@@ -763,9 +862,23 @@ export class Router {
     for (const t of this.tasks.values()) {
       if (
         (t.threadId === clean || t.originThreadId === clean) &&
-        (t.status === "running" || t.status === "queued")
+        (t.status === "running" || t.status === "queued" || t.status === "blocked")
       ) {
         this.abortTask(t.id, "会话已删除");
+      }
+    }
+    // 兜底：任务表里已经没有对应任务（例如重启前残留）的检查点也一并清掉并撤销票据
+    for (const rec of this.deferredApprovals.list()) {
+      if (rec.task.threadId !== clean && rec.task.originThreadId !== clean) continue;
+      if (this.deferredThreads.get(rec.task.threadId) === rec.ticketId) {
+        this.deferredThreads.delete(rec.task.threadId);
+      }
+      this.deferredTaskTickets.delete(rec.task.id);
+      this.deferredApprovals.remove(rec.ticketId);
+      try {
+        this.onCancelDeferred?.(rec.ticketId);
+      } catch {
+        // 撤销票据失败不影响会话删除
       }
     }
     this.transcripts.delete(clean);
@@ -789,6 +902,23 @@ export class Router {
   }
 
   private emit(task: Task): void {
+    // 任务进度：状态变化时顺手更新跨 Run 进度文件（同 id 重复调用幂等；失败不影响任务流转）
+    if (!task.hidden) {
+      try {
+        this.runMemory?.recordTask({
+          id: task.id,
+          threadId: task.threadId,
+          goal: task.goal,
+          status: task.status,
+          result: task.result,
+          updatedAt: task.updatedAt,
+          ...(task.modelTier ? { modelTier: task.modelTier } : {}),
+          ...(task.originThreadId ? { originThreadId: task.originThreadId } : {}),
+        });
+      } catch {
+        // 进度写入失败不能阻断任务状态广播与持久化
+      }
+    }
     for (const l of this.listeners) l(task);
     this.persist();
   }
@@ -835,6 +965,15 @@ export class Router {
       controller.abort(reason);
       return true;
     }
+    if (task && task.status === "blocked") {
+      this.cancelBlockedTask(task, reason);
+      return true;
+    }
+    if (task && task.status === "queued" && this.resumingTasks.has(task.id)) {
+      // 已决定恢复但还没抢到 Worker：按 blocked 取消处理，否则迟到审批/排队会把它又拉起来
+      this.cancelBlockedTask(task, reason);
+      return true;
+    }
     if (task && task.status === "queued") {
       task.status = "failed";
       task.result = reason;
@@ -847,6 +986,51 @@ export class Router {
       return true;
     }
     return false;
+  }
+
+  /**
+   * 取消一个 blocked（或待恢复）任务：
+   * 先置 stoppedByPerson 并移除检查点/deferredThreads，再撤销票据——cancelDeferred 会同步广播
+   * resolved，监听方可能立刻回调 notifyApprovalResolved；此时检查点已不存在，迟到审批绝不会恢复它。
+   */
+  private cancelBlockedTask(task: Task, reason: string): void {
+    const ticketId =
+      this.deferredTaskTickets.get(task.id) ?? this.deferredThreads.get(task.threadId);
+    if (ticketId && this.deferredThreads.get(task.threadId) === ticketId) {
+      this.deferredThreads.delete(task.threadId);
+    }
+    this.deferredTaskTickets.delete(task.id);
+    if (ticketId) this.deferredApprovals.remove(ticketId);
+    this.finishRecovery(task);
+    this.taskOpts.delete(task.id);
+    this.guidance.delete(task.id);
+    task.status = "failed";
+    task.result = reason;
+    task.waitingFor = undefined;
+    task.updatedAt = Date.now();
+    this.emit(task);
+    // 与 queued 任务取消一致：没人认领的后台作业交给 Router 补投，会话空了就退订
+    this.handOffJobs(task);
+    this.maybeConvergeThread(task.threadId);
+    if (ticketId) {
+      try {
+        this.onCancelDeferred?.(ticketId);
+      } catch {
+        // 撤销票据失败不影响任务终止：即使票据稍后超时/被点允许，检查点已不存在，不会恢复
+      }
+    }
+    const uiThread = task.originThreadId ?? task.threadId;
+    if (!this.hasActiveTaskForUiThread(uiThread)) this.emitThinking(uiThread, false);
+    this.pump();
+  }
+
+  /** 恢复 Run 结束：释放“正在恢复”标记并兑现 resumeDeferredApproval 的等待者 */
+  private finishRecovery(task: Task): void {
+    if (!this.resumingTasks.delete(task.id)) return;
+    this.resumingThreads.delete(task.threadId);
+    const waiter = this.recoveryWaiters.get(task.id);
+    this.recoveryWaiters.delete(task.id);
+    waiter?.();
   }
 
   /**
@@ -877,7 +1061,10 @@ export class Router {
         content: event.text,
         ...(event.images?.length ? { images: event.images } : {}),
       });
-      this.emitThinking(targetTh, true, "正在思考…");
+      // 该会话正在等审批时不要覆盖“等待授权”提示；事件会按 Fast Path 排进同会话队列，等恢复后再跑
+      if (!this.threadWaitingApproval(targetTh)) {
+        this.emitThinking(targetTh, true, "正在思考…");
+      }
     }
     // 事件带了项目就登记：同一个会话后续每一轮都沿用，不用每条消息都带
     if (event.threadId && typeof event.meta?.project === "string") {
@@ -1285,6 +1472,19 @@ export class Router {
           this.onRouterError?.(err);
         },
         eventInbox: this.eventInbox,
+        // 延迟审批结果事件：确定性恢复同一任务，绝不交给模型。
+        // 这里只负责把恢复任务排进调度器（检查点已持久化 decided，崩溃后由启动恢复接管），
+        // 不等待整个恢复 Run 结束——否则一条长任务会把 RouterSession 的全局事件队列堵住，
+        // 违背「审批等待期间 Worker 可以处理其它事件」的初衷。事件在排程后即可标 done。
+        onApprovalDecision: (event) => {
+          const meta = event.meta ?? {};
+          const ticketId = typeof meta.ticketId === "string" ? meta.ticketId : "";
+          if (!ticketId) return;
+          const raw = meta.decision;
+          const decision: DeferredDecision =
+            raw === "allow" || raw === "always" || raw === "deny" ? raw : "deny";
+          void this.resumeDeferredApproval(ticketId, decision).catch(() => {});
+        },
       });
       for (const item of this.pendingBypassed.splice(0, this.pendingBypassed.length)) {
         this.routerSession.noteBypassed(
@@ -1305,7 +1505,7 @@ export class Router {
   isBusy(): boolean {
     if (this.routerSession?.busy) return true;
     for (const t of this.tasks.values()) {
-      if (t.status === "running" || t.status === "queued") return true;
+      if (t.status === "running" || t.status === "queued" || t.status === "blocked") return true;
     }
     return false;
   }
@@ -1326,7 +1526,10 @@ export class Router {
       ...this.agentDefaults,
       ...(modelTier ? { modelTier } : {}),
     });
-    this.emitThinking(originThreadId ?? thread, true, "正在后台执行任务…");
+    // 派到正等审批/恢复中的会话时，别覆盖“等待授权”的提示（任务会排队等恢复后再跑）
+    if (!this.threadWaitingApproval(originThreadId ?? thread)) {
+      this.emitThinking(originThreadId ?? thread, true, "正在后台执行任务…");
+    }
     this.pump();
     return task;
   }
@@ -1338,7 +1541,8 @@ export class Router {
   steerTask(id: string, note: string): boolean {
     const task = this.tasks.get(id);
     if (!task) return false;
-    if (task.status !== "running" && task.status !== "queued") return false;
+    // blocked 任务也可排队 follow-up：会话被阻塞，新任务先 queued，等原任务恢复/取消后再轮到
+    if (task.status !== "running" && task.status !== "queued" && task.status !== "blocked") return false;
     this.memoryExtractor?.scheduleSteer({
       note,
       taskGoal: task.goal,
@@ -1351,7 +1555,10 @@ export class Router {
       task.originThreadId ? { originThreadId: task.originThreadId } : undefined,
     );
     this.taskOpts.set(followTask.id, this.taskOpts.get(id) ?? this.agentDefaults);
-    this.emitThinking(task.originThreadId ?? task.threadId, true, "正在执行补充要求…");
+    // blocked 时保持“等待授权”的提示，别让用户以为补充要求已经开跑
+    if (!this.threadWaitingApproval(task.originThreadId ?? task.threadId)) {
+      this.emitThinking(task.originThreadId ?? task.threadId, true, "正在执行补充要求…");
+    }
     this.pump();
     return true;
   }
@@ -1643,7 +1850,12 @@ export class Router {
 
   private hasActiveTask(threadId: string): boolean {
     for (const t of this.tasks.values()) {
-      if (t.threadId === threadId && (t.status === "running" || t.status === "queued")) return true;
+      if (
+        t.threadId === threadId &&
+        (t.status === "running" || t.status === "queued" || t.status === "blocked")
+      ) {
+        return true;
+      }
     }
     return false;
   }
@@ -1652,7 +1864,9 @@ export class Router {
     const threads = new Set<string>();
     for (const t of this.tasks.values()) {
       if (t.groupId) continue; // 子任务不占会话名额
-      if (t.status === "running" || t.status === "queued") threads.add(t.threadId);
+      if (t.status === "running" || t.status === "queued" || t.status === "blocked") {
+        threads.add(t.threadId);
+      }
     }
     return threads.size;
   }
@@ -1668,7 +1882,9 @@ export class Router {
       opts.modelTier ? { modelTier: opts.modelTier } : undefined,
     );
     this.taskOpts.set(task.id, opts);
-    if (!task.hidden) this.emitThinking(threadId, true, "正在执行任务…");
+    if (!task.hidden && !this.threadWaitingApproval(threadId)) {
+      this.emitThinking(threadId, true, "正在执行任务…");
+    }
     this.pump();
     return task;
   }
@@ -1788,8 +2004,16 @@ export class Router {
     this.expireDrafts();
     for (const task of this.tasks.values()) {
       if (task.status !== "queued") continue;
-      // 同一会话内串行：前一个任务没结束就不发下一个
+      // 同一会话内串行：前一个任务没结束就不发下一个；
+      // blocked 等审批 / 正在恢复的会话同样不能起别的任务（只放行“恢复任务自己”）。
+      const resuming = this.resumingTasks.has(task.id);
       if (this.threadBusy.has(task.threadId)) continue;
+      if (
+        !resuming &&
+        (this.deferredThreads.has(task.threadId) || this.resumingThreads.has(task.threadId))
+      ) {
+        continue;
+      }
       const worker = this.workers.find((w) => !this.workerBusy.has(w.id));
       if (!worker) return;
       void this.runTask(task, this.taskOpts.get(task.id) ?? {}, worker);
@@ -1838,6 +2062,11 @@ export class Router {
     opts: RunOptions,
     preset?: WorkerHandle,
   ): Promise<void> {
+    // 排队/等链路期间任务可能已被取消（stoppedByPerson）或已结束：绝不能把已取消的任务再拉起来
+    if (task.stoppedByPerson || task.status === "failed" || task.status === "done") {
+      this.finishRecovery(task);
+      return;
+    }
     // 排队期间名额可能已被别人拿走：preset 只在还空着时才算数
     const worker =
       (preset && !this.workerBusy.has(preset.id) ? preset : undefined) ??
@@ -1849,18 +2078,24 @@ export class Router {
       return;
     }
 
+    const resume = opts.resume;
     this.workerBusy.add(worker.id);
     this.threadBusy.add(task.threadId);
     // Worker 开始干活就订阅这个 Thread：后续事件由程序直投，不再经 Router 转发
     this.ensureThreadSubscription(task.threadId);
     task.status = "running";
     task.workerId = worker.id;
+    task.waitingFor = undefined;
     task.updatedAt = Date.now();
     this.emit(task);
 
     // 超预算才动手压缩：把早已聊完的部分压成摘要内联回来，
     // 而不是像以前那样 slice(-24) 静默丢掉用户的早期约定
-    const history = await this.compactThread(task.threadId, !task.hidden);
+    // 恢复延迟审批时不能用压缩后的历史重建模型上下文（检查点里已带完整 messages），
+    // 直接取当前会话历史，仅用于任务完成后的续接与落盘。
+    const history = resume
+      ? this.historyFor(task.threadId)
+      : await this.compactThread(task.threadId, !task.hidden);
     const controller = new AbortController();
     this.aborts.set(task.id, controller);
     const guidance = new GuidanceQueue();
@@ -1880,6 +2115,7 @@ export class Router {
       ownerId: task.id,
       // 记忆作用域按会话推：先看事件带没带项目，再看会话名，最后落到全局
       scope: this.scopeFor(task.threadId),
+      ...(resume ? { resume } : {}),
     };
     // 留痕：把原回调包一层，既不改变外部行为，又让监督者拿到事实
     const outerToolEvent = runOpts.onToolEvent;
@@ -1889,6 +2125,16 @@ export class Router {
         this.emitThinking(uiThread, true, `等待授权：${event.summary || event.tool}`);
       } else if (event.phase === "allowed") {
         this.emitThinking(uiThread, true, event.summary || `调用 ${event.tool}`);
+      } else if (event.phase === "deferred") {
+        // 延迟审批不是失败：留一条“等待确认”的痕迹，并保持等待授权提示态（任务马上转 blocked）
+        trace.push({
+          kind: "tool",
+          name: event.tool,
+          summary: event.summary,
+          output: `等待用户确认（${event.output ?? "审批挂起"}）`,
+          failed: false,
+        });
+        this.emitThinking(uiThread, true, `等待授权：${event.summary || event.tool}`);
       }
       if (event.phase === "done" || event.phase === "error") {
         trace.push({
@@ -1901,7 +2147,8 @@ export class Router {
       }
       outerToolEvent?.(event);
     };
-    if (!runOpts.notes) {
+    // 恢复时不重新取记忆摘要（模型上下文来自检查点，notes 用不上）
+    if (!runOpts.notes && !resume) {
       try {
         runOpts.notes = await this.resolveNotes(task.goal, task.threadId);
       } catch {
@@ -1910,11 +2157,14 @@ export class Router {
     }
 
     let workerLlm: LLM | undefined;
+    /** 本次 Run 是否因延迟审批转 blocked；是则 finally 不走收尾/通知分支 */
+    let deferredTicketId: string | undefined;
     try {
       workerLlm = this.resolveTaskLLM(task, runOpts);
       if (workerLlm.modelName) task.modelUsed = workerLlm.modelName;
       task.result = await worker.run(task, workerLlm, this.working, runOpts);
       task.status = "done";
+      task.waitingFor = undefined;
 
       history.push({ role: "user", content: task.goal });
       history.push({ role: "assistant", content: task.result });
@@ -1934,8 +2184,45 @@ export class Router {
         });
       }
     } catch (err) {
-      task.status = "failed";
-      task.result = err instanceof Error ? err.message : String(err);
+      if (err instanceof DeferredToolCallError && err.state) {
+        // 延迟审批：保存检查点、任务转 blocked、释放 Worker；不通知 Router 完成、不 settleGroup/草稿收尾
+        if (this.blockTaskOnDeferred(task, err)) {
+          if (task.stoppedByPerson) {
+            // 取消恰好发生在 defer 返回与检查点保存之间：abortTask 当时只看到 running/controller，
+            // 没走 blocked 取消分支；这里补做清理，绝不能把已取消的任务留在 blocked 等审批。
+            if (this.deferredThreads.get(task.threadId) === err.ticketId) {
+              this.deferredThreads.delete(task.threadId);
+            }
+            this.deferredTaskTickets.delete(task.id);
+            this.deferredApprovals.remove(err.ticketId);
+            task.status = "failed";
+            task.result = "任务被中止";
+            task.waitingFor = undefined;
+            try {
+              this.onCancelDeferred?.(err.ticketId);
+            } catch {
+              // 撤销票据失败不改变任务已取消的结论
+            }
+          } else {
+            deferredTicketId = err.ticketId;
+            task.status = "blocked";
+          }
+        } else {
+          // 检查点保存失败：失败关闭，不让任务停在“看似在等审批”的状态
+          task.status = "failed";
+          task.result = `无法保存延迟审批检查点，未进入等待审批：${err.message}`;
+          task.waitingFor = undefined;
+          try {
+            this.onCancelDeferred?.(err.ticketId);
+          } catch {
+            // 撤销票据失败不改变失败结论
+          }
+        }
+      } else {
+        task.status = "failed";
+        task.result = err instanceof Error ? err.message : String(err);
+        task.waitingFor = undefined;
+      }
     } finally {
       // modelName 是计划/链首标签；任务回执必须记下真正走到最后一步的模型，
       // 包括容灾后成功接棒的备选，或末站返回业务错误/网络失败的实际尝试者。
@@ -1948,31 +2235,430 @@ export class Router {
       this.taskOpts.delete(task.id);
       this.guidance.delete(task.id);
       this.emit(task);
-      // 任务结束≠结果交付完成：没人认领的作业结果要交回 Router 补投
-      this.handOffJobs(task);
-      this.maybeConvergeThread(task.threadId);
-      if (task.groupId) this.settleGroup(task);
-      // 投机任务：结果进草稿区，只报一句"草稿好了"，绝不直接当结果交出去
-      else if (task.speculative && task.draftId) {
-        const draft = task.status === "done"
-          ? this.drafts.ready(task.draftId, task.result ?? "")
-          : (this.drafts.fail(task.draftId), undefined);
-        if (draft) {
-          this.ensureRouterSession().offer(
-            createEvent("callback", `我已经先做了一遍（草稿 ${draft.id}）：${task.goal.slice(0, 100)}
+      const blocked = task.status === "blocked";
+      if (!blocked) {
+        // 恢复中的任务以 done/failed/取消收场：清掉它的检查点与票据标记（重复 defer 时新记录已替换旧记录）
+        const tid = this.deferredTaskTickets.get(task.id);
+        if (tid) {
+          this.deferredTaskTickets.delete(task.id);
+          this.deferredApprovals.remove(tid);
+        }
+        // 任务结束≠结果交付完成：没人认领的作业结果要交回 Router 补投
+        this.handOffJobs(task);
+        this.maybeConvergeThread(task.threadId);
+        if (task.groupId) this.settleGroup(task);
+        // 投机任务：结果进草稿区，只报一句"草稿好了"，绝不直接当结果交出去
+        else if (task.speculative && task.draftId) {
+          const draft = task.status === "done"
+            ? this.drafts.ready(task.draftId, task.result ?? "")
+            : (this.drafts.fail(task.draftId), undefined);
+          if (draft) {
+            this.ensureRouterSession().offer(
+              createEvent("callback", `我已经先做了一遍（草稿 ${draft.id}）：${task.goal.slice(0, 100)}
 这份结果还没被你确认，所以不算数。要采用就说一声，我把它转正；不要就丢掉。`, {
-              threadId: task.originThreadId ?? task.threadId,
-              meta: { draftId: draft.id, taskId: task.id, status: "draft_ready" },
-            }),
-          );
+                threadId: task.originThreadId ?? task.threadId,
+                meta: { draftId: draft.id, taskId: task.id, status: "draft_ready" },
+              }),
+            );
+          }
+        }
+        // 子任务的结果先由聚合任务统一呈现，不单独惊动 Router
+        else if (!task.hidden) this.notifyRouter(task);
+        if (this.mode !== "llm" && !this.hasActiveTask(task.threadId)) {
+          this.emitThinking(task.threadId, false);
         }
       }
-      // 子任务的结果先由聚合任务统一呈现，不单独惊动 Router
-      else if (!task.hidden) this.notifyRouter(task);
-      if (this.mode !== "llm" && !this.hasActiveTask(task.threadId)) {
-        this.emitThinking(task.threadId, false);
-      }
+      // 先释放“正在恢复”标记再 pump：恢复成功/失败后同一会话排队的 follow-up 才能轮到；
+      // 若本次又 defer 成 blocked，deferredThreads 仍在，pump 会继续跳过该会话。
+      this.finishRecovery(task);
       this.pump();
+      if (deferredTicketId) {
+        // 先通知观察者（此时任务仍是 blocked，waitingFor 可读），再消费可能早到的审批决定
+        this.onDeferred?.(task, deferredTicketId);
+        // 极窄竞态兜底：审批在检查点保存前就被同步 decide 了，此时补一次通知
+        const early = this.earlyApprovalResolutions.get(deferredTicketId);
+        if (early) {
+          this.earlyApprovalResolutions.delete(deferredTicketId);
+          this.notifyApprovalResolved(early);
+        }
+      }
+    }
+  }
+
+  /**
+   * 把被 ask 工具拦下的任务转成 blocked 并保存 ReAct 检查点。
+   * 保存失败返回 false（调用方按 failed 收尾并撤销票据）——绝不让任务停在“看似在等审批”、
+   * 实际上没有检查点可恢复的状态。成功后登记 deferredThreads / deferredTaskTickets 并置思考态。
+   */
+  private blockTaskOnDeferred(task: Task, err: DeferredToolCallError): boolean {
+    const state = err.state;
+    if (!state) return false;
+    const now = Date.now();
+    const waitingFor = `等待你确认 ${err.tool}（${err.summary}）`;
+    const snapshot: Task = {
+      ...task,
+      status: "blocked",
+      result: undefined,
+      waitingFor,
+      updatedAt: now,
+    };
+    try {
+      this.deferredApprovals.save({
+        ticketId: err.ticketId,
+        tool: err.tool,
+        summary: err.summary,
+        args: err.args,
+        callId: err.callId,
+        task: snapshot,
+        resume: { ...state, ticketId: err.ticketId, approval: "deny" },
+      });
+    } catch {
+      return false;
+    }
+    // 重新 defer（恢复过程中又遇到需要审批的调用）：新检查点已落盘，旧票据的检查点可以清掉，
+    // 避免旧记录被当成本任务的另一个恢复入口（旧票据此时已 resolved，不会再触发恢复）。
+    const prevTicket = this.deferredTaskTickets.get(task.id);
+    if (prevTicket && prevTicket !== err.ticketId) this.deferredApprovals.remove(prevTicket);
+    const prevThreadTicket = this.deferredThreads.get(task.threadId);
+    if (prevThreadTicket && prevThreadTicket !== err.ticketId) {
+      this.deferredApprovals.remove(prevThreadTicket);
+    }
+    task.status = "blocked";
+    task.result = undefined;
+    task.waitingFor = waitingFor;
+    task.updatedAt = now;
+    this.deferredThreads.set(task.threadId, err.ticketId);
+    this.deferredTaskTickets.set(task.id, err.ticketId);
+    this.emitThinking(task.originThreadId ?? task.threadId, true, `等待授权：${err.summary || err.tool}`);
+    return true;
+  }
+
+  /**
+   * 审批结果回到 Router 的入口（public）：serve 订阅 ApprovalBroker 的 resolved 事件后调用，
+   * 启动时已过期票据（takeStartupExpired）也交给它。
+   *
+   * 流程：检查点存在且票据 tool/argsHash 与记录匹配 → 把决定/关闭原因写进检查点 →
+   * 构造审批结果 callback 事件（`triggerId = approval_<ticketId>`）：
+   *  - llm 模式：offer 进 RouterSession（配置了 eventInbox 时先落盘），由 runBatch 确定性处理；
+   *    若检查点尚未落盘（极窄同步竞态）先暂存，保存后补通知；
+   *  - program 模式：直接 resumeDeferredApproval。
+   *
+   * 票据与检查点不匹配（tool/argsHash 不同）按 deny 处理并恢复收尾——审批只对原调用/原参数生效，
+   * 绝不把一张放行票据套到另一个调用上。
+   */
+  notifyApprovalResolved(ticket: ApprovalTicket): void {
+    if (ticket.deferred !== true) return;
+    const record = this.deferredApprovals.get(ticket.id);
+    if (!record) {
+      const owner = ticket.taskId ? this.tasks.get(ticket.taskId) : undefined;
+      // 极窄竞态：审批结果（同步 decide 或极短超时）早于检查点落盘。只要任务还在跑且没被取消，
+      // 就先暂存整张票据；检查点保存后由 runTaskExclusive 的 finally 消费，按票据真实终态补通知
+      // （用户决定恢复 / 超时等按 deny 收尾）。取消/关闭后的迟到结果没有待恢复任务，直接忽略。
+      if (owner && !owner.stoppedByPerson && owner.status === "running") {
+        this.earlyApprovalResolutions.set(ticket.id, { ...ticket });
+        if (this.earlyApprovalResolutions.size > 100) {
+          const oldest = this.earlyApprovalResolutions.keys().next().value;
+          if (oldest !== undefined) this.earlyApprovalResolutions.delete(oldest);
+        }
+      }
+      return;
+    }
+    // 幂等：重复 resolved 事件 / 已在恢复中不覆盖已记录的决定
+    if (record.status === "decided") return;
+    const matches =
+      record.tool === ticket.tool && record.argsHash === hashApprovalArgs(ticket.args);
+    const decision: DeferredDecision = matches ? (ticket.decision ?? "deny") : "deny";
+    const closedBy = matches ? ticket.closedBy : "invalid";
+    this.deferredApprovals.update(ticket.id, {
+      status: "decided",
+      decision,
+      ...(closedBy ? { closedBy } : {}),
+      decidedAt: Date.now(),
+    });
+    this.dispatchApprovalDecision(ticket.id, decision, closedBy);
+  }
+
+  /** 审批决定事件分发：llm 走持久 Inbox + RouterSession 确定性处理；program 直接恢复 */
+  private dispatchApprovalDecision(
+    ticketId: string,
+    decision: DeferredDecision,
+    closedBy?: string,
+  ): void {
+    const record = this.deferredApprovals.get(ticketId);
+    if (!record) return;
+    if (this.mode === "llm") {
+      this.ensureRouterSession().offer(this.buildApprovalEvent(record, decision, closedBy));
+    } else {
+      void this.resumeDeferredApproval(ticketId, decision).catch(() => {});
+    }
+  }
+
+  /** 构造审批结果事件：不是给模型看的内容，只用于确定性恢复（runBatch 会把它摘出模型批次） */
+  private buildApprovalEvent(
+    record: DeferredCheckpoint,
+    decision: DeferredDecision,
+    closedBy?: string,
+  ): AgentEvent {
+    return createEvent("callback", `审批结果：${decision}${closedBy ? `（${closedBy}）` : ""}`, {
+      // 归属到前端用户会话：让审批事件与后续任务完成 callback 落在同一会话批次，
+      // 且不会因为内部 Worker 会话名而把回复路由到别处
+      threadId: record.task.originThreadId ?? record.task.threadId,
+      triggerId: `approval_${record.ticketId}`,
+      meta: {
+        kind: "approval_decision",
+        ticketId: record.ticketId,
+        taskId: record.task.id,
+        decision,
+        ...(closedBy ? { closedBy } : {}),
+      },
+    });
+  }
+
+  /**
+   * 按检查点恢复一个延迟审批任务（public：program 模式、启动恢复、测试直接调用）。
+   *
+   * 幂等与边界：
+   *  - 检查点不存在（已恢复/已清理/未知票据）→ no-op（审批事件可安全重放）；
+   *  - 任务已被本人叫停（stoppedByPerson）→ 清理检查点/标记后 no-op；
+   *  - 任务已结束（done/failed）→ 清理后 no-op，绝不再跑一次；
+   *  - 同一任务已有恢复在跑（resumingTasks）或任务本身 running/queued → 不重复启动；
+   *  - 跨重启时任务不在 tasks Map：按检查点快照重建同一 id/thread/goal 并 emit，进入恢复。
+   *
+   * 恢复通过内部 pump 的“恢复任务豁免”启动，恢复期间 resumingThreads 保留同会话串行保护：
+   * 同一 thread 的其它排队任务/Fast Path 事件都必须等本次恢复 Run 结束（或再次 blocked/取消）。
+   * 返回的 Promise 在本次恢复 Run 结束（done / failed / 再次 blocked）后 resolve；
+   * llm 模式下 RouterSession.runBatch 会 await 它，使审批事件标 done 与恢复完成对齐。
+   */
+  async resumeDeferredApproval(ticketId: string, decision?: DeferredDecision): Promise<void> {
+    const record = this.deferredApprovals.get(ticketId);
+    if (!record) return; // 已恢复/已清理/未知票据：no-op（事件可安全重放）
+    const taskId = record.task.id;
+    // 已有恢复在跑：不重复启动（首次调用负责等待完成）
+    if (this.resumingTasks.has(taskId)) return;
+    const existing = this.tasks.get(taskId);
+    if (existing?.stoppedByPerson) {
+      this.cleanupDeferredRecord(record, existing);
+      return;
+    }
+    if (existing && (existing.status === "running" || existing.status === "queued")) {
+      // 任务正在执行（不是 blocked）：不重复启动，也不改它的状态
+      return;
+    }
+    if (existing && (existing.status === "done" || existing.status === "failed" || existing.status === "interrupted")) {
+      // 已结束的任务不能再被恢复：清理残留检查点与标记
+      this.cleanupDeferredRecord(record, existing);
+      return;
+    }
+    let finalDecision: DeferredDecision;
+    if (record.status === "decided") {
+      finalDecision = record.decision ?? "deny";
+    } else {
+      // 直接调用（program/测试）且记录仍 pending：必须显式给出决定，否则仍在等用户答复
+      if (!decision) return;
+      finalDecision = decision;
+      this.deferredApprovals.update(ticketId, {
+        status: "decided",
+        decision,
+        decidedAt: Date.now(),
+      });
+    }
+
+    // 复用 blocked 任务；跨重启则从检查点快照重建同一个任务（保留原 id/threadId/goal/modelTier 等）
+    let task = existing;
+    if (!task) {
+      task = {
+        ...record.task,
+        status: "blocked",
+        updatedAt: Date.now(),
+      };
+      delete task.workerId;
+      this.tasks.set(task.id, task);
+      this.historyFor(task.threadId);
+      // 跨重启时任务快照可能也被 TaskStore 记成 interrupted：延迟审批恢复接管后从待重跑列表移除，
+      // 避免 /retry 再创建一份重复任务
+      this.dropInterrupted(task.id);
+    }
+    const replyThread = task.originThreadId ?? task.threadId;
+    // 释放“等待审批”标记，改挂“正在恢复”标记：同会话串行保护不中断，但恢复任务自身能被 pump 启动
+    if (this.deferredThreads.get(task.threadId) === ticketId) {
+      this.deferredThreads.delete(task.threadId);
+    }
+    this.resumingTasks.add(task.id);
+    this.resumingThreads.add(task.threadId);
+    // 恢复期间保留 taskId→ticketId：取消/失败清理时据此删除检查点
+    this.deferredTaskTickets.set(task.id, ticketId);
+
+    const baseState: DeferredResumeState = { ...record.resume };
+    delete baseState.approvalReason;
+    const approvalReason = approvalReasonFor(finalDecision, record.closedBy);
+    const resume: DeferredResumeState = {
+      ...baseState,
+      ticketId,
+      approval: finalDecision,
+      ...(approvalReason ? { approvalReason } : {}),
+    };
+    const runOpts: RunOptions = { ...this.agentDefaults, resume };
+    this.taskOpts.set(task.id, runOpts);
+    task.status = "queued";
+    task.waitingFor = undefined;
+    task.updatedAt = Date.now();
+    this.emit(task);
+    this.emitThinking(
+      replyThread,
+      true,
+      finalDecision === "deny" ? "审批未通过，正在收尾任务…" : "正在恢复执行任务…",
+    );
+    const finished = new Promise<void>((resolve) => {
+      this.recoveryWaiters.set(task.id, resolve);
+    });
+    // 走调度器启动：有 Worker 立即起；没有则留在 queued，等任一 Worker 释放后的 pump 拉起
+    // （恢复任务在 pump 里享有豁免，不会被 deferredThreads/resumingThreads 拦住）。
+    this.pump();
+    await finished;
+  }
+
+  /**
+   * 启动恢复（serve 在 ApprovalBroker/Router 接线后调用）：
+   *  - 读取检查点 store 全部记录；同一任务多条记录只信最新一条，其余清掉（旧检查点可能含已完成调用）；
+   *  - 已 decided 未恢复的：llm 模式重新走持久 Inbox 的审批事件（pending 则 replay，done 则直接恢复，
+   *    否则 offer 新事件）；program 模式直接恢复；
+   *  - 仍 pending 的：重建 blocked 任务、恢复 deferredThreads 与思考态，等待用户答复；
+   *  - 找不到 pending 票据的孤儿记录（传了 pendingTicketIds 时判定）：安全按 deny 恢复收尾，工具不执行；
+   *  - 任务已取消/已结束的残留记录：清理。
+   * 只负责“摆回状态并启动恢复”，不等待恢复 Run 跑完（不会拖住服务启动）。
+   */
+  async recoverDeferredApprovals(opts: { pendingTicketIds?: Iterable<string> } = {}): Promise<void> {
+    const pendingTickets = opts.pendingTicketIds ? new Set(opts.pendingTicketIds) : undefined;
+    const records = this.deferredApprovals.list();
+    const latestByTask = new Map<string, DeferredCheckpoint>();
+    for (const record of records) {
+      const prev = latestByTask.get(record.task.id);
+      if (
+        !prev ||
+        record.updatedAt > prev.updatedAt ||
+        (record.updatedAt === prev.updatedAt && record.createdAt > prev.createdAt)
+      ) {
+        latestByTask.set(record.task.id, record);
+      }
+    }
+    for (const record of records) {
+      if (latestByTask.get(record.task.id)?.ticketId === record.ticketId) continue;
+      // 被新检查点取代的旧记录：直接清掉，避免旧检查点把已完成的调用再执行一遍
+      this.deferredApprovals.remove(record.ticketId);
+      if (this.deferredTaskTickets.get(record.task.id) === record.ticketId) {
+        this.deferredTaskTickets.delete(record.task.id);
+      }
+      if (this.deferredThreads.get(record.task.threadId) === record.ticketId) {
+        this.deferredThreads.delete(record.task.threadId);
+      }
+    }
+
+    const ordered = [...latestByTask.values()].sort((a, b) => a.createdAt - b.createdAt);
+    for (const record of ordered) {
+      const { ticketId } = record;
+      const existing = this.tasks.get(record.task.id);
+      if (existing?.stoppedByPerson) {
+        this.cleanupDeferredRecord(record, existing);
+        continue;
+      }
+      if (this.resumingTasks.has(record.task.id)) continue;
+      if (existing && (existing.status === "running" || existing.status === "queued")) {
+        // 已有运行中的任务（恢复或正常执行）：不重复启动，也不改状态
+        continue;
+      }
+      if (
+        existing &&
+        (existing.status === "done" || existing.status === "failed" || existing.status === "interrupted")
+      ) {
+        this.cleanupDeferredRecord(record, existing);
+        continue;
+      }
+      const task: Task =
+        existing ?? { ...record.task, status: "blocked", updatedAt: Date.now() };
+      if (!existing) {
+        delete task.workerId;
+        this.tasks.set(task.id, task);
+        this.historyFor(task.threadId);
+        this.dropInterrupted(task.id);
+      }
+      task.status = "blocked";
+      task.waitingFor = `等待你确认 ${record.tool}（${record.summary}）`;
+      task.updatedAt = Date.now();
+      this.deferredThreads.set(task.threadId, ticketId);
+      this.deferredTaskTickets.set(task.id, ticketId);
+      this.emit(task);
+      this.emitThinking(
+        task.originThreadId ?? task.threadId,
+        true,
+        `等待授权：${record.summary || record.tool}`,
+      );
+
+      if (record.status === "decided") {
+        // 已决定但尚未恢复：重新走审批事件（或直接恢复），不等待运行完成
+        this.startRecoveryFromRecord(record);
+        continue;
+      }
+      if (pendingTickets && !pendingTickets.has(ticketId)) {
+        // 孤儿记录：检查点还在，但审批票据已经不在（丢失/被外部清理/过期文件损坏）。
+        // 安全降级为 deny 恢复收尾：原调用不会执行，模型收到拒绝原因后正常结束，任务不永久 blocked。
+        const closedBy = "orphan";
+        this.deferredApprovals.update(ticketId, {
+          status: "decided",
+          decision: "deny",
+          closedBy,
+          decidedAt: Date.now(),
+        });
+        this.startRecoveryFromRecord({ ...record, status: "decided", decision: "deny", closedBy });
+      }
+    }
+    this.pump();
+  }
+
+  /** 启动一条已决定检查点的恢复：llm 走持久 Inbox 事件；program 直接 resume */
+  private startRecoveryFromRecord(record: DeferredCheckpoint): void {
+    const decision: DeferredDecision = record.decision ?? "deny";
+    if (this.mode === "llm") {
+      const event = this.buildApprovalEvent(record, decision, record.closedBy);
+      const existing = this.eventInbox?.list().find((e) => e.key === eventKey(event));
+      if (existing?.status === "done") {
+        // 极端崩溃窗口：事件已标 done 但检查点还在 → 直接恢复（不再依赖不会重放的事件）
+        void this.resumeDeferredApproval(record.ticketId, decision).catch(() => {});
+      } else if (existing?.status === "pending") {
+        // 持久 Inbox 里已有这条审批事件：交给 RouterSession 重放（已在队列/在途的去重跳过）
+        this.ensureRouterSession().replayPending();
+      } else {
+        this.ensureRouterSession().offer(event);
+      }
+    } else {
+      void this.resumeDeferredApproval(record.ticketId, decision).catch(() => {});
+    }
+  }
+
+  /** 清理一条不再恢复的检查点与相关标记（取消/已结束/孤儿）；若票据还 pending 则顺手撤销 */
+  private cleanupDeferredRecord(record: DeferredCheckpoint, task?: Task): void {
+    if (this.deferredThreads.get(record.task.threadId) === record.ticketId) {
+      this.deferredThreads.delete(record.task.threadId);
+    }
+    this.deferredTaskTickets.delete(record.task.id);
+    this.deferredApprovals.remove(record.ticketId);
+    try {
+      this.onCancelDeferred?.(record.ticketId);
+    } catch {
+      // 撤销票据失败不影响清理
+    }
+    if (task && task.status === "blocked") {
+      task.status = "failed";
+      task.result = "审批票据已失效或任务已取消";
+      task.waitingFor = undefined;
+      task.updatedAt = Date.now();
+      this.emit(task);
+    }
+  }
+
+  /** 从“中断待重跑”列表移除已被延迟审批检查点接管的同一任务，避免 /retry 重复创建 */
+  private dropInterrupted(taskId: string): void {
+    if (this.interrupted.some((t) => t.id === taskId)) {
+      this.interrupted = this.interrupted.filter((t) => t.id !== taskId);
     }
   }
 
@@ -2065,7 +2751,9 @@ export class Router {
     const ids = new Set<string>();
     for (const t of this.tasks.values()) {
       if (t.groupId) continue;
-      if (t.status === "running" || t.status === "queued") ids.add(t.threadId);
+      if (t.status === "running" || t.status === "queued" || t.status === "blocked") {
+        ids.add(t.threadId);
+      }
     }
     return [...ids];
   }
@@ -2081,6 +2769,31 @@ function indent(text: string, prefix = "   "): string {
     .split("\n")
     .map((line) => (line.trim() ? prefix + line : line))
     .join("\n");
+}
+
+/**
+ * 恢复时给权限层/模型的拒绝原因：把“为什么没批”说清楚，模型才能正确收尾而不是反复重试。
+ * 用户点拒绝（closedBy 为空）保持与 PermissionManager.check 一致的“用户拒绝执行该操作”。
+ */
+function approvalReasonFor(
+  decision: DeferredDecision,
+  closedBy?: string,
+): string | undefined {
+  if (decision !== "deny") return undefined;
+  switch (closedBy) {
+    case "timeout":
+      return "审批超时未确认，已按拒绝处理，未执行该操作";
+    case "cancelled":
+      return "审批已被取消，未执行该操作";
+    case "shutdown":
+      return "服务关闭导致审批未完成，已按拒绝处理，未执行该操作";
+    case "invalid":
+      return "审批票据与等待中的检查点不匹配，已按拒绝处理，未执行该操作";
+    case "orphan":
+      return "审批票据已丢失或失效，已按拒绝处理，未执行该操作";
+    default:
+      return "用户拒绝执行该操作";
+  }
 }
 
 /**

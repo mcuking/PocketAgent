@@ -78,6 +78,11 @@ export interface Task {
   workerId?: string;
   /** 任务产出（最终结果或阶段性摘要） */
   result?: string;
+  /**
+   * 任务当前在等什么（仅瞬态展示用，不写入 tasks.json）：例如 blocked 等待审批时的
+   * “等待你确认 write_file（写入 a.txt）”。由 Router 在挂起/恢复/取消时维护。
+   */
+  waitingFor?: string;
   createdAt: number;
   updatedAt: number;
   /** 属于哪个拆分任务组（Router 聚合用）；子任务才有 */

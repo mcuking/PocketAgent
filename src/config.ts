@@ -77,6 +77,8 @@ export const DEFAULT_CONFIG: PocketConfig = {
     memory_search: "allow",
     memory_upsert: "allow",
     memory_forget: "allow",
+    // 跨 Run 记忆（instructions.md / progress / reported.md）只写状态目录，threadId 由运行上下文绑定
+    run_memory: "allow",
     schedule_create: "allow",
     schedule_list: "allow",
     schedule_cancel: "allow",

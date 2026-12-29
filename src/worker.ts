@@ -13,7 +13,7 @@ import type { Task } from "./types.js";
 import type { WorkingMemory } from "./memory.js";
 import type { PermissionManager } from "./permissions.js";
 import type { ToolContext, ToolRegistry } from "./tools.js";
-import { runAgent, type ToolEvent } from "./agent.js";
+import { runAgent, type DeferredResumeState, type ToolEvent } from "./agent.js";
 import type { JobManager } from "./jobs.js";
 import type { GuidanceQueue } from "./guidance.js";
 
@@ -45,6 +45,11 @@ export interface RunOptions {
   guidance?: GuidanceQueue;
   /** 本轮的归属 id（Router 传任务 id），后台作业用它归属到具体任务 */
   ownerId?: string;
+  /**
+   * 延迟审批恢复状态：由 Router 从检查点取出后透传。传了就不重新拼 system/history/goal，
+   * 沿用检查点里的模型上下文与未执行的并行调用继续原 ReAct 循环。
+   */
+  resume?: DeferredResumeState;
 }
 
 export interface WorkerHandle {
@@ -95,8 +100,13 @@ export class ReActWorker implements WorkerHandle {
         jobs: opts.jobs,
         guidance: opts.guidance,
         ownerId: opts.ownerId,
+        resume: opts.resume,
       });
     } else {
+      // 恢复必须走完整 ReAct 循环（需要工具/权限/工作区）；缺配置时宁可失败也不要重做一遍目标
+      if (opts.resume) {
+        throw new Error("恢复等待审批的任务需要工具、权限与工作区配置，当前运行缺少这些参数");
+      }
       // 无工具：保持原有纯文本行为
       const messages: ChatMessage[] = [{ role: "system", content: PLAIN_PROMPT }];
       if (opts.history?.length) messages.push(...opts.history);

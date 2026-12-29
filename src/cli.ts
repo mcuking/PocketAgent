@@ -39,6 +39,8 @@ import {
   ScopedMemory,
   PermissionManager,
   ToolRegistry,
+  RunMemoryStore,
+  runMemoryTools,
   Scheduler,
   Watchdog,
   createModelJudge,
@@ -128,6 +130,8 @@ async function main() {
 
   const memoryStore = new PersonalMemoryStore(path.join(ensureStateDir(), "memory.db"));
   memoryStore.importLegacyJsonDir(path.join(ensureStateDir(), "memory"));
+  // 跨 Run 记忆文件层：instructions.md / progress/<thread>.md / reported.md / index.md
+  const runMemory = new RunMemoryStore(path.join(ensureStateDir(), "run-memory"));
   const todoStore = new PersonalTodoStore(path.join(ensureStateDir(), "todos.db"));
   const vaults = new VaultManager(config.vaults);
   const skills = new SkillRegistry(path.join(ensureStateDir(), "skills"));
@@ -196,6 +200,7 @@ async function main() {
     todoStore,
     scheduler,
     skills,
+    runMemory,
     butler,
     working: new InMemoryWorking(),
     workers: [1, 2, 3].map((i) => new ReActWorker(`w${i}`)),
@@ -221,6 +226,7 @@ async function main() {
     commandTimeoutMs: config.commandTimeoutMs,
     jobTimeoutMs: config.jobTimeoutMs,
     memoryStore,
+    runMemory,
     scheduler,
     todoStore,
     vaults,
@@ -236,6 +242,7 @@ async function main() {
 
   const toolRegistry = new ToolRegistry();
   toolRegistry.registerAll(mcpTools);
+  toolRegistry.registerAll(runMemoryTools);
 
   // llm 形态下任务由 Router 派发，能力必须在这里就挂好，否则派出来的任务调不了工具
   router.setAgentDefaults({
@@ -250,7 +257,10 @@ async function main() {
   const watcher = new Watcher();
 
   /** 按问题从三层个人记忆库动态提取上下文（program 模式与手动重跑时用） */
-  const buildNotes = async (query = ""): Promise<string[]> => memoryStore.buildContextNotes(query);
+  const buildNotes = async (query = "", threadId = "default"): Promise<string[]> => [
+    ...memoryStore.buildContextNotes(query),
+    ...runMemory.buildContext(threadId, { query }),
+  ];
 
   let activeThread = "default";
   let threadSeq = 0;
@@ -493,7 +503,7 @@ async function main() {
         out(C.dim("思考中…"));
       }
 
-      const notes = await buildNotes(text);
+      const notes = await buildNotes(text, activeThread);
       const plan = await router.plan(text, notes);
 
       const baseOpts = {

@@ -15,6 +15,7 @@ import path from "node:path";
 import { exec } from "node:child_process";
 import { promisify } from "node:util";
 import type { MemoryLayer, PersonalMemoryStore } from "./memory-store.js";
+import type { RunMemoryStore } from "./run-memory.js";
 import type { Scheduler } from "./scheduler.js";
 import type { PersonalTodoStore } from "./todos.js";
 import type { VaultManager } from "./vaults.js";
@@ -70,6 +71,8 @@ export interface ToolContext {
   skills?: SkillRegistry;
   /** 联网搜索可选配置（P10） */
   webSearch?: WebSearchConfig;
+  /** 跨 Run 记忆文件层（run_memory 工具用）：独立用户指令 / 任务进度 / 已报告清单 */
+  runMemory?: RunMemoryStore;
 }
 
 export interface ToolSpec {

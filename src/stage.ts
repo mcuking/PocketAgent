@@ -24,6 +24,8 @@ export type TaskStage =
   | "stopped"
   | "failed"
   | "queued"
+  /** 被 ask 级工具拦下，等用户确认后才恢复执行（deferred approval） */
+  | "waiting_approval"
   | "working"
   /** 自己的后台命令还在跑：槽位留着，别报"已完成" */
   | "background"
@@ -63,6 +65,15 @@ export function deriveStage(task: Task, jobs: JobInfo[] = []): StageView {
   }
   if (task.status === "queued") {
     return { stage: "queued", label: "排队", waitingFor: "等一个空闲的执行者", needsPerson: false };
+  }
+  // 延迟审批：Worker 已释放，任务在等用户点允许/拒绝；必须高亮“需要人做点什么”
+  if (task.status === "blocked") {
+    return {
+      stage: "waiting_approval",
+      label: "待授权",
+      waitingFor: task.waitingFor?.trim() || "等待你确认工具调用",
+      needsPerson: true,
+    };
   }
 
   const running = jobs.filter((j) => j.status === "running");

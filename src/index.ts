@@ -13,6 +13,8 @@ export * from "./state.js";
 export * from "./inbox.js";
 export * from "./event-inbox.js";
 export * from "./outbox.js";
+export * from "./deferred-checkpoints.js";
+export * from "./run-memory.js";
 export * from "./stage.js";
 export * from "./speculative.js";
 export * from "./watcher.js";

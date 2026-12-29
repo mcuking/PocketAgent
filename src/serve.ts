@@ -16,6 +16,8 @@ import {
   ModelHub,
   PersonalMemoryStore,
   MemoryExtractor,
+  RunMemoryStore,
+  runMemoryTools,
   PersonalTodoStore,
   Scheduler,
   VaultManager,
@@ -42,6 +44,7 @@ import { startServer } from "./server.js";
 import { dispatchScheduledReminder } from "./proactive-reminders.js";
 import { DurableEventInbox } from "./event-inbox.js";
 import { DurableOutbox } from "./outbox.js";
+import { DeferredCheckpointStore } from "./deferred-checkpoints.js";
 
 function parsePort(argv: string[]): number {
   const flag = argv.find((a) => a.startsWith("--port="));
@@ -76,6 +79,8 @@ export async function runServe(argv: string[]): Promise<void> {
   const label = modelHub.describeSummary();
   const memoryStore = new PersonalMemoryStore(path.join(stateDir, "memory.db"));
   memoryStore.importLegacyJsonDir(path.join(stateDir, "memory"));
+  // 跨 Run 记忆文件层：instructions.md / progress/<thread>.md / reported.md / index.md
+  const runMemory = new RunMemoryStore(path.join(stateDir, "run-memory"));
   const todoStore = new PersonalTodoStore(path.join(stateDir, "todos.db"));
   const vaults = new VaultManager(config.vaults);
   const skills = new SkillRegistry(path.join(stateDir, "skills"));
@@ -105,14 +110,27 @@ export async function runServe(argv: string[]): Promise<void> {
 
   // 默认启用远程异步审批票据（供 macOS 桌面端 / Android 端点击放行，5 分钟未响应自动拒绝）；
   // 纯无人脚本若传 --deny-ask 则直接拒绝一切 ask 工具。
-  const approvals = new ApprovalBroker();
+  // 延迟审批：只持久化 pending 的 deferred 票据，重启后未过期票据仍可在 /sync、/approvals 看到并决定。
+  const approvals = new ApprovalBroker({ persistPath: path.join(stateDir, "approvals.json") });
+  if (approvals.loadWarning) line(`⚠ 审批票据：${approvals.loadWarning}`);
+  // 延迟审批检查点：Worker 被 ask 工具拦下时保存的 ReAct 状态；与审批票据分开落盘
+  const deferredStore = new DeferredCheckpointStore(path.join(stateDir, "deferred.json"));
+  if (deferredStore.loadWarning) line(`⚠ 延迟审批检查点：${deferredStore.loadWarning}`);
   const tunnel = new QuickTunnelManager();
   const mergedPerms = { ...mcpHub.defaultPermissions(), ...config.permissions };
+  // Worker 的 ask 工具走延迟审批：挂起成 deferred 票据，任务保存检查点后释放 Worker 等审批事件恢复。
+  // 调度层 Router 自己动手的工具没有 ReAct 检查点可挂起：通过 blockingApproval 保留阻塞式 request()
+  // 语义（与 CLI/旧行为一致）；always 仍写同一个 PermissionManager 实例的 sessionAllow。
   const permissions = new PermissionManager(
     mergedPerms,
     strictHeadless
       ? async () => "deny" as const
-      : (req, ctx) => approvals.request(req, ctx),
+      : async (req, ctx) => approvals.defer(req, ctx),
+    {
+      blockingApproval: strictHeadless
+        ? async () => "deny" as const
+        : (req, ctx) => approvals.request(req, ctx),
+    },
   );
   const scheduler = new Scheduler({ storePath: path.join(stateDir, "schedules.json") });
   let serverHandleRef: import("./server.js").ServerHandle | null = null;
@@ -137,6 +155,7 @@ export async function runServe(argv: string[]): Promise<void> {
     commandTimeoutMs: config.commandTimeoutMs,
     jobTimeoutMs: config.jobTimeoutMs,
     memoryStore,
+    runMemory,
     scheduler,
     todoStore,
     vaults,
@@ -151,6 +170,7 @@ export async function runServe(argv: string[]): Promise<void> {
   };
   const toolRegistry = new ToolRegistry();
   toolRegistry.registerAll(mcpTools);
+  toolRegistry.registerAll(runMemoryTools);
   // P21：云端只注册代理；真正的本机读取/写入由出站 NodeConnector 在 Mac 执行。
   const nodeBridge = new NodeBridgeHub();
   registerRemoteNodeTools(toolRegistry, nodeBridge);
@@ -166,6 +186,7 @@ export async function runServe(argv: string[]): Promise<void> {
     todoStore,
     scheduler,
     skills,
+    runMemory,
     butler,
     working: new InMemoryWorking(),
     workers: [1, 2, 3].map((i) => new ReActWorker(`w${i}`)),
@@ -184,6 +205,20 @@ export async function runServe(argv: string[]): Promise<void> {
       toolContext,
       maxSteps: config.maxToolSteps,
     },
+    deferredApprovals: deferredStore,
+    onCancelDeferred: (ticketId) => {
+      approvals.cancelDeferred(ticketId);
+    },
+    onDeferred: (task, ticketId) => {
+      line(`🔒 [${task.originThreadId ?? task.threadId}] 等待授权：${task.waitingFor ?? "工具调用"}（票据 ${ticketId}）`);
+    },
+  });
+  // 审批结果（含超时/取消/重启过期）回到 Router：llm 模式进持久 Inbox 由 RouterSession 确定性恢复，
+  // program 模式直接恢复同一任务。必须在任何 decide/恢复之前注册。
+  approvals.onEvent((ev) => {
+    if (ev.type === "resolved" && ev.ticket.deferred) {
+      router.notifyApprovalResolved(ev.ticket);
+    }
   });
   scheduler.setDefaultFire((rm) => {
     const reminderTitle = rm.rule ? `⏰ 周期提醒 (${rm.spec})` : "⏰ 定时提醒";
@@ -248,6 +283,16 @@ export async function runServe(argv: string[]): Promise<void> {
   if (restoredEvents > 0) {
     line(`♻️ 恢复了 ${restoredEvents} 条上次未处理的事件`);
   }
+  // 延迟审批启动恢复：先处理离线期间已过期的票据（按 deny 安全收尾），再按检查点重建/恢复任务：
+  // 未决票据重新出现在 /sync 与 GET /approvals 等用户答复；已决定未恢复的直接/经事件恢复。
+  const expiredTickets = approvals.takeStartupExpired();
+  if (expiredTickets.length > 0) {
+    line(`⌛ ${expiredTickets.length} 张审批票据在离线期间已过期，按拒绝收尾`);
+    for (const ticket of expiredTickets) router.notifyApprovalResolved(ticket);
+  }
+  await router.recoverDeferredApprovals({
+    pendingTicketIds: approvals.listPending().map((t) => t.id),
+  });
 
   line(`PocketAgent 服务已启动：${server.url}`);
   line(`Web / 桌面伴侣页：${server.url}${token ? `/?token=${token}` : "/"}`);
@@ -306,7 +351,8 @@ export async function runServe(argv: string[]): Promise<void> {
 
   try {
     await server.close();
-    approvals.closeAll();
+    // 优雅关闭：blocking 票据照旧失败关闭；deferred 票据保留 pending 与持久化，等重启后用户答复
+    approvals.closeAll({ keepDeferred: true });
     butler.stop();
     scheduler.stopTimers();
     await mcpHub.closeAll();

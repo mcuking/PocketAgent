@@ -104,6 +104,12 @@ export interface RouterSessionDeps {
    * 不注入时行为与改造前完全一致（纯内存队列）。
    */
   eventInbox?: DurableEventInbox;
+  /**
+   * 延迟审批结果事件（source=callback && meta.kind=approval_decision）的确定性处理器。
+   * 审批事件不交给模型、不渲染进会话：runBatch 先逐条 await 它（由 Router 恢复同一任务），
+   * 处理成功才算批次完成；抛错时批次不标 done，事件留在持久 Inbox 里等重放（恢复本身幂等）。
+   */
+  onApprovalDecision?: (event: AgentEvent) => void | Promise<void>;
 }
 
 /** Router 观测到的一条事件：知道「有这件事、投给了几个 Worker」，细节按 id 取 */
@@ -141,6 +147,7 @@ const ROUTER_PROMPT = `你是 PocketAgent 的 Router，一个常驻的调度中�
 「看一眼就够」的小事（确认一个文件在不在、瞥一行内容）。凡是需要多步、需要写东西、
 需要试错的，一律派给 Worker——你被新消息打断的代价比 Worker 高。
 同时你拥有个人记忆工具（memory_search / memory_upsert / memory_forget）：需要查用户过往经历或某位联系人背景时先调 memory_search；用户交代个人习惯、阶段目标或要求忘掉某事时可直接调 memory_upsert / memory_forget。
+你还有跨 Run 记忆工具 run_memory：用户明确要求「以后都…… / 记住这个要求」时写入长期指令（instruction_add）；推进或恢复任务时更新任务进度（progress_update）；向用户完成重要汇报后可记录已报告（reported_add），避免下一轮重复告知。系统会每轮自动注入指令、当前会话进度与最近已报告摘要。
 对于一句话就能办妥的日常助理事务——设提醒（schedule_create / schedule_list / schedule_cancel）、记待办与目标（todo_manage / goal_manage）、随手记账/健康/闪念（quick_log）——你可以直接调用工具当场完成，不必派 Worker；需要联网多步调研（web_search / web_fetch）、深入检索多篇知识库文档或调用耗时外部 MCP 工具时，再调用 dispatch_worker 派给后台 Worker。
 run_shell 是后台作业：调用后立刻返回 job id，命令在后台跑，结束时你会收到结果消息；
 要不要继续别的活由你判断，跑偏了用 stop_job 掐掉。
@@ -340,6 +347,7 @@ const LOCAL_TOOL_NAMES = [
   "memory_upsert",
   "memory_forget",
   "update_memory",
+  "run_memory",
   "schedule_create",
   "schedule_list",
   "schedule_cancel",
@@ -395,6 +403,15 @@ export function renderBatch(batch: QueuedEvent[]): string {
   });
   if (batch.length === 1) return parts[0];
   return `以下 ${batch.length} 条事件在上一次推理期间积压，合并处理：\n\n${parts.join("\n\n")}`;
+}
+
+/**
+ * 延迟审批结果事件：`source === "callback" && meta.kind === "approval_decision"`。
+ * 它由 Router 以 `triggerId = approval_<ticketId>` 投进持久 Inbox，只用于确定性恢复任务，
+ * 不是给模型看的内容——runBatch 会把它从模型批次里摘出去。
+ */
+export function isApprovalDecisionEvent(event: AgentEvent): boolean {
+  return event.source === "callback" && event.meta?.kind === "approval_decision";
 }
 
 /**
@@ -671,7 +688,33 @@ export class RouterSession {
     }
   }
 
-  private async runBatch(batch: QueuedEvent[]): Promise<void> {
+  private async runBatch(incoming: QueuedEvent[]): Promise<void> {
+    // 延迟审批结果事件是确定性的状态机输入：先分离出来逐条交给上层恢复任务，
+    // 绝不渲染给模型、不占模型调用，也不写进会话主干（审批票据与参数不属于对话内容）。
+    const approvalEvents = incoming.filter((q) => isApprovalDecisionEvent(q.event));
+    if (approvalEvents.length > 0) {
+      if (!this.deps.onApprovalDecision) {
+        // 没接恢复处理器就标 done 会把审批结果丢掉；抛错让批次留在 pending 等上层重放/修复
+        throw new Error("收到延迟审批结果事件，但 RouterSession 未配置 onApprovalDecision");
+      }
+      for (const q of approvalEvents) {
+        await this.deps.onApprovalDecision(q.event);
+      }
+      if (approvalEvents.length === incoming.length) {
+        // 本批只有审批事件：不调模型、不写会话主干，正常标 done + onTurn；
+        // 没有用户发言，因此不触发 onUserExchange 的记忆提炼，避免误记一轮空对话。
+        this.markBatchDone(incoming);
+        this.deps.onTurn?.({
+          batch: incoming.length,
+          steps: 0,
+          dispatched: [],
+          replied: false,
+        });
+        return;
+      }
+    }
+    // 混合批次：审批事件已经确定性处理完，只把普通事件交给模型；markDone 时整批（含审批事件）一起标完成
+    const batch = approvalEvents.length > 0 ? incoming.filter((q) => !isApprovalDecisionEvent(q.event)) : incoming;
     // 这一批主要属于哪个会话：回复要记到那个会话名下，不然账本里"我"说的话是没有归属的
     this.batchThreadIds = [...new Set(batch.map((q) => q.event.threadId).filter(Boolean))] as string[];
     const userQuery = batch
@@ -766,15 +809,7 @@ export class RouterSession {
     this.messages = trunkOnly(messages.filter((m) => m.role !== "system"));
     this.deps.sessions?.save(this.threadId, this.messages);
     // 批次成功结束才把事件标 done：失败批次留在 pending，等重启/显式 replay 重试
-    if (this.deps.eventInbox) {
-      try {
-        this.deps.eventInbox.markDone(batch.map((q) => q.key ?? eventKey(q.event)));
-      } catch (err) {
-        // 只报告、不阻断已经生成的回复与后续 onUserExchange/onTurn；
-        // 不传 threadId：避免上层 onError 把它当成「模型请求失败」再给用户发一条误导提示
-        this.deps.onError?.(err instanceof Error ? err : new Error(String(err)));
-      }
-    }
+    this.markBatchDone(incoming);
     if (userQuery) {
       this.deps.onUserExchange?.({
         userText: userQuery,
@@ -782,7 +817,19 @@ export class RouterSession {
         threadId: this.batchThreadIds[0],
       });
     }
-    this.deps.onTurn?.({ batch: batch.length, steps, dispatched, replied });
+    this.deps.onTurn?.({ batch: incoming.length, steps, dispatched, replied });
+  }
+
+  /** 批次成功收尾时把事件（含已确定性处理的审批事件）标 done；写失败只报告不阻断回复 */
+  private markBatchDone(batch: QueuedEvent[]): void {
+    if (!this.deps.eventInbox) return;
+    try {
+      this.deps.eventInbox.markDone(batch.map((q) => q.key ?? eventKey(q.event)));
+    } catch (err) {
+      // 只报告、不阻断已经生成的回复与后续 onUserExchange/onTurn；
+      // 不传 threadId：避免上层 onError 把它当成「模型请求失败」再给用户发一条误导提示
+      this.deps.onError?.(err instanceof Error ? err : new Error(String(err)));
+    }
   }
 
   /**
@@ -1229,8 +1276,12 @@ export class RouterSession {
           summary: `执行命令：${command.slice(0, 120)}`,
           args,
         },
-        { threadId: this.batchThreadIds[0] ?? local.context.threadId },
+        // 调度层自己动手没有 ReAct 检查点可挂起：强制走阻塞审批（serve 配了 blockingApproval）
+        { threadId: this.batchThreadIds[0] ?? local.context.threadId, approvalMode: "blocking" },
       );
+      if (verdict?.deferred) {
+        return "需要用户授权：调度层没有可挂起的检查点，不能在这里等审批。请把这类需要授权的操作派给 Worker（dispatch_worker），由它在后台发起授权并在获批后继续。";
+      }
       if (verdict?.decision === "deny") {
         return `已被拒绝：${verdict.reason ?? "用户不允许"}。不要重复调用，换个方式或说明做不了。`;
       }
@@ -1263,8 +1314,11 @@ export class RouterSession {
     }
     const verdict = await local.permissions?.check(
       { tool: name, summary, args },
-      { threadId: this.batchThreadIds[0] ?? local.context.threadId },
+      { threadId: this.batchThreadIds[0] ?? local.context.threadId, approvalMode: "blocking" },
     );
+    if (verdict?.deferred) {
+      return "需要用户授权：调度层没有可挂起的检查点，不能在这里等审批。请把这类需要授权的操作派给 Worker（dispatch_worker），由它在后台发起授权并在获批后继续。";
+    }
     if (verdict?.decision === "deny") {
       return `已被拒绝：${verdict.reason ?? "用户不允许"}。不要重复调用，换个方式或说明做不了。`;
     }

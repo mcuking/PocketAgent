@@ -17,7 +17,12 @@ import type { ToolContext, ToolRegistry } from "./tools.js";
 import { renderJobEvent, type JobInfo, type JobManager } from "./jobs.js";
 import { GUIDANCE_HEADER, type GuidanceQueue } from "./guidance.js";
 
-export type ToolPhase = "request" | "allowed" | "denied" | "done" | "error";
+/**
+ * 工具调用的进度阶段。
+ * `deferred` = ask 级工具已挂起为延迟审批票据：本轮不执行，ReAct 检查点保存后结束 Run，
+ * 等审批结果作为事件回来再恢复（不是失败，也不是用户拒绝）。
+ */
+export type ToolPhase = "request" | "allowed" | "denied" | "deferred" | "done" | "error";
 
 export interface ToolEvent {
   phase: ToolPhase;
@@ -53,6 +58,12 @@ export interface AgentRunOptions {
   guidance?: GuidanceQueue;
   /** 谁在跑这次循环（Router 传任务 id）。后台作业靠它归属到具体任务 */
   ownerId?: string;
+  /**
+   * 延迟审批恢复状态（由 Router 从 DeferredCheckpointStore 取出后传入）。
+   * 传了就沿用检查点里的完整 messages / pendingCalls 继续同一个 ReAct 循环，
+   * 不重新拼 system/history/goal。
+   */
+  resume?: DeferredResumeState;
 }
 
 export interface AgentDeps {
@@ -109,6 +120,76 @@ export const JOB_TOOLS: OpenAITool[] = [
   },
 ];
 
+/** 恢复时回填给被挂起调用的审批答案 */
+export type DeferredApprovalAnswer = "allow" | "always" | "deny";
+
+/**
+ * 一次延迟审批挂起时保存的 ReAct 恢复状态（持久化在 DeferredCheckpointStore 里）。
+ *
+ * 关键点：
+ *  - `messages` 是**截止挂起时刻**的完整模型上下文：已含 assistant 的 tool_calls 与挂起调用之前
+ *    已完成的前序工具结果，因此恢复时不用（也不能）重新拼 system/history/goal；
+ *  - `pendingCalls` 从被挂起的那个调用开始，包含同一 assistant message 中排在它后面的并行调用，
+ *    恢复时按序执行：第一个用审批结果走 PermissionManager.checkResolved 复核，其余正常走权限闸门
+ *    （可能再次 defer 生成新票据/新检查点）；已完成的调用不会重复执行；
+ *  - `attempts` 保留同一调用重复计数（MAX_IDENTICAL_CALLS），恢复后第一个已审批调用不重复计数；
+ *  - `myJobs` 记录本任务起的后台作业：同进程恢复时已结束未消费的作业结果会补投，仍在跑的作业
+ *    重新挂 onSettled / waitNext 等；**跨进程重启后 JobManager 内存丢失，不存在的作业直接跳过**
+ *    （结果无法补投，这是内存作业管理器的诚实边界）。
+ */
+export interface DeferredResumeState {
+  messages: ChatMessage[];
+  pendingCalls: ToolCall[];
+  /** 触发检查点的审批票据 id（应等于 pendingCalls[0] 对应的票据） */
+  ticketId: string;
+  /** 恢复时给 pendingCalls[0] 的审批结果；保存检查点时占位为 deny，恢复前由审批结果覆盖 */
+  approval: DeferredApprovalAnswer;
+  /** 审批被拒绝/过期/取消时给模型与审计的说明 */
+  approvalReason?: string;
+  interim: string[];
+  steps: number;
+  iterations: number;
+  attempts: [string, number][];
+  myJobs: string[];
+  /** 被挂起那一轮是否只调用了作业管理工具（决定恢复后是否补记步数） */
+  pollOnly: boolean;
+}
+
+/** executeToolCall 抛出的专用错误携带的信息 */
+export interface DeferredToolCallInfo {
+  ticketId: string;
+  tool: string;
+  summary: string;
+  args: unknown;
+  callId: string;
+}
+
+/**
+ * 延迟审批挂起：ask 级工具被挂起为 deferred 票据，本轮不执行。
+ * runAgent 捕获后会附上完整恢复状态（state）再抛给 Router；Router 据此保存检查点、
+ * 把任务置为 blocked 并释放 Worker。绝不能被普通工具执行的 catch-all 当成失败吞掉。
+ */
+export class DeferredToolCallError extends Error {
+  readonly ticketId: string;
+  readonly tool: string;
+  readonly summary: string;
+  readonly args: unknown;
+  readonly callId: string;
+  /** 只有从 runAgent 抛出的错误才带完整可恢复状态 */
+  readonly state?: DeferredResumeState;
+
+  constructor(info: DeferredToolCallInfo, state?: DeferredResumeState) {
+    super(`工具 ${info.tool} 等待用户确认（票据 ${info.ticketId}）`);
+    this.name = "DeferredToolCallError";
+    this.ticketId = info.ticketId;
+    this.tool = info.tool;
+    this.summary = info.summary;
+    this.args = info.args;
+    this.callId = info.callId;
+    this.state = state;
+  }
+}
+
 const BASE_PROMPT = `你是 PocketAgent 的个人助理，运行在常驻 Router/Worker 架构里。
 
 工作方式：
@@ -143,12 +224,35 @@ export async function runAgent(
   const tools: OpenAITool[] = registry.toOpenAI();
   if (jobEnabled) tools.push(...JOB_TOOLS);
 
-  const messages: ChatMessage[] = [{ role: "system", content: BASE_PROMPT }];
-  if (opts.notes?.length) {
-    messages.push({ role: "system", content: `已知上下文：\n${opts.notes.join("\n")}` });
+  const resume = opts.resume;
+  let messages: ChatMessage[];
+  let interim: string[];
+  /** 中途说的话（例如"已开始，稍等"）也属于交付内容，最终一起返回 */
+  let steps: number;
+  let iterations: number;
+  let attempts: Map<string, number>;
+  let pollOnly = resume?.pollOnly ?? false;
+  const myJobs = new Set<string>(resume?.myJobs ?? []);
+
+  if (resume) {
+    // 恢复：不重新拼 system/history/goal，直接沿用检查点里截止挂起时的完整上下文
+    messages = resume.messages;
+    interim = resume.interim;
+    steps = resume.steps;
+    iterations = resume.iterations;
+    attempts = new Map(resume.attempts);
+  } else {
+    messages = [{ role: "system", content: BASE_PROMPT }];
+    if (opts.notes?.length) {
+      messages.push({ role: "system", content: `已知上下文：\n${opts.notes.join("\n")}` });
+    }
+    if (opts.history?.length) messages.push(...opts.history);
+    messages.push({ role: "user", content: goal });
+    interim = [];
+    steps = 0;
+    iterations = 0;
+    attempts = new Map();
   }
-  if (opts.history?.length) messages.push(...opts.history);
-  messages.push({ role: "user", content: goal });
 
   const onDelta = opts.onDelta ?? (() => {});
   const emitTool = opts.onToolEvent ?? (() => {});
@@ -157,26 +261,27 @@ export async function runAgent(
     if (signal?.aborted) throw new Error("任务已被中止（可能是长时间无进展，或你手动取消）");
   };
 
-  /** 中途说的话（例如"已开始，稍等"）也属于交付内容，最终一起返回 */
-  const interim: string[] = [];
   const settle = (final: string): string =>
     interim.length ? [...interim, final].filter(Boolean).join("\n\n") : final;
 
   // 模型不支持工具调用时，退化为纯文本，保证任何实现都能跑
   if (!llm.streamChat && !llm.chat) {
+    if (resume) throw new Error("当前模型不支持工具调用，无法恢复等待审批的任务");
     return llm.stream ? llm.stream(messages, onDelta) : llm.complete(messages);
   }
 
   // 本次运行起的作业与它们的结果。作业可能在自己还没说完话时就结束了，
   // 所以不能只看「还有没有在跑的」——已结束但没消费的结果也要补投一次。
-  const myJobs = new Set<string>();
   const settled: JobInfo[] = [];
-  /**
-   * 同一调用重复了几次。
-   * 日志里踩过的坑：一条命令超时/空输出后，模型会原样再发一遍，
-   * 十几轮下来烧光步数，最后甚至去 rm -rf 清理。这里直接拦住第三次。
-   */
-  const attempts = new Map<string, number>();
+  // 恢复：检查点只记了 myJobs id。同进程里 JobManager 还在，已结束但未消费的作业结果要补投；
+  // 仍在跑的作业通过下面的 onSettled 与 waitNext 等。跨进程重启后 JobManager 内存丢失，
+  // 不存在的作业直接跳过（结果无法补投，这是内存作业管理器的诚实边界）。
+  if (resume && jobs) {
+    for (const id of myJobs) {
+      const job = jobs.get(id);
+      if (job && job.status !== "running" && !job.consumed) settled.push(job);
+    }
+  }
   const offSettled = jobs?.onSettled((job) => {
     if (myJobs.has(job.id)) settled.push(job);
   });
@@ -195,11 +300,105 @@ export async function runAgent(
   const hasRunningMine = (): boolean =>
     Boolean(jobs) && [...myJobs].some((id) => jobs!.get(id)?.status === "running");
 
+  /**
+   * 执行一个工具调用并把结果写回 messages。
+   * - 普通调用：先做同一调用重复计数（MAX_IDENTICAL_CALLS），再走权限闸门；
+   * - 恢复后的第一个 pending call：不再重复计数，权限层改用 checkResolved 复核已审批结果；
+   * - 命中延迟审批：executeToolCall 抛 DeferredToolCallError，由外层附上完整状态后继续上抛。
+   */
+  const runOneCall = async (
+    call: ToolCall,
+    approved?: { decision: DeferredApprovalAnswer; reason?: string },
+  ): Promise<void> => {
+    ensureAlive();
+    if (!approved) {
+      const key = `${call.function.name}:${call.function.arguments}`;
+      const times = (attempts.get(key) ?? 0) + 1;
+      attempts.set(key, times);
+      if (times > MAX_IDENTICAL_CALLS) {
+        // 不再执行，直接把「这条路走不通」告诉模型，逼它换方式或收尾
+        messages.push({
+          role: "tool",
+          tool_call_id: call.id,
+          content:
+            `同一次调用已经重复 ${MAX_IDENTICAL_CALLS} 次，已阻止再次执行。` +
+            "原样重试不会改变结果：换一种做法（改参数、缩小范围、分批），" +
+            "或者基于现有信息直接给出结论并说明卡在哪。",
+        });
+        return;
+      }
+    }
+    const before = new Set(jobs?.list().map((j) => j.id) ?? []);
+    const result = await executeToolCall(
+      call,
+      deps,
+      emitTool,
+      jobs,
+      opts.ownerId,
+      opts.signal,
+      approved,
+    );
+    for (const job of jobs?.list() ?? []) {
+      if (!before.has(job.id)) myJobs.add(job.id);
+    }
+    messages.push({ role: "tool", tool_call_id: call.id, content: result });
+  };
+
+  /** 把“被挂起”的专用错误附上此刻的完整 ReAct 状态：pendingCalls 从被 defer 的调用开始 */
+  const withResumeState = (err: DeferredToolCallError, remaining: ToolCall[]): DeferredToolCallError => {
+    const state: DeferredResumeState = {
+      messages,
+      pendingCalls: remaining,
+      ticketId: err.ticketId,
+      // 决定尚未产生：保存检查点时占位为 deny（真正恢复时由审批结果覆盖），失败关闭
+      approval: "deny",
+      interim,
+      steps,
+      iterations,
+      attempts: [...attempts.entries()],
+      myJobs: [...myJobs],
+      pollOnly,
+    };
+    return new DeferredToolCallError(
+      {
+        ticketId: err.ticketId,
+        tool: err.tool,
+        summary: err.summary,
+        args: err.args,
+        callId: err.callId,
+      },
+      state,
+    );
+  };
+
   try {
+    // 恢复：先把被挂起那一轮尚未执行的并行调用按序跑完。
+    // 第一个调用（被 defer 的那个）用已审批结果走 checkResolved 复核；其余调用正常走权限闸门
+    // （可能再次 defer，生成新票据/新检查点）。已完成的前序调用不在 pendingCalls 里，不会重复执行。
+    if (resume) {
+      const pending = resume.pendingCalls;
+      for (let i = 0; i < pending.length; i++) {
+        try {
+          await runOneCall(
+            pending[i],
+            i === 0
+              ? {
+                  decision: resume.approval,
+                  ...(resume.approvalReason ? { reason: resume.approvalReason } : {}),
+                }
+              : undefined,
+          );
+        } catch (err) {
+          if (err instanceof DeferredToolCallError) throw withResumeState(err, pending.slice(i));
+          throw err;
+        }
+      }
+      // 被挂起那一轮的步数还没记：与正常循环一致，非纯作业管理轮补记一步
+      if (!pollOnly) steps++;
+    }
+
     // 不能用 for 计数：纯粹等作业/查作业的那几轮不该消耗步数，否则一条 20 秒的
     // 命令就能把 maxSteps 耗光，任务带着「结束状态未知」收尾——真正跑着的作业还在后台。
-    let steps = 0;
-    let iterations = 0;
     const maxIterations = maxSteps * 3 + 6;
     while (steps < maxSteps && iterations < maxIterations) {
       iterations++;
@@ -253,31 +452,17 @@ export async function runAgent(
       });
       if (response.content?.trim()) interim.push(response.content.trim());
 
-      const pollOnly = Boolean(jobs) && response.toolCalls.every((c) => JOB_MGMT_TOOLS.has(c.function.name));
+      pollOnly = Boolean(jobs) && response.toolCalls.every((c) => JOB_MGMT_TOOLS.has(c.function.name));
 
-      for (const call of response.toolCalls) {
-        ensureAlive();
-        const key = `${call.function.name}:${call.function.arguments}`;
-        const times = (attempts.get(key) ?? 0) + 1;
-        attempts.set(key, times);
-        if (times > MAX_IDENTICAL_CALLS) {
-          // 不再执行，直接把「这条路走不通」告诉模型，逼它换方式或收尾
-          messages.push({
-            role: "tool",
-            tool_call_id: call.id,
-            content:
-              `同一次调用已经重复 ${MAX_IDENTICAL_CALLS} 次，已阻止再次执行。` +
-              "原样重试不会改变结果：换一种做法（改参数、缩小范围、分批），" +
-              "或者基于现有信息直接给出结论并说明卡在哪。",
-          });
-          continue;
+      for (let i = 0; i < response.toolCalls.length; i++) {
+        try {
+          await runOneCall(response.toolCalls[i]);
+        } catch (err) {
+          if (err instanceof DeferredToolCallError) {
+            throw withResumeState(err, response.toolCalls.slice(i));
+          }
+          throw err;
         }
-        const before = new Set(jobs?.list().map((j) => j.id) ?? []);
-        const result = await executeToolCall(call, deps, emitTool, jobs, opts.ownerId, opts.signal);
-        for (const job of jobs?.list() ?? []) {
-          if (!before.has(job.id)) myJobs.add(job.id);
-        }
-        messages.push({ role: "tool", tool_call_id: call.id, content: result });
       }
       if (!pollOnly) steps++;
     }
@@ -320,6 +505,8 @@ async function executeToolCall(
   jobs?: JobManager,
   ownerId?: string,
   signal?: AbortSignal,
+  /** 延迟审批恢复时传入：已审批结果，交给 PermissionManager.checkResolved 重新复核后执行 */
+  approved?: { decision: DeferredApprovalAnswer; reason?: string },
 ): Promise<string> {
   const name = call.function.name;
   if (jobs && (name === "job_output" || name === "list_jobs" || name === "stop_job")) {
@@ -348,10 +535,23 @@ async function executeToolCall(
   emit({ phase: "request", tool: name, summary });
 
   // 把任务/会话归属与中止信号带进权限层：审批单据此归属到正确会话，任务取消时立即撤销
-  const outcome = await deps.permissions.check(
-    { tool: name, summary, args },
-    { signal, taskId: ownerId, threadId: deps.toolContext.threadId },
-  );
+  const req = { tool: name, summary, args };
+  const ctx = { signal, taskId: ownerId, threadId: deps.toolContext.threadId };
+  const outcome = approved
+    ? await deps.permissions.checkResolved(req, approved.decision, ctx, approved.reason)
+    : await deps.permissions.check(req, ctx);
+  if (outcome.deferred) {
+    // 延迟审批：本次不执行。抛专用错误让 runAgent 保存检查点并结束 Run；
+    // 这一步在工具执行的 try/catch 之外，绝不会被当成普通失败吞掉。
+    emit({ phase: "deferred", tool: name, summary, output: outcome.reason });
+    throw new DeferredToolCallError({
+      ticketId: outcome.deferred.ticketId,
+      tool: name,
+      summary,
+      args,
+      callId: call.id,
+    });
+  }
   if (outcome.decision === "deny") {
     emit({ phase: "denied", tool: name, summary, output: outcome.reason });
     return `已被拒绝：${outcome.reason ?? "用户不允许"}。请不要重复调用，改用其他方式或直接说明。`;
