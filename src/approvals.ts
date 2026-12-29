@@ -12,7 +12,7 @@
  *   - 超时无人响应（默认 5 分钟）自动按 `deny` 安全回退，绝不让后台任务永久僵尸化。
  */
 
-import type { Decision, PermissionRequest } from "./permissions.js";
+import type { Decision, PermissionContext, PermissionRequest } from "./permissions.js";
 
 export type ApprovalAnswer = Decision | "always";
 
@@ -21,11 +21,16 @@ export interface ApprovalTicket {
   tool: string;
   summary: string;
   args: unknown;
+  /** 发起该工具调用的任务与会话：客户端据此把授权卡归到正确会话，取消时也据此撤销 */
+  taskId?: string;
+  threadId?: string;
   status: "pending" | "resolved" | "expired";
   decision?: ApprovalAnswer;
   createdAt: number;
   expiresAt: number;
   resolvedAt?: number;
+  /** 非用户决定而结束时记录原因：超时 / 任务取消 / 服务关闭 */
+  closedBy?: "timeout" | "cancelled" | "shutdown";
 }
 
 export type ApprovalEvent =
@@ -43,7 +48,11 @@ export class ApprovalBroker {
   private readonly tickets = new Map<string, ApprovalTicket>();
   private readonly resolvers = new Map<
     string,
-    { resolve: (ans: ApprovalAnswer) => void; timer: ReturnType<typeof setTimeout> }
+    {
+      resolve: (ans: ApprovalAnswer) => void;
+      timer: ReturnType<typeof setTimeout>;
+      cleanup: () => void;
+    }
   >();
   private readonly listeners = new Set<(event: ApprovalEvent) => void>();
 
@@ -57,11 +66,19 @@ export class ApprovalBroker {
   }
 
   private emit(ev: ApprovalEvent): void {
-    for (const fn of this.listeners) fn(ev);
+    for (const fn of this.listeners) {
+      try {
+        fn(ev);
+      } catch {
+        // 单个订阅者（例如断开中的 SSE）出错不能影响审批结算与其它订阅者
+      }
+    }
   }
 
   /** 供 `PermissionManager` 调用的异步审批钩子 */
-  request(req: PermissionRequest): Promise<ApprovalAnswer> {
+  request(req: PermissionRequest, ctx: PermissionContext = {}): Promise<ApprovalAnswer> {
+    // 任务在登记审批单之前已经取消：不产生票据，直接失败关闭
+    if (ctx.signal?.aborted) return Promise.resolve("deny");
     const now = Date.now();
     const id = `apr_${++this.seq}_${now.toString(36).slice(-4)}`;
     const ticket: ApprovalTicket = {
@@ -69,6 +86,8 @@ export class ApprovalBroker {
       tool: req.tool,
       summary: req.summary,
       args: req.args,
+      ...(ctx.taskId ? { taskId: ctx.taskId } : {}),
+      ...(ctx.threadId ? { threadId: ctx.threadId } : {}),
       status: "pending",
       createdAt: now,
       expiresAt: now + this.timeoutMs,
@@ -76,18 +95,19 @@ export class ApprovalBroker {
     this.tickets.set(id, ticket);
 
     return new Promise<ApprovalAnswer>((resolve) => {
+      const onAbort = () => {
+        if (!this.resolvers.has(id)) return;
+        this.finish(id, "expired", "deny", { closedBy: "cancelled", resolve: false });
+      };
+      const cleanup = () => ctx.signal?.removeEventListener("abort", onAbort);
+      ctx.signal?.addEventListener("abort", onAbort, { once: true });
       const timer = setTimeout(() => {
         if (!this.resolvers.has(id)) return;
-        this.resolvers.delete(id);
-        ticket.status = "expired";
-        ticket.decision = "deny";
-        ticket.resolvedAt = Date.now();
-        this.emit({ type: "resolved", ticket: { ...ticket } });
-        resolve("deny");
+        this.finish(id, "expired", "deny", { closedBy: "timeout", resolve: false });
       }, this.timeoutMs);
       timer.unref?.();
 
-      this.resolvers.set(id, { resolve, timer });
+      this.resolvers.set(id, { resolve, timer, cleanup });
       this.emit({ type: "requested", ticket: { ...ticket } });
     });
   }
@@ -98,15 +118,9 @@ export class ApprovalBroker {
     const pending = this.resolvers.get(id);
     if (!ticket || !pending) return null;
 
-    clearTimeout(pending.timer);
-    this.resolvers.delete(id);
-    ticket.status = "resolved";
-    ticket.decision = decision;
-    ticket.resolvedAt = Date.now();
+    const settled = this.finish(id, "resolved", decision, { resolve: true });
     this.pruneOld();
-    this.emit({ type: "resolved", ticket: { ...ticket } });
-    pending.resolve(decision);
-    return { ...ticket };
+    return settled;
   }
 
   listPending(): ApprovalTicket[] {
@@ -123,17 +137,36 @@ export class ApprovalBroker {
 
   /** 服务停止时将所有未决审批单安全拒绝，释放挂起的 Promise */
   closeAll(): void {
-    for (const [id, pending] of this.resolvers.entries()) {
-      clearTimeout(pending.timer);
-      const t = this.tickets.get(id);
-      if (t) {
-        t.status = "expired";
-        t.decision = "deny";
-        t.resolvedAt = Date.now();
-      }
-      pending.resolve("deny");
+    for (const id of [...this.resolvers.keys()]) {
+      this.finish(id, "expired", "deny", { closedBy: "shutdown", resolve: false });
     }
-    this.resolvers.clear();
+  }
+
+  /**
+   * 结算一张仍 pending 的票据：清定时器与 abort 监听、写终态、广播 resolved，并按需兑现挂起的 Promise。
+   * 只有 resolver 还在时才会生效，所以重复 decide / 取消后迟到的 allow 都是无操作（返回 null / 404）。
+   */
+  private finish(
+    id: string,
+    status: "resolved" | "expired",
+    decision: ApprovalAnswer,
+    opts: { closedBy?: ApprovalTicket["closedBy"]; resolve: boolean },
+  ): ApprovalTicket | null {
+    const ticket = this.tickets.get(id);
+    const pending = this.resolvers.get(id);
+    if (!ticket || !pending) return null;
+    clearTimeout(pending.timer);
+    pending.cleanup();
+    this.resolvers.delete(id);
+    ticket.status = status;
+    ticket.decision = decision;
+    ticket.resolvedAt = Date.now();
+    if (opts.closedBy) ticket.closedBy = opts.closedBy;
+    else delete ticket.closedBy;
+    this.emit({ type: "resolved", ticket: { ...ticket } });
+    if (opts.resolve) pending.resolve(decision);
+    else pending.resolve("deny");
+    return { ...ticket };
   }
 
   private pruneOld(): void {

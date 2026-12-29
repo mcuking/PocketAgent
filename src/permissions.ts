@@ -23,8 +23,21 @@ export interface PermissionRequest {
   args: unknown;
 }
 
+/** 一次权限判定附带的运行上下文：谁在请求、以及是否已经取消 */
+export interface PermissionContext {
+  /** 任务被中止（/cancel、Watchdog、服务关闭）时撤销仍在等待的审批 */
+  signal?: AbortSignal;
+  /** 发起工具调用的任务 id（审批票据与审计据此归属） */
+  taskId?: string;
+  /** 发起工具调用的会话 id */
+  threadId?: string;
+}
+
 /** 由 CLI/UI 实现：弹出一次审批交互 */
-export type ApprovalHandler = (req: PermissionRequest) => Promise<Decision | "always">;
+export type ApprovalHandler = (
+  req: PermissionRequest,
+  ctx?: PermissionContext,
+) => Promise<Decision | "always">;
 
 export interface PermissionOutcome {
   decision: Decision;
@@ -76,12 +89,18 @@ export class PermissionManager {
     return [...this.sessionAllow];
   }
 
-  async check(req: PermissionRequest): Promise<PermissionOutcome> {
+  async check(req: PermissionRequest, ctx: PermissionContext = {}): Promise<PermissionOutcome> {
     const started = Date.now();
     const policy = this.policies[req.tool] ?? "ask";
 
+    // 已经取消的任务不应该再触发任何新动作（包括本该 allow 的工具）
+    if (ctx.signal?.aborted) {
+      this.audit(req, "deny", "任务已中止", started, ctx);
+      return { decision: "deny", reason: "任务已中止，未执行该操作" };
+    }
+
     if (policy === "deny") {
-      this.audit(req, "deny", "策略禁止", started);
+      this.audit(req, "deny", "策略禁止", started, ctx);
       return { decision: "deny", reason: `工具 ${req.tool} 已被策略禁止` };
     }
 
@@ -89,37 +108,49 @@ export class PermissionManager {
       const command = String((req.args as { command?: string })?.command ?? "");
       const screen = screenCommand(command);
       if (!screen.ok) {
-        this.audit(req, "deny", `危险命令：${screen.reason}`, started);
+        this.audit(req, "deny", `危险命令：${screen.reason}`, started, ctx);
         return { decision: "deny", reason: `命令被安全策略拒绝（${screen.reason}）` };
       }
     }
 
     if (policy === "allow" || this.sessionAllow.has(req.tool)) {
-      this.audit(req, "allow", policy === "allow" ? "策略允许" : "本会话已放行", started);
+      this.audit(req, "allow", policy === "allow" ? "策略允许" : "本会话已放行", started, ctx);
       return { decision: "allow" };
     }
 
     if (!this.approval) {
       // 无交互界面（脚本/测试）时按拒绝处理，绝不放行
-      this.audit(req, "deny", "无审批通道", started);
+      this.audit(req, "deny", "无审批通道", started, ctx);
       return { decision: "deny", reason: "当前环境无法弹出审批，已拒绝" };
     }
 
-    const answer = await this.approval(req);
+    const pending = Promise.resolve().then(() => this.approval!(req, ctx));
+    const answer = await raceWithAbort(pending, ctx.signal);
+    // 审批期间任务被取消：即使审批端稍后点了允许，也按失败关闭处理，绝不执行
+    if (answer === "aborted" || ctx.signal?.aborted) {
+      this.audit(req, "deny", "审批期间任务已中止", started, ctx);
+      return { decision: "deny", reason: "任务已中止，未执行该操作" };
+    }
     if (answer === "always") {
       this.sessionAllow.add(req.tool);
-      this.audit(req, "allow", "用户选择本会话总是允许", started);
+      this.audit(req, "allow", "用户选择本会话总是允许", started, ctx);
       return { decision: "allow" };
     }
     if (answer === "allow") {
-      this.audit(req, "allow", "用户本次允许", started);
+      this.audit(req, "allow", "用户本次允许", started, ctx);
       return { decision: "allow" };
     }
-    this.audit(req, "deny", "用户拒绝", started);
+    this.audit(req, "deny", "用户拒绝", started, ctx);
     return { decision: "deny", reason: "用户拒绝执行该操作" };
   }
 
-  private audit(req: PermissionRequest, decision: Decision, reason: string, started: number): void {
+  private audit(
+    req: PermissionRequest,
+    decision: Decision,
+    reason: string,
+    started: number,
+    ctx: PermissionContext = {},
+  ): void {
     try {
       const line = JSON.stringify({
         at: new Date().toISOString(),
@@ -129,12 +160,38 @@ export class PermissionManager {
         decision,
         reason,
         ms: Date.now() - started,
+        ...(ctx.taskId ? { taskId: ctx.taskId } : {}),
+        ...(ctx.threadId ? { threadId: ctx.threadId } : {}),
       });
       fs.appendFileSync(auditPath(), line + "\n", "utf8");
     } catch {
       // 审计失败不能影响主流程
     }
   }
+}
+
+/** 等待审批时同时监听中止信号；任务取消后立即按拒绝返回，不再等 5 分钟超时 */
+function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T | "aborted"> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.resolve("aborted");
+  return new Promise<T | "aborted">((resolve, reject) => {
+    const onAbort = () => {
+      cleanup();
+      resolve("aborted");
+    };
+    const cleanup = () => signal.removeEventListener("abort", onAbort);
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        cleanup();
+        resolve(value);
+      },
+      (err) => {
+        cleanup();
+        reject(err);
+      },
+    );
+  });
 }
 
 function truncateArgs(args: unknown): unknown {

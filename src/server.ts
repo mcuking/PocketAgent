@@ -338,7 +338,7 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
         kind: "approval",
         title: `🔒 待你授权：${ev.ticket.tool}`,
         body: ev.ticket.summary.slice(0, 140),
-        threadId: "default",
+        threadId: ev.ticket.threadId ?? "default",
         at: Date.now(),
       });
     }

@@ -273,7 +273,7 @@ export async function runAgent(
           continue;
         }
         const before = new Set(jobs?.list().map((j) => j.id) ?? []);
-        const result = await executeToolCall(call, deps, emitTool, jobs, opts.ownerId);
+        const result = await executeToolCall(call, deps, emitTool, jobs, opts.ownerId, opts.signal);
         for (const job of jobs?.list() ?? []) {
           if (!before.has(job.id)) myJobs.add(job.id);
         }
@@ -319,6 +319,7 @@ async function executeToolCall(
   emit: (e: ToolEvent) => void,
   jobs?: JobManager,
   ownerId?: string,
+  signal?: AbortSignal,
 ): Promise<string> {
   const name = call.function.name;
   if (jobs && (name === "job_output" || name === "list_jobs" || name === "stop_job")) {
@@ -346,10 +347,19 @@ async function executeToolCall(
   }
   emit({ phase: "request", tool: name, summary });
 
-  const outcome = await deps.permissions.check({ tool: name, summary, args });
+  // 把任务/会话归属与中止信号带进权限层：审批单据此归属到正确会话，任务取消时立即撤销
+  const outcome = await deps.permissions.check(
+    { tool: name, summary, args },
+    { signal, taskId: ownerId, threadId: deps.toolContext.threadId },
+  );
   if (outcome.decision === "deny") {
     emit({ phase: "denied", tool: name, summary, output: outcome.reason });
     return `已被拒绝：${outcome.reason ?? "用户不允许"}。请不要重复调用，改用其他方式或直接说明。`;
+  }
+  // 审批返回之后、真正执行之前再核对一次中止：避免「刚点允许就被取消」仍产生副作用
+  if (signal?.aborted) {
+    emit({ phase: "denied", tool: name, summary, output: "任务已中止" });
+    return "任务已被中止，未执行该操作。";
   }
   emit({ phase: "allowed", tool: name, summary });
 
