@@ -26,7 +26,7 @@ PocketAgent 采用 **「多端薄壳 + 常驻双层并发调度内核 + 分层�
 
 ![PocketAgent Always-on 架构总览](spec/architecture/pocketagent-always-on.png)
 
-> 按 [Building always-on agents](https://claude.com/resources/articles/building-always-on-agents) 的 **Event Inbox / Timers / Memory / Permissions / Outbox** 五原语视角，依据当前源码实现绘制：Run 由事件与定时唤醒，先落盘再执行；记忆跨 Run 注入；工具调用统一过权限闸门；主动外推经持久发件箱投递。图中虚线小字标注的 **deferred 检查点恢复**、**任务进度 / 独立指令文件 / 已报告清单** 尚未实现，属于下一步演进，不是现状承诺；边界见 [ADR-0008](spec/decisions/ADR-0008-durable-run-inbox-and-outbox-at-least-once.md)、[SPEC-0001](spec/specs/SPEC-0001-intake-routing-and-session-serial-execution.md) 与[架构蓝图](spec/architecture/overview.md)。可编辑矢量源：[SVG](spec/architecture/pocketagent-always-on.svg)。
+> 按 [Building always-on agents](https://claude.com/resources/articles/building-always-on-agents) 的 **Event Inbox / Timers / Memory / Permissions / Outbox** 五原语视角，依据当前源码实现绘制：Run 由事件与定时唤醒，先落盘再执行；记忆跨 Run 注入；工具调用统一过权限闸门；主动外推经持久发件箱投递。**deferred 检查点恢复** 与 **Run Memory 文件层** 均已落地：`serve` 下 `ask` 级工具挂起为持久票据并保存 ReAct 检查点，结束本轮 Run、释放 Worker，审批结果作为事件回到持久 Inbox 后确定性恢复同一任务/会话；跨 Run 记忆以 `run-memory/` 下的 `instructions.md`、`reported.md`、`progress/<thread>.md` 与 `index.md` 每轮注入并自动记录。边界（至少一次而非恰好一次、无跨进程锁、`JobManager` 不跨重启、真实环境未验收等）见 [ADR-0008](spec/decisions/ADR-0008-durable-run-inbox-and-outbox-at-least-once.md)、[ADR-0009](spec/decisions/ADR-0009-deferred-tool-calls-with-durable-checkpoints.md)、[ADR-0010](spec/decisions/ADR-0010-run-memory-markdown-file-layer.md)、[SPEC-0001](spec/specs/SPEC-0001-intake-routing-and-session-serial-execution.md) 与[架构蓝图](spec/architecture/overview.md)。可编辑矢量源：[SVG](spec/architecture/pocketagent-always-on.svg)。
 
 以下三张详细架构图分别从 **静态模块拓扑**、**动态全双工执行时序** 与 **记忆演化及持久化存储** 三个维度完整呈现当前代码实现。
 

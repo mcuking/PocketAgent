@@ -2,17 +2,17 @@
 
 > 本文件由 `node scripts/spec.mjs --write` 确定性生成，请勿手动编辑。运行 `pnpm spec:check` 校验记录、链接与本索引。
 
-共 25 条有效记录；`spec/_templates/` 下的空白模板不是记录，不参与编号、引用或本索引。日期为记录日期，不代表历史决定或测试发生日期。权威说明与生命周期见 [工程上下文指南](README.md)。
+共 27 条有效记录；`spec/_templates/` 下的空白模板不是记录，不参与编号、引用或本索引。日期为记录日期，不代表历史决定或测试发生日期。权威说明与生命周期见 [工程上下文指南](README.md)。
 
 ## 行为规格
 
 | 编号 | 状态 | 日期 | 标题 | 摘要 |
 | --- | --- | --- | --- | --- |
-| [SPEC-0001](specs/SPEC-0001-intake-routing-and-session-serial-execution.md) | `current` | 2026-12-29 | 准入、协调调度与同会话串行 | 准入、调度、同会话串行、投机草稿与持久事件收件箱的现行契约，覆盖 INTAKE-01～03、SERIAL-01～02、DRAFT-01、DISPATCH-01、EVENT-INBOX-01 稳定条款及实现与证据边界。 |
-| [SPEC-0002](specs/SPEC-0002-worker-jobs-and-supervision.md) | `current` | 2026-12-27 | 隔离 Worker、全双工后台作业与模型化监督 | ReAct 执行、步数与输出预算、后台作业等待与归属、阶段视图、Watchdog 判官与硬阈值兜底。 |
-| [SPEC-0003](specs/SPEC-0003-context-memory-models-and-persistence.md) | `current` | 2026-12-27 | 上下文压缩、个人记忆、模型路由与持久化 | 按体积压缩、三层个人记忆与检索、模型分层与容灾、任务/会话原子快照及可选状态后端边界。 |
+| [SPEC-0001](specs/SPEC-0001-intake-routing-and-session-serial-execution.md) | `current` | 2026-12-29 | 准入、协调调度与同会话串行 | 准入、调度、同会话串行、投机草稿、持久事件收件箱与审批结果事件确定性恢复的现行契约，覆盖 INTAKE-01～03、SERIAL-01～02、DRAFT-01、DISPATCH-01、EVENT-INBOX-01 稳定条款及实现与证据边界。 |
+| [SPEC-0002](specs/SPEC-0002-worker-jobs-and-supervision.md) | `current` | 2026-12-29 | 隔离 Worker、全双工后台作业与模型化监督 | ReAct 执行、延迟审批检查点与恢复、步数与输出预算、后台作业等待与归属、阶段视图、Watchdog 判官与硬阈值兜底。 |
+| [SPEC-0003](specs/SPEC-0003-context-memory-models-and-persistence.md) | `current` | 2026-12-29 | 上下文压缩、个人记忆、模型路由与持久化 | 按体积压缩、三层个人记忆与检索、跨 Run 记忆 Markdown 文件层、模型分层与容灾、任务/会话原子快照、延迟审批检查点/票据文件及可选状态后端边界。 |
 | [SPEC-0004](specs/SPEC-0004-proactive-butler-and-external-integrations.md) | `current` | 2026-12-29 | 主动管家、外部信息源与推送 | 早晚简报、目标心跳、免打扰与冷却、ICS/RSS 有界拉取、四通道外推、持久 Outbox 重试及设置写入与失败隔离边界。 |
-| [SPEC-0005](specs/SPEC-0005-clients-sync-and-tools.md) | `current` | 2026-12-29 | 多端接入、双轨同步与工具权限 | 多端接入、双轨同步与工具权限的现行契约，覆盖 SYNC-01～02、PERM-01～03 稳定条款、远程审批归属与取消撤销、持久收件箱/发件箱的同步边界、文档/知识库/MCP 及实现与证据边界。 |
+| [SPEC-0005](specs/SPEC-0005-clients-sync-and-tools.md) | `current` | 2026-12-29 | 多端接入、双轨同步与工具权限 | 多端接入、双轨同步与工具权限的现行契约，覆盖 SYNC-01～02、PERM-01～03、DEFER-01 稳定条款、远程审批与延迟审批、持久收件箱/发件箱的同步边界、Run Memory 工具默认权限、文档/知识库/MCP 及实现与证据边界。 |
 | [SPEC-0006](specs/SPEC-0006-tunnel-docker-and-cloud-node.md) | `current` | 2026-12-27 | 固定域名隧道、Docker 部署与端云节点 | Named/Quick 隧道与配置保存语义、Token 限制、容器入口与部署边界、Mac 出站节点协议及离线降级。 |
 
 <a id="adr"></a>
@@ -29,6 +29,8 @@
 | [ADR-0006](decisions/ADR-0006-cloud-node-proxies-local-capabilities-without-cloud-execution.md) | `accepted` | 2026-12-27 | 云端只代理本机能力，由本地节点出站执行 | macOS 原生工具只在本地权限与沙箱内执行，云端仅保留代理；离线立即失败不排队，不保证跨重启恰好一次。 |
 | [ADR-0007](decisions/ADR-0007-bounded-outbound-integrations-with-preflight-only-safety.md) | `accepted` | 2026-12-27 | 外部订阅与推送有界降级，出站安全只做预检 | 单源/单通道失败隔离、请求响应有界、回执只证流程推进；网络预检不宣传为完整 SSRF 隔离。 |
 | [ADR-0008](decisions/ADR-0008-durable-run-inbox-and-outbox-at-least-once.md) | `accepted` | 2026-12-29 | 用本地持久 Run Inbox 与 Outbox 承载常驻事件恢复和外推重试 | 为 RouterSession 待处理事件增加文件型持久收件箱，为主动外推增加通道级持久发件箱与有界重试；采用至少一次语义，不承诺 exactly-once 或跨进程锁。 |
+| [ADR-0009](decisions/ADR-0009-deferred-tool-calls-with-durable-checkpoints.md) | `accepted` | 2026-12-29 | 用持久检查点与审批事件实现延迟工具调用 | 让 Worker 的 ask 级工具挂起为持久 deferred 票据并保存 ReAct 检查点，结束本轮 Run 释放 Worker；审批结果经 ApprovalBroker 事件回到持久 Inbox，由 Router 确定性恢复同一任务/会话。恢复为至少一次，不承诺恰好一次、跨重启保留 JobManager 或跨进程锁。 |
+| [ADR-0010](decisions/ADR-0010-run-memory-markdown-file-layer.md) | `accepted` | 2026-12-29 | 用状态目录内的 Markdown 文件层承载跨 Run 记忆 | 在状态目录 run-memory/ 下以 instructions.md、reported.md、progress/<thread>.md 与 index.md 承载跨 Run 指令、任务进度与已报告清单，每轮注入并自动记录；采用同步原子写、有界裁剪与轻量脱敏，不引入跨进程锁、数据库或语义检索，脱敏只是启发式。 |
 
 ## Idea 与可行性推演
 

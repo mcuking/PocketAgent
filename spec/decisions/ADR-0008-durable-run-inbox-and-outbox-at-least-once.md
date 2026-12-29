@@ -5,12 +5,13 @@ title: 用本地持久 Run Inbox 与 Outbox 承载常驻事件恢复和外推重
 status: accepted
 date: 2026-12-29
 summary: 为 RouterSession 待处理事件增加文件型持久收件箱，为主动外推增加通道级持久发件箱与有界重试；采用至少一次语义，不承诺 exactly-once 或跨进程锁。
-related: [SPEC-0001, SPEC-0004, SPEC-0005, ADR-0007, IDEA-0003]
+related: [SPEC-0001, SPEC-0004, SPEC-0005, ADR-0007, ADR-0009, ADR-0010, IDEA-0003]
 ---
 
 # ADR-0008：用本地持久 Run Inbox 与 Outbox 承载常驻事件恢复和外推重试
 
 > 本决定参考 Anthropic 文章《Building always-on agents》的 Event Inbox / Outbox 原语，结合 PocketAgent 的本地优先与零新增依赖约束，由本轮实现与验证沉淀，不是历史评审记录；日期取决定落地日。文章只是架构参照，不构成外部规范或验收证据。
+> 追加说明（2026-12-29）：本文写作时尚未实现的 deferred 工具调用/检查点与 Run Memory 文件层，已分别由 [ADR-0009](ADR-0009-deferred-tool-calls-with-durable-checkpoints.md) 与 [ADR-0010](ADR-0010-run-memory-markdown-file-layer.md) 落地；本文的持久 Inbox/Outbox 决定继续有效，原文中“未实现 deferred/记忆”的段落作为当时边界保留，不再代表当前状态。
 
 ## 背景、驱动因素与边界
 
@@ -82,3 +83,5 @@ PocketAgent 已经是「常驻 Router + 隔离 Worker + 持久日程/记忆」�
 ## 取代关系与追加勘误
 
 无整体取代。本 ADR 修订 ADR-0007 的外推重试与持久队列边界，ADR-0007 其余决定继续有效。
+
+追加说明（2026-12-29）：ADR-0008 中列为未实现的 deferred 审批与跨 Run 记忆已由 ADR-0009、ADR-0010 落地，ADR-0008 的 Inbox/Outbox 决定（至少一次、本地文件、损坏备份、无跨进程锁）继续有效。本文“复审触发条件”中的“实现 deferred 工具调用与检查点持久化时”等条目已由上述两个 ADR 承接。
