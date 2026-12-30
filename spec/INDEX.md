@@ -2,7 +2,7 @@
 
 > 本文件由 `node scripts/spec.mjs --write` 确定性生成，请勿手动编辑。运行 `pnpm spec:check` 校验记录、链接与本索引。
 
-共 27 条有效记录；`spec/_templates/` 下的空白模板不是记录，不参与编号、引用或本索引。日期为记录日期，不代表历史决定或测试发生日期。权威说明与生命周期见 [工程上下文指南](README.md)。
+共 28 条有效记录；`spec/_templates/` 下的空白模板不是记录，不参与编号、引用或本索引。日期为记录日期，不代表历史决定或测试发生日期。权威说明与生命周期见 [工程上下文指南](README.md)。
 
 ## 行为规格
 
@@ -40,6 +40,7 @@
 | [IDEA-0002](issues/ideas/IDEA-0002-real-environment-acceptance-p20-p21.md) | `inbox` | 2026-12-27 | P20/P21 真实云主机、隧道与家用 Mac 原生验收 | 用真实 Docker 构建、Cloudflare Named Tunnel、跨公网 Mac 节点与 osascript 验证离线/回环测试覆盖不到的部署与原生路径。 |
 | [IDEA-0003](issues/ideas/IDEA-0003-real-third-party-delivery-and-outbound-safety.md) | `inbox` | 2026-12-27 | 真实订阅源、第三方推送送达与出站安全边界验证 | 验证真实 ICS/RSS、Bark/飞书/企微/Telegram 收件端、真实 embedding 供应商与 DNS rebinding/代理环境；现有证据仅注入或回环。 |
 | [IDEA-0004](issues/ideas/IDEA-0004-android-real-device-and-p22-remaining-branches.md) | `inbox` | 2026-12-27 | Android 真机与 P22 其余分享、缓存分支验收 | 当前只有模拟器与四视口浏览器回归；真机 Gradle 构建、完整分享分支、缓存失效与真实坐标点按仍未验证。 |
+| [IDEA-0005](issues/ideas/IDEA-0005-agent-runtime-hardening-and-evolution.md) | `inbox` | 2026-12-30 | Agent 运行时隔离加固、常驻治理与上下文扩展推演 | 盘点源码走查发现的会话授权串域、调度层阻塞审批、serve 缺巡检、内存无界等缺口及按会话隔离与循环内压缩的分阶段演进方案；当前仅 inbox。 |
 
 ## Incident 与根因闭环
 
