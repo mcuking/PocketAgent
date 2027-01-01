@@ -194,6 +194,12 @@ export interface RouterOptions {
    * 定时器 unref，不拖住进程退出。
    */
   maintenanceIntervalMs?: number;
+  /**
+   * serve 模式置 true：调度层 RouterSession 本地工具不做阻塞式审批等待（ADR-0011）。
+   * ask 级工具直接回引导文案让模型 dispatch_worker 派给后台 Worker 发起授权，
+   * 绝不产生孤儿 deferred 票据；CLI 保持缺省 false，保留终端原地 y/n 审批。
+   */
+  routerNonBlockingAsk?: boolean;
 }
 
 export interface CompactInfo {
@@ -297,6 +303,8 @@ export class Router {
   private onRouterError?: (err: Error) => void;
   private onRouterTurn?: (info: RouterTurnInfo) => void;
   private routerSession?: RouterSession;
+  /** 透传给 RouterSession 本地工具：serve 下 ask 级工具非阻塞引导（ADR-0011） */
+  private routerNonBlockingAsk: boolean;
   private eventInbox?: DurableEventInbox;
   /** llm 模式下自动分配的会话序号 */
   private autoThreadSeq = 0;
@@ -445,6 +453,7 @@ export class Router {
     this.onCancelDeferred = opts.onCancelDeferred;
     this.onDeferred = opts.onDeferred;
     this.maxFinishedTasks = opts.maxFinishedTasks ?? 200;
+    this.routerNonBlockingAsk = opts.routerNonBlockingAsk ?? false;
     const maintenanceIntervalMs = opts.maintenanceIntervalMs ?? 60_000;
     if (maintenanceIntervalMs > 0) {
       // 与 pump() 里顺手做的是同两件事；单靠 pump 时安静进程永远不回收。
@@ -856,6 +865,8 @@ export class Router {
     >();
     for (const meta of this.sessions?.list() ?? []) {
       if (meta.threadId === "router") continue;
+      // 内部调度主干（router__<threadId>，ADR-0011）只是调度状态，绝不出现在会话侧栏
+      if (meta.threadId.startsWith("router__")) continue;
       const logical = meta.threadId.startsWith("ui__") ? meta.threadId.slice(4) : meta.threadId;
       if (logical.startsWith("th_") || logical.includes("__sub_")) continue;
       const existing = map.get(logical);
@@ -945,6 +956,8 @@ export class Router {
     }
     // 「本会话总是允许」的工具放行按 threadId 记账，也要跟随会话改名迁移
     this.agentDefaults.permissions?.renameSessionAllowed(from, to);
+    // 调度层按会话隔离的主干（router__<threadId>）同步迁移，旧键物理清除（ADR-0011）
+    this.routerSession?.renameThreadTrunk(from, to);
     for (const fn of this.activityListeners) {
       fn({ type: "session_renamed", oldThreadId: from, newThreadId: to });
     }
@@ -983,6 +996,8 @@ export class Router {
     this.histories.delete(clean);
     this.sessions?.remove(this.transcriptKey(clean));
     this.sessions?.remove(clean);
+    // 调度层按会话隔离的主干（router__<threadId>）一并物理清除（ADR-0011）
+    this.routerSession?.deleteThreadTrunk(clean);
     if (this.threadModels.delete(clean)) this.saveThreadModelsToDisk();
     if (this.archivedThreads.delete(clean)) this.saveArchivedSessionsToDisk();
     this.thinkingThreads.delete(clean);
@@ -1530,7 +1545,12 @@ export class Router {
         jobs: this.jobs,
         tools:
           registry && toolContext
-            ? { registry, context: toolContext, permissions: this.agentDefaults.permissions }
+            ? {
+                registry,
+                context: toolContext,
+                permissions: this.agentDefaults.permissions,
+                nonBlockingAsk: this.routerNonBlockingAsk,
+              }
             : undefined,
         recentEvents: (limit) => this.recentEvents(limit),
         policy: () => ({

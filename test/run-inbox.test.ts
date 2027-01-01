@@ -443,7 +443,7 @@ describe("RouterSession 持久化与恢复", () => {
 
     expect(replies).toEqual(["照常回复"]);
     expect(turns).toHaveLength(1);
-    expect(saved.router?.map((m) => m.role)).toEqual(["user", "assistant"]);
+    expect(saved["router__t1"]?.map((m) => m.role)).toEqual(["user", "assistant"]);
     expect(errors.map((e) => e.err.message)).toContain("磁盘只读");
     // 不把内部标记失败伪装成「模型请求失败」发给用户
     const markErr = errors.find((e) => e.err.message === "磁盘只读");

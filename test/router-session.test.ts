@@ -12,8 +12,10 @@ import { Router } from "../src/router.js";
 import { ReActWorker, type WorkerHandle } from "../src/worker.js";
 import { InMemoryLongTerm, InMemoryWorking } from "../src/memory.js";
 import { createEvent } from "../src/events.js";
-import { ToolRegistry } from "../src/tools.js";
+import { ToolRegistry, type ToolSpec } from "../src/tools.js";
 import { PermissionManager } from "../src/permissions.js";
+import { FileSessionStore } from "../src/sessions.js";
+import { JobManager } from "../src/jobs.js";
 import { loadSkillTool } from "../src/personal-tools.js";
 import { SkillRegistry } from "../src/skills.js";
 import type { AgentEvent, Task } from "../src/types.js";
@@ -227,7 +229,7 @@ describe("RouterSession 决策", () => {
     withStore.offer(event("数一下 ts 文件"));
     await withStore.drain();
 
-    const trunk = saved.router ?? [];
+    const trunk = saved["router__default"] ?? [];
     expect(trunk.map((m) => m.role)).toEqual(["user", "assistant", "assistant"]);
     expect(trunk[1].content).toBe("好，我去数");
     expect(trunk[2].content).toBe("已经派下去了。");
@@ -692,6 +694,308 @@ describe("RouterSession 本地工具 load_skill", () => {
       expect(replies).toEqual(["好，我先读一下技能流程", "按流程两个板块整理。"]);
     } finally {
       fs.rmSync(skillsDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("RouterSession 按会话隔离调度主干（ADR-0011）", () => {
+  function makeTrunkSession(llm: LLM, store: FileSessionStore, contextBudget: false | { maxChars: number; keepRecent: number; summaryMaxChars: number } = false) {
+    return new RouterSession({
+      llm,
+      sessions: store,
+      contextBudget,
+      reply: () => {},
+      dispatch: () => {
+        throw new Error("测试不应派活");
+      },
+      listTasks: () => [],
+      getTask: () => undefined,
+      steer: () => false,
+      cancel: () => false,
+    });
+  }
+
+  it("work/life 各自读写独立文件，压缩摘要互不串味", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-trunks-"));
+    try {
+      const store = new FileSessionStore(dir);
+      const llm = new ScriptedLLM([
+        { content: "work 回答一" },
+        { content: "life 回答一" },
+        // work 第二轮先触发压缩（complete），再正常对话（chat）
+        { content: "work 历史摘要" },
+        { content: "work 回答二" },
+      ]);
+      // 极小预算强制第二轮压缩，验证摘要只来自本会话主干
+      const session = makeTrunkSession(llm, store, { maxChars: 10, keepRecent: 1, summaryMaxChars: 50 });
+
+      session.offer(event("work 的问题一", { threadId: "work" }));
+      await session.drain();
+      session.offer(event("life 的问题一", { threadId: "life" }));
+      await session.drain();
+
+      // 落盘 user 消息是渲染后的提醒+信封文本，断言关键内容与角色结构
+      const workTrunk = store.load("router__work");
+      const lifeTrunk = store.load("router__life");
+      expect(workTrunk.map((m) => m.role)).toEqual(["user", "assistant"]);
+      expect(workTrunk[0]?.content).toContain("work 的问题一");
+      expect(workTrunk[1]?.content).toBe("work 回答一");
+      expect(lifeTrunk.map((m) => m.role)).toEqual(["user", "assistant"]);
+      expect(lifeTrunk[0]?.content).toContain("life 的问题一");
+      expect(lifeTrunk[1]?.content).toBe("life 回答一");
+      // 单一 router.json 主干不再产生
+      expect(fs.existsSync(path.join(dir, "router.json"))).toBe(false);
+
+      session.offer(event("work 的问题二", { threadId: "work" }));
+      await session.drain();
+
+      // 压缩用的转录只含 work 主干，绝不混入 life 的内容
+      const summaryPrompt = llm.calls.find((msgs) =>
+        msgs.some((m) => m.role === "user" && m.content.includes("压缩成不超过")),
+      );
+      expect(summaryPrompt).toBeTruthy();
+      const transcript = JSON.stringify(summaryPrompt);
+      expect(transcript).toContain("work 的问题一");
+      expect(transcript).not.toContain("life 的问题一");
+      // work 主干被压出摘要；life 主干原样保留、没有摘要注入
+      const workAfter = store.load("router__work");
+      expect(workAfter[0]?.content).toContain("work 历史摘要");
+      const lifeAfter = store.load("router__life");
+      expect(lifeAfter.map((m) => m.role)).toEqual(["user", "assistant"]);
+      expect(lifeAfter[0]?.content).toContain("life 的问题一");
+      expect(lifeAfter[1]?.content).toBe("life 回答一");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("default 会话一次性迁移历史遗留的单一 router 主干文件", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-trunk-migrate-"));
+    try {
+      const store = new FileSessionStore(dir);
+      // 模拟旧版本留下的单一调度主干
+      store.save("router", [
+        { role: "user", content: "旧主干问题" },
+        { role: "assistant", content: "旧主干回答" },
+      ]);
+      const llm = new ScriptedLLM([{ content: "新回答" }]);
+      const session = makeTrunkSession(llm, store);
+
+      session.offer(event("新问题"));
+      await session.drain();
+
+      // 旧主干被一次性读到 router__default 并继续累加；模型确实看到了迁移内容
+      const migrated = store.load("router__default");
+      expect(migrated.map((m) => m.role)).toEqual(["user", "assistant", "user", "assistant"]);
+      expect(migrated[0]?.content).toBe("旧主干问题");
+      expect(migrated[1]?.content).toBe("旧主干回答");
+      expect(migrated[2]?.content).toContain("新问题");
+      expect(migrated[3]?.content).toBe("新回答");
+      expect(JSON.stringify(llm.calls[0])).toContain("旧主干问题");
+      // 旧文件保留不删（只读遗留，由列表过滤忽略）
+      expect(store.load("router").map((m) => m.content)).toEqual(["旧主干问题", "旧主干回答"]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("deleteThreadTrunk / renameThreadTrunk 由 Router 删除、重命名会话同步调用", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-trunk-rename-"));
+    try {
+      const sessions = new FileSessionStore(dir);
+      const llm: LLM = {
+        async complete() {
+          return "ok";
+        },
+        async chat() {
+          return { content: "回答内容", toolCalls: [] };
+        },
+      };
+      const router = new Router({
+        llm,
+        longTerm: new InMemoryLongTerm(),
+        working: new InMemoryWorking(),
+        workers: [new ReActWorker("w1")],
+        sessions,
+        mode: "llm",
+      });
+      router.post(createEvent("user", "记一件事", { threadId: "work" }));
+      const until = Date.now() + 3000;
+      while (router.isBusy() && Date.now() < until) await tick(15);
+
+      const workTrunkFile = path.join(dir, "router__work.json");
+      const lifeTrunkFile = path.join(dir, "router__life.json");
+      expect(fs.existsSync(workTrunkFile)).toBe(true);
+
+      // 重命名：主干迁移到新键，旧键物理清除
+      expect(router.renameSession("work", "life")).toEqual({ ok: true });
+      expect(fs.existsSync(workTrunkFile)).toBe(false);
+      expect(fs.existsSync(lifeTrunkFile)).toBe(true);
+      expect(sessions.load("router__life").some((m) => m.content.includes("记一件事"))).toBe(true);
+
+      // 删除：主干文件物理清除
+      expect(router.deleteSession("life")).toEqual({ ok: true });
+      expect(fs.existsSync(lifeTrunkFile)).toBe(false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("listSessionSummaries 不暴露 router__ 前缀的内部调度主干", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-trunk-sidebar-"));
+    try {
+      const sessions = new FileSessionStore(dir);
+      const llm: LLM = {
+        async complete() {
+          return "ok";
+        },
+        async chat() {
+          return { content: "回答内容", toolCalls: [] };
+        },
+      };
+      const router = new Router({
+        llm,
+        longTerm: new InMemoryLongTerm(),
+        working: new InMemoryWorking(),
+        workers: [new ReActWorker("w1")],
+        sessions,
+        mode: "llm",
+      });
+      router.post(createEvent("user", "聊一句", { threadId: "work" }));
+      const until = Date.now() + 3000;
+      while (router.isBusy() && Date.now() < until) await tick(15);
+
+      // 磁盘上确实存在内部调度主干文件……
+      expect(sessions.list().some((m) => m.threadId === "router__work")).toBe(true);
+      // ……但它绝不出现在会话侧栏
+      const summaries = router.listSessionSummaries();
+      expect(summaries.some((s) => s.threadId === "work")).toBe(true);
+      expect(summaries.some((s) => s.threadId.startsWith("router__"))).toBe(false);
+      expect(summaries.some((s) => s.threadId === "router")).toBe(false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("RouterSession 本地工具 nonBlockingAsk（ADR-0011）", () => {
+  function makeNonBlockingSession(
+    llm: LLM,
+    options: {
+      registry: ToolRegistry;
+      permissions: PermissionManager;
+      jobs?: JobManager;
+      workspace: string;
+    },
+  ) {
+    return new RouterSession({
+      llm,
+      reply: () => {},
+      dispatch: () => {
+        throw new Error("测试不应派活");
+      },
+      listTasks: () => [],
+      getTask: () => undefined,
+      steer: () => false,
+      cancel: () => false,
+      tools: {
+        registry: options.registry,
+        context: { workspace: options.workspace, commandTimeoutMs: 5000 },
+        permissions: options.permissions,
+        nonBlockingAsk: true,
+      },
+      ...(options.jobs ? { jobs: options.jobs } : {}),
+    });
+  }
+
+  it("ask 级工具返回引导文案，不产生孤儿 pending 票据、不执行工具", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-nonblock-"));
+    try {
+      const executed: string[] = [];
+      const upsertTool: ToolSpec = {
+        name: "memory_upsert",
+        description: "写入一条记忆",
+        parameters: { type: "object", properties: { key: { type: "string" } } },
+        summarize: () => "写入一条记忆",
+        async run() {
+          executed.push("memory_upsert");
+          return "已写入";
+        },
+      };
+      // serve 的主审批钩子是 approvals.defer()：一旦被调用就会产生孤儿票据，
+      // 这里用探针证明两条审批通道都绝不被触碰
+      const approvalCalls: string[] = [];
+      const permissions = new PermissionManager(
+        { memory_upsert: "ask" },
+        async () => {
+          approvalCalls.push("main");
+          return "allow" as const;
+        },
+        {
+          blockingApproval: async () => {
+            approvalCalls.push("blocking");
+            return "allow" as const;
+          },
+        },
+      );
+      const llm = new ScriptedLLM([
+        { toolCalls: [call("memory_upsert", { key: "偏好" })] },
+        { content: "好，我派 Worker 去办。" },
+      ]);
+      const session = makeNonBlockingSession(llm, {
+        registry: new ToolRegistry([upsertTool]),
+        permissions,
+        workspace: dir,
+      });
+
+      session.offer(event("帮我记一条偏好", { threadId: "work" }));
+      await session.drain();
+
+      const toolMsg = llm.calls
+        .flat()
+        .find((m) => m.role === "tool" && m.tool_call_id === "c_memory_upsert");
+      expect(toolMsg?.content).toContain("需要用户授权：调度层不直接阻塞等待审批");
+      expect(toolMsg?.content).toContain("dispatch_worker");
+      expect(approvalCalls).toEqual([]);
+      expect(executed).toEqual([]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("run_shell 走同一预判：不启动后台作业、不产生票据", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-nonblock-shell-"));
+    const jobs = new JobManager();
+    try {
+      const approvalCalls: string[] = [];
+      const permissions = new PermissionManager({ run_shell: "ask" }, async () => {
+        approvalCalls.push("main");
+        return "allow" as const;
+      });
+      const llm = new ScriptedLLM([
+        { toolCalls: [call("run_shell", { command: "echo hi" })] },
+        { content: "好，我派 Worker 去跑。" },
+      ]);
+      const session = makeNonBlockingSession(llm, {
+        registry: new ToolRegistry(),
+        permissions,
+        jobs,
+        workspace: dir,
+      });
+
+      session.offer(event("跑个命令看看", { threadId: "work" }));
+      await session.drain();
+
+      const toolMsg = llm.calls
+        .flat()
+        .find((m) => m.role === "tool" && m.tool_call_id === "c_run_shell");
+      expect(toolMsg?.content).toContain("需要用户授权：调度层不直接阻塞等待审批");
+      expect(toolMsg?.content).toContain("dispatch_worker");
+      expect(approvalCalls).toEqual([]);
+      expect(jobs.list()).toEqual([]);
+    } finally {
+      jobs.dispose();
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 });

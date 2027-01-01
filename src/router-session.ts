@@ -80,7 +80,18 @@ export interface RouterSessionDeps {
    * 一边的消融实验说「完全禁止 Router 干活偏激进」。取后者：挂只读 + shell，
    * 提示词约束「优先委派，一句话能解决的小事自己干」。
    */
-  tools?: { registry: ToolRegistry; context: ToolContext; permissions?: PermissionManager };
+  tools?: {
+    registry: ToolRegistry;
+    context: ToolContext;
+    permissions?: PermissionManager;
+    /**
+     * serve 模式置 true：调度层本地工具不做阻塞式审批等待。
+     * ask 级工具不做任何审批钩子调用（绝不留孤儿 deferred 票据），
+     * 直接回引导文案让模型 dispatch_worker 派给后台 Worker 发起授权并执行；
+     * CLI 保持 false（缺省），保留终端原地 y/n 审批。
+     */
+    nonBlockingAsk?: boolean;
+  };
   /** 后台作业管理器：run_shell 走 start()，不在调度轮里阻塞 */
   jobs?: JobManager;
   /** 程序层已直通给 Worker 的事件（Router 仍观测全局状态） */
@@ -512,7 +523,14 @@ export class RouterSession {
   private running: Promise<void> | null = null;
   /** 当前批次已从内存队列取出、但尚未成功结束的事件 key（防 replay 与在途批次重复） */
   private inFlightKeys = new Set<string>();
-  private messages: ChatMessage[] | null = null;
+  /**
+   * 按会话隔离的调度主干：物理键（router__<threadId> / router__default / 自定义
+   * threadId）→ 只留主干的历史。#work 与 #life 的历史与 compactHistory 摘要互不污染，
+   * 删除/重命名会话可同步物理清理（见 ADR-0011）。
+   */
+  private trunks = new Map<string, ChatMessage[]>();
+  /** default 会话的迁移检测每进程只做一次（list() 会读全目录），解析结果缓存于此 */
+  private resolvedDefaultTrunkKey?: string;
   /** 本轮批事件涉及的会话（回复登记归属用） */
   private batchThreadIds: string[] = [];
   private lastBatch = 0;
@@ -815,9 +833,11 @@ export class RouterSession {
       replied = true;
     }
 
-    // 落盘只留主干：下一轮从「人说了什么 / 我说了什么」继续
-    this.messages = trunkOnly(messages.filter((m) => m.role !== "system"));
-    this.deps.sessions?.save(this.threadId, this.messages);
+    // 落盘只留主干（按本批所属会话的物理键隔离）：下一轮从「人说了什么 / 我说了什么」继续
+    const trunkKey = this.trunkKey(this.batchThreadIds[0]);
+    const trunk = trunkOnly(messages.filter((m) => m.role !== "system"));
+    this.trunks.set(trunkKey, trunk);
+    this.deps.sessions?.save(trunkKey, trunk);
     // 批次成功结束才把事件标 done：失败批次留在 pending，等重启/显式 replay 重试
     this.markBatchDone(incoming);
     if (userQuery) {
@@ -943,19 +963,78 @@ export class RouterSession {
     return `${base}\n\n【另有 ${count} 条事件已由程序直通给正在跑的 Worker，你没有参与判断，以下是概要；要原文用 read_events 取】\n${items}${more}`;
   }
 
+  /**
+   * 该批事件归属会话的主干物理键（ADR-0011）：
+   * 自定义 threadId（单测兼容）沿用自身键；默认部署下 default 会话用
+   * `router__default`，其余会话用 `router__<targetThread>`，磁盘与内存都按会话隔离。
+   */
+  private trunkKey(targetThread?: string): string {
+    if (this.threadId !== "router") return this.threadId;
+    const thread = targetThread?.trim() || "default";
+    if (thread !== "default") return `router__${thread}`;
+    if (!this.resolvedDefaultTrunkKey) {
+      this.resolvedDefaultTrunkKey = this.resolveDefaultTrunkKey();
+    }
+    return this.resolvedDefaultTrunkKey;
+  }
+
+  /**
+   * default 主干键的一次性解析：`router__default` 已在磁盘（或本进程内存）时直接用它；
+   * 磁盘上没有新键、但存在历史遗留的单一 `router` 主干文件时，一次性读出迁移到
+   * `router__default`（旧文件保留不删、不再更新，列表过滤继续忽略它）。
+   */
+  private resolveDefaultTrunkKey(): string {
+    const next = "router__default";
+    if (this.trunks.has(next)) return next;
+    const metas = this.deps.sessions?.list() ?? [];
+    if (metas.some((m) => m.threadId === next)) return next;
+    if (metas.some((m) => m.threadId === this.threadId)) {
+      const migrated = this.deps.sessions?.load(this.threadId) ?? [];
+      this.trunks.set(next, migrated);
+      this.deps.sessions?.save(next, migrated);
+    }
+    return next;
+  }
+
+  /** 会话删除时同步清除对应调度主干（内存 + 磁盘），由 Router.deleteSession 调用 */
+  deleteThreadTrunk(threadId: string): void {
+    if (this.threadId !== "router") return;
+    const key = this.trunkKey(threadId);
+    this.trunks.delete(key);
+    this.deps.sessions?.remove(key);
+    if ((threadId?.trim() || "default") === "default") this.resolvedDefaultTrunkKey = undefined;
+  }
+
+  /** 会话重命名时把对应调度主干迁到新键（内存 + 磁盘），由 Router.renameSession 调用 */
+  renameThreadTrunk(from: string, to: string): void {
+    if (this.threadId !== "router") return;
+    const fromKey = this.trunkKey(from);
+    const toKey = this.trunkKey(to);
+    const trunk = this.trunks.get(fromKey) ?? this.deps.sessions?.load(fromKey) ?? [];
+    if (trunk.length > 0) {
+      this.trunks.set(toKey, trunk);
+      this.deps.sessions?.save(toKey, trunk);
+    }
+    this.trunks.delete(fromKey);
+    this.deps.sessions?.remove(fromKey);
+  }
+
   /** Router 的历史从磁盘恢复，并按预算压缩（与 Worker 用同一套压缩逻辑） */
   private async loadMessages(query = "", threadId?: string): Promise<ChatMessage[]> {
-    if (!this.messages) {
-      this.messages = this.deps.sessions?.load(this.threadId) ?? [];
+    const key = this.trunkKey(threadId);
+    let trunk = this.trunks.get(key);
+    if (!trunk) {
+      trunk = this.deps.sessions?.load(key) ?? [];
+      this.trunks.set(key, trunk);
     }
-    let history = this.messages;
+    let history = trunk;
     if (this.deps.contextBudget !== false) {
       const budget = this.deps.contextBudget ?? DEFAULT_BUDGET;
       const result = await compactHistory(history, this.deps.llm, budget);
       if (result.compacted) {
         history = result.messages;
-        this.messages = history;
-        this.deps.sessions?.save(this.threadId, history);
+        this.trunks.set(key, history);
+        this.deps.sessions?.save(key, history);
       }
     }
     const sys: ChatMessage[] = [
@@ -1280,21 +1359,8 @@ export class RouterSession {
       if (!jobs) return await spec.run(args, local.context);
       // 与 Worker 走同一道闸门：危险命令照样拦、该审批照样问。
       // 绕过它等于给调度层开了一个没有审批的后门。
-      const verdict = await local.permissions?.check(
-        {
-          tool: name,
-          summary: `执行命令：${command.slice(0, 120)}`,
-          args,
-        },
-        // 调度层自己动手没有 ReAct 检查点可挂起：强制走阻塞审批（serve 配了 blockingApproval）
-        { threadId: this.batchThreadIds[0] ?? local.context.threadId, approvalMode: "blocking" },
-      );
-      if (verdict?.deferred) {
-        return "需要用户授权：调度层没有可挂起的检查点，不能在这里等审批。请把这类需要授权的操作派给 Worker（dispatch_worker），由它在后台发起授权并在获批后继续。";
-      }
-      if (verdict?.decision === "deny") {
-        return `已被拒绝：${verdict.reason ?? "用户不允许"}。不要重复调用，换个方式或说明做不了。`;
-      }
+      const blocked = await this.localToolVerdict(local, name, args, `执行命令：${command.slice(0, 120)}`);
+      if (blocked !== undefined) return blocked;
       const { resolveInsideWorkspace } = await import("./config.js");
       const cwd = resolveInsideWorkspace(
         local.context.workspace,
@@ -1322,9 +1388,52 @@ export class RouterSession {
     } catch {
       // 摘要失败不影响执行
     }
-    const verdict = await local.permissions?.check(
+    const blocked = await this.localToolVerdict(local, name, args, summary);
+    if (blocked !== undefined) return blocked;
+    return await spec.run(args, {
+      ...local.context,
+      threadId: this.batchThreadIds[0] ?? local.context.threadId,
+    });
+  }
+
+  /**
+   * 调度层本地工具的权限闸门：返回 undefined 表示放行，返回字符串则直接回给模型。
+   *
+   * nonBlockingAsk（serve，见 ADR-0011）下绝不做阻塞等待，也绝不调用任何审批钩子——
+   * serve 的主钩子是 approvals.defer()，一调就会产生一张没有 ReAct 检查点可挂起的
+   * 孤儿 pending 票据（防呆红线）。改用无副作用预判：deny 策略直接拒绝；策略既非
+   * allow 又不在 listSessionAllowed(threadId) 内的 ask 级工具，直接回固定引导文案让
+   * 模型 dispatch_worker 派给后台 Worker 发起授权并执行。allow 策略或本会话已放行的
+   * 工具仍经 PermissionManager.check() 过闸（该路径不触发审批钩子），危险命令黑名单
+   * 照旧拦截。
+   */
+  private async localToolVerdict(
+    local: NonNullable<RouterSessionDeps["tools"]>,
+    name: string,
+    args: Record<string, unknown>,
+    summary: string,
+  ): Promise<string | undefined> {
+    const perms = local.permissions;
+    const threadId = this.batchThreadIds[0] ?? local.context.threadId;
+    if (local.nonBlockingAsk && perms) {
+      const policy = perms.getPolicies()[name] ?? "ask";
+      if (policy === "deny") {
+        return `已被拒绝：工具 ${name} 已被策略禁止。不要重复调用，换个方式或说明做不了。`;
+      }
+      const sessionAllowed = perms.listSessionAllowed(threadId).includes(name);
+      if (policy !== "allow" && !sessionAllowed) {
+        return "需要用户授权：调度层不直接阻塞等待审批，请调用 dispatch_worker 将该操作派给后台 Worker 发起授权并执行";
+      }
+      const verdict = await perms.check({ tool: name, summary, args }, { threadId });
+      if (verdict.decision === "deny") {
+        return `已被拒绝：${verdict.reason ?? "用户不允许"}。不要重复调用，换个方式或说明做不了。`;
+      }
+      return undefined;
+    }
+    const verdict = await perms?.check(
       { tool: name, summary, args },
-      { threadId: this.batchThreadIds[0] ?? local.context.threadId, approvalMode: "blocking" },
+      // 调度层自己动手没有 ReAct 检查点可挂起：强制走阻塞审批（serve 配了 blockingApproval）
+      { threadId, approvalMode: "blocking" },
     );
     if (verdict?.deferred) {
       return "需要用户授权：调度层没有可挂起的检查点，不能在这里等审批。请把这类需要授权的操作派给 Worker（dispatch_worker），由它在后台发起授权并在获批后继续。";
@@ -1332,9 +1441,6 @@ export class RouterSession {
     if (verdict?.decision === "deny") {
       return `已被拒绝：${verdict.reason ?? "用户不允许"}。不要重复调用，换个方式或说明做不了。`;
     }
-    return await spec.run(args, {
-      ...local.context,
-      threadId: this.batchThreadIds[0] ?? local.context.threadId,
-    });
+    return undefined;
   }
 }

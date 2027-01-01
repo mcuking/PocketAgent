@@ -196,9 +196,12 @@ export async function runServe(argv: string[]): Promise<void> {
     threadModelsFile: path.join(stateDir, "thread-models.json"),
     archivedSessionsFile: path.join(stateDir, "archived-sessions.json"),
     tasks: taskStore,
-    plannerMode: config.planner,
-    mode: config.router,
-    onReply: (text) => line(`router › ${text}`),
+     plannerMode: config.planner,
+     mode: config.router,
+     // 调度层本地工具不做阻塞式审批等待（ADR-0011）：ask 级工具直接回引导文案
+     // 派给后台 Worker 走 deferred 授权，避免一次审批把全局事件队列堵到票据超时
+     routerNonBlockingAsk: true,
+     onReply: (text) => line(`router › ${text}`),
     onRouterError: (err) => line(`router 出错：${err.message}`),
     eventInbox,
     agentDefaults: {
