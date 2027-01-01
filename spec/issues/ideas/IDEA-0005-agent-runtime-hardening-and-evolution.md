@@ -461,19 +461,19 @@ related: [SPEC-0001, SPEC-0002, SPEC-0003, SPEC-0005, ADR-0003, ADR-0004, ADR-00
 
   | 施工单 | 提交 | 说明 |
   | --- | --- | --- |
-  | P0-1 | `f4b7939` | `sessionAllow` 按 `threadId` 隔离，重命名迁移、删会话回收 |
-  | P0-2 | `500f6f7` | `RouterSession` 本地工具白名单补入 `load_skill` |
-  | P0-3 | `f6a8165` | 投机任务只读白名单 + 审批拒绝包装、超期/淘汰中止、历史隔离与采用回补 |
-  | P0-4 | `392667a` | `post()` 副作用延后至准入后、`ingest`/`planAndSubmit` 收口 `none`/`off`/`observe`、DISPATCH-01 拦截清空流式草稿 |
-  | P0-5 | `4c7c024` | `primeQueryVector` 单槽竞态改为容量封顶键值缓存 + 显式向量透传 |
-  | P1-1 | `731b4a3` | 判官无交互失败关闭权限副本；`serve` 接入 `Watchdog` 并在停机时清理 |
-  | P1-2 | `ac2df12` | 任务/轨迹/作业有界淘汰、POSIX 进程组清理、维护定时器与 `Router.dispose()` |
-  | P1-3 | `f2dc257` | `waitNext`/工具层 `AbortSignal` 传播、`byPerson` 区分、`retry` 支持失败任务 ID |
-  | P1-4 | `93634ec` | Worker 注入来源会话近期对话背景、`GET /sync` 运行中任务 `recentSteps` |
-  | P2-1 | `8d73ec4` | 按会话 `router__<threadId>` 主干隔离（含旧文件迁移与侧栏过滤）、`serve` 非阻塞本地工具护栏；前置 [ADR-0011](../../decisions/ADR-0011-per-thread-router-trunks-and-nonblocking-router-tools.md) |
-  | P2-2 | `f0ab302` | `runAgent` 循环内早期超长工具输出原地折叠（48k/保 2 轮/降至 80%）；前置 [ADR-0012](../../decisions/ADR-0012-intra-run-tool-output-compaction.md) |
-  | P2-3 | `5de7d71` | 双层长期指令去重、`config.intake` 与 `GET/POST /intake` 配置面 |
-  | P2-4 | `0380f93` | `HttpMcpConnection` 会话失效自动重握手（仅重试一次）；可选第 2 步「超阈值按需激活」**parked** |
+  | P0-1 | `0aba64c` | `sessionAllow` 按 `threadId` 隔离，重命名迁移、删会话回收 |
+  | P0-2 | `cafb668` | `RouterSession` 本地工具白名单补入 `load_skill` |
+  | P0-3 | `de70ffe` | 投机任务只读白名单 + 审批拒绝包装、超期/淘汰中止、历史隔离与采用回补 |
+  | P0-4 | `fafbe5a` | `post()` 副作用延后至准入后、`ingest`/`planAndSubmit` 收口 `none`/`off`/`observe`、DISPATCH-01 拦截清空流式草稿 |
+  | P0-5 | `e3d4948` | `primeQueryVector` 单槽竞态改为容量封顶键值缓存 + 显式向量透传 |
+  | P1-1 | `b47c733` | 判官无交互失败关闭权限副本；`serve` 接入 `Watchdog` 并在停机时清理 |
+  | P1-2 | `cbf80c9` | 任务/轨迹/作业有界淘汰、POSIX 进程组清理、维护定时器与 `Router.dispose()` |
+  | P1-3 | `c827151` | `waitNext`/工具层 `AbortSignal` 传播、`byPerson` 区分、`retry` 支持失败任务 ID |
+  | P1-4 | `f67c14e` | Worker 注入来源会话近期对话背景、`GET /sync` 运行中任务 `recentSteps` |
+  | P2-1 | `39e8b72` | 按会话 `router__<threadId>` 主干隔离（含旧文件迁移与侧栏过滤）、`serve` 非阻塞本地工具护栏；前置 [ADR-0011](../../decisions/ADR-0011-per-thread-router-trunks-and-nonblocking-router-tools.md) |
+  | P2-2 | `07d2da8` | `runAgent` 循环内早期超长工具输出原地折叠（48k/保 2 轮/降至 80%）；前置 [ADR-0012](../../decisions/ADR-0012-intra-run-tool-output-compaction.md) |
+  | P2-3 | `67f887f` | 双层长期指令去重、`config.intake` 与 `GET/POST /intake` 配置面 |
+  | P2-4 | `b8e09d8` | `HttpMcpConnection` 会话失效自动重握手（仅重试一次）；可选第 2 步「超阈值按需激活」**parked** |
 
 - **parked 项与依据**：P2-4 第 2 步（MCP 工具 >24 时按需激活）经源码核实暂不实施——`runAgent`/`runBatch` 在运行开始处一次性快照工具 Schema，中途注册不会进入当轮；`McpHub.connectAll()` 调用时序早于 `ToolRegistry`/`PermissionManager` 构造，元工具闭包无法同时持有两者；热插拔路径与权限覆盖合并顺序需重新设计；动态激活还会引入延迟审批检查点恢复一致性风险。如需推进应先就工具快照/注册时序新建 ADR 再实施。
 - **结项证据**：结项时 `pnpm test` 547 passed / 2 skipped（基线 498 起逐单累加），`pnpm spec:check` 30 records 通过；各单偏差点与测试名见对应提交说明。已实现行为的现行契约以 SPEC-0001～SPEC-0005 正文为准，本记录仅作施工档案保留。
