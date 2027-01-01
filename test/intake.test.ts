@@ -451,3 +451,82 @@ describe("规则自检", () => {
     ).toThrow(/坏规则|broken/);
   });
 });
+
+describe("被拒消息不产生 UI 副作用：归档、会话与思考态都在准入之后才动", () => {
+  const policy = { ...DEFAULT_INTAKE, allowedSenders: ["老王"] };
+
+  it("未授权 bot 与白名单外消息：不写会话、不忙、不解封归档", async () => {
+    const llm = new TalkerLLM();
+    const router = makeRouter(llm, policy);
+    // 先把两个会话归档：被拒的消息绝不能把它们意外解封
+    router.setSessionArchived("grp_bot", true);
+    router.setSessionArchived("grp_stranger", true);
+
+    router.post(ev("构建失败", { sender: "spam[bot]" }, { threadId: "grp_bot" }));
+    router.post(ev("群里闲聊一句", { sender: "路人" }, { threadId: "grp_stranger" }));
+    await new Promise((r) => setTimeout(r, 60));
+
+    expect(llm.seen.length).toBe(0);
+    expect(router.getConversation("grp_bot")).toHaveLength(0);
+    expect(router.getConversation("grp_stranger")).toHaveLength(0);
+    expect(router.isThreadBusy("grp_bot")).toBe(false);
+    expect(router.isThreadBusy("grp_stranger")).toBe(false);
+    expect(router.isSessionArchived("grp_bot")).toBe(true);
+    expect(router.isSessionArchived("grp_stranger")).toBe(true);
+    expect(router.recentIntake(2).every((d) => d.decision === "ignore")).toBe(true);
+  });
+
+  it("重复投递：第二次不产生第二条用户消息，也不重新亮思考态", async () => {
+    const llm = new TalkerLLM();
+    const router = makeRouter(llm, policy);
+    const first = ev("帮我看下磁盘", { sender: "老王", mention: true }, { threadId: "grp_dup", triggerId: "dup_1" });
+    router.post(first);
+    await new Promise((r) => setTimeout(r, 80));
+    expect(llm.seen.length).toBe(1);
+
+    // 同一条来源消息被重投：准入通过、幂等拦截，不能再写一遍会话或重新思考
+    router.post({ ...first, id: "evt_retry" });
+    await new Promise((r) => setTimeout(r, 60));
+    expect(llm.seen.length).toBe(1);
+    expect(router.getConversation("grp_dup").filter((m) => m.role === "user")).toHaveLength(1);
+    expect(router.isThreadBusy("grp_dup")).toBe(false);
+    expect(router.recentIntake(3).some((d) => d.reason.includes("重复投递"))).toBe(true);
+  });
+
+  it("planAndSubmit 传入未授权 origin：返回空任务列表，不建单", async () => {
+    const llm = new TalkerLLM();
+    const router = makeRouter(llm, policy);
+    const origin = ev("构建失败", { sender: "spam[bot]" }, { threadId: "ci", triggerId: "ci_1" });
+    const { tasks, plan } = await router.planAndSubmit(origin.text, "ci", {}, origin);
+    expect(tasks).toEqual([]);
+    expect(plan).toEqual({ goals: [], from: "single" });
+    expect(router.listTasks()).toHaveLength(0);
+    expect(router.recentIntake(1)[0].decision).toBe("ignore");
+  });
+
+  it("planAndSubmit 的推断候选在 observe 模式不建单，只记「本会接受」", async () => {
+    const llm = new TalkerLLM();
+    const router = makeRouter(llm, { ...policy, mode: "observe" });
+    const origin = ev("今天几号", { sender: "老王" }, { threadId: "cand", triggerId: "cand_1" });
+    const { tasks, plan } = await router.planAndSubmit(origin.text, "cand", {}, origin);
+    expect(tasks).toEqual([]);
+    expect(plan).toEqual({ goals: [], from: "single" });
+    expect(router.listTasks()).toHaveLength(0);
+    const row = router.recentIntake(1)[0];
+    expect(row.decision).toBe("accept");
+    expect(row.wouldAccept).toBe(true);
+  });
+
+  it("ingest 收到 none 事件：不入队执行，返回失败态合成任务", async () => {
+    const llm = new TalkerLLM();
+    const router = makeRouter(llm, policy);
+    const task = await router.ingest(
+      ev("构建失败", { sender: "spam[bot]" }, { threadId: "ci2", triggerId: "ci_2" }),
+    );
+    expect(task.status).toBe("failed");
+    expect(task.result).toContain("未通过准入策略");
+    expect(router.listTasks()).toHaveLength(0);
+    expect(llm.seen.length).toBe(0);
+    expect(router.recentIntake(1)[0].decision).toBe("ignore");
+  });
+});

@@ -388,6 +388,50 @@ describe("派活声明与程序事实一致", () => {
     expect(replies[0]).not.toContain("1798295694621");
     expect(replies[0]).not.toMatch(/已派出，任务/);
   });
+
+  it("流式吐出的编造 taskId 被拦截后，Router 侧流式草稿立即清为 null", async () => {
+    const fabricated = "已派出，任务 `task_123_abc`（reasoning 档，会话 life）。跑完我把结果发你。";
+    let calls = 0;
+    let releaseSecond!: () => void;
+    const secondGate = new Promise<void>((r) => (releaseSecond = r));
+    const llm: LLM = {
+      async complete() {
+        return "";
+      },
+      async streamChat(_messages, _opts, onDelta) {
+        calls++;
+        if (calls === 1) {
+          // 先逐字吐出编造的 taskId：拦截前客户端屏幕上已能看到半截假任务号
+          for (const ch of fabricated) onDelta(ch);
+          return { content: fabricated, toolCalls: [] };
+        }
+        // 纠偏后的第二轮挂在闸门后：此刻断言草稿必须已被清空
+        await secondGate;
+        return { content: "抱歉，刚才没有真正派出任务。", toolCalls: [] };
+      },
+    };
+    const replies: string[] = [];
+    const router = new Router({
+      llm,
+      longTerm: new InMemoryLongTerm(),
+      working: new InMemoryWorking(),
+      workers: [new ReActWorker("w1")],
+      mode: "llm",
+      onReply: (text) => replies.push(text),
+    });
+
+    router.post(createEvent("user", "帮我调研一条骑行路线", { threadId: "life" }));
+    // 等第一轮流式回复被 DISPATCH-01 拦截、第二轮模型调用被闸门挡住
+    for (let i = 0; i < 100 && calls < 2; i++) await tick(5);
+    expect(calls).toBe(2);
+    // 编造内容虽然曾流式外显，但拦截瞬间就被清屏，轮询侧拿不到半截假 taskId
+    expect(router.getThreadStreaming("life")).toBeNull();
+
+    releaseSecond();
+    for (let i = 0; i < 100 && replies.length === 0; i++) await tick(5);
+    expect(replies).toEqual(["抱歉，刚才没有真正派出任务。"]);
+    expect(router.getThreadStreaming("life")).toBeNull();
+  });
 });
 
 class GatedWorker implements WorkerHandle {

@@ -774,6 +774,13 @@ export class RouterSession {
           // 模型替工具宣布了结果，但程序里没有对应事实：这条不能给用户看。
           unlandedClaim = true;
           claimRepairs++;
+          // 流式吐字可能已把编造的 taskId 露出半截：立即广播空帧，
+          // 让客户端把屏幕上的幻觉草稿清掉（Router 侧据此删 streamingDrafts）。
+          this.deps.onStream?.({
+            threadId: this.batchThreadIds[0] ?? "default",
+            content: "",
+            reasoning: "",
+          });
           if (claimRepairs <= maxClaimRepairs && steps < this.maxSteps) {
             messages.push({ role: "system", content: DISPATCH_CLAIM_REPAIR });
             continue;

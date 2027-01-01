@@ -683,7 +683,10 @@ export class Router {
 
   private emitStreamDelta(threadId: string, content: string, reasoning: string): void {
     if (!threadId || threadId === "router") return;
-    this.streamingDrafts.set(threadId, { content, reasoning });
+    // 空帧是「清屏」信号：DISPATCH-01 拦截幻觉草稿后，SSE 客户端据此清掉屏幕上的半截假 taskId。
+    // 空帧仍要广播给 activityListeners，只不留在草稿区里。
+    if (!content && !reasoning) this.streamingDrafts.delete(threadId);
+    else this.streamingDrafts.set(threadId, { content, reasoning });
     for (const fn of this.activityListeners) {
       fn({ type: "stream_delta", threadId, content, reasoning });
     }
@@ -1092,21 +1095,6 @@ export class Router {
     // 先登记再判定：哪怕这条最后被丢弃，它也可能是别人要引用的那一句。
     // 只登记不参与判断，所以不影响准入。
     const messageId = this.inbox.record(event);
-    if (event.source === "user" && event.text.trim()) {
-      const targetTh = event.threadId ?? "default";
-      if (this.archivedThreads.has(targetTh)) {
-        this.setSessionArchived(targetTh, false);
-      }
-      this.appendTranscript(event.threadId ?? "default", {
-        role: "user",
-        content: event.text,
-        ...(event.images?.length ? { images: event.images } : {}),
-      });
-      // 该会话正在等审批时不要覆盖“等待授权”提示；事件会按 Fast Path 排进同会话队列，等恢复后再跑
-      if (!this.threadWaitingApproval(targetTh)) {
-        this.emitThinking(targetTh, true, "正在思考…");
-      }
-    }
     // 事件带了项目就登记：同一个会话后续每一轮都沿用，不用每条消息都带
     if (event.threadId && typeof event.meta?.project === "string") {
       this.setScope(event.threadId, { project: event.meta.project });
@@ -1187,6 +1175,36 @@ export class Router {
       return;
     }
 
+    // UI/归档副作用必须等消息真的被受理之后才发生：被闸丢弃（none/off）、重复投递、
+    // 被判噪音或仅观察记录的消息，都不该恢复归档、写 UI 会话或亮起"正在思考…"。
+    // 命中投机规则的候选是静默后台试做，同样不提前亮思考态。
+    const speculativeRules =
+      verdict.strength === "inferred" && this.intake.mode === "auto"
+        ? (this.intake.rules ?? []).filter(
+            (r) => r.speculative === true && (verdict.ruleIds ?? []).includes(r.id),
+          )
+        : [];
+    if (event.source === "user" && event.text.trim()) {
+      const targetTh = event.threadId ?? "default";
+      if (this.archivedThreads.has(targetTh)) {
+        this.setSessionArchived(targetTh, false);
+      }
+      this.appendTranscript(event.threadId ?? "default", {
+        role: "user",
+        content: event.text,
+        ...(event.images?.length ? { images: event.images } : {}),
+      });
+      // 该会话正在等审批时不要覆盖“等待授权”提示；事件会按 Fast Path 排进同会话队列，等恢复后再跑。
+      // 仅记录不执行（observe 准入）与投机草稿都不是用户看得见的受理，不亮思考态。
+      if (
+        !this.threadWaitingApproval(targetTh) &&
+        admission !== "observe" &&
+        speculativeRules.length === 0
+      ) {
+        this.emitThinking(targetTh, true, "正在思考…");
+      }
+    }
+
     this.recordMandate(event, verdict);
 
     const delivered = admission === "observe" ? 0 : this.deliverToSubscribers(event);
@@ -1204,25 +1222,20 @@ export class Router {
     if (admission === "observe") return; // 只记录，不打扰模型
     // 命中「可以先做一遍」的规则：不等模型判断，直接起一个投机任务。
     // 只在 auto 下发生——observe 的意义是"先看它想干什么"，那就不能真干。
-    if (verdict.strength === "inferred" && this.intake.mode === "auto") {
-      const rules = (this.intake.rules ?? []).filter(
-        (r) => r.speculative === true && (verdict.ruleIds ?? []).includes(r.id),
+    if (speculativeRules.length > 0) {
+      const { draft } = this.speculate(
+        `先自己判断并做一遍：${event.text}`,
+        event.threadId ?? "default",
+        speculativeRules.map((r) => r.id),
       );
-      if (rules.length > 0) {
-        const { draft } = this.speculate(
-          `先自己判断并做一遍：${event.text}`,
-          event.threadId ?? "default",
-          rules.map((r) => r.id),
-        );
-        this.ledger.record({
-          triggerId: event.triggerId ?? event.id,
-          threadId: event.threadId,
-          strength: verdict.strength,
-          decision: "accept",
-          reason: `${verdict.reason}；命中 ${rules.map((r) => r.id).join("、")}，已投机执行（草稿 ${draft.id}）`,
-        });
-        return;
-      }
+      this.ledger.record({
+        triggerId: event.triggerId ?? event.id,
+        threadId: event.threadId,
+        strength: verdict.strength,
+        decision: "accept",
+        reason: `${verdict.reason}；命中 ${speculativeRules.map((r) => r.id).join("、")}，已投机执行（草稿 ${draft.id}）`,
+      });
+      return;
     }
     this.ensureRouterSession().offer(event);
   }
@@ -1987,7 +2000,31 @@ export class Router {
     }
     if (origin) {
       const verdict = gate(origin, this.intake, { hasOpenTicket: this.hasActiveTask(threadId) });
-      if (verdict.strength !== "none") this.recordMandate(origin, verdict);
+      // program 形态没有常驻会话，同步入口不能成为准入旁路：
+      // 判 none 的事件不建任务，台账口径与 post() 一致。
+      if (verdict.strength === "none") {
+        this.ledger.record({
+          triggerId: origin.triggerId ?? origin.id,
+          threadId,
+          strength: verdict.strength,
+          decision: "ignore",
+          reason: verdict.reason,
+        });
+        return { tasks: [], plan: { goals: [], from: "single" } };
+      }
+      // 推断候选在 off/observe 下同样不拆单建任务（与 post() 的候选处置口径一致）
+      if (verdict.strength === "inferred" && this.intake.mode !== "auto") {
+        this.ledger.record({
+          triggerId: origin.triggerId ?? origin.id,
+          threadId,
+          strength: verdict.strength,
+          decision: this.intake.mode === "observe" ? "accept" : "stop",
+          ...(this.intake.mode === "observe" ? { wouldAccept: true } : {}),
+          reason: `${verdict.reason}；候选处置为 ${this.intake.mode}${this.intake.mode === "observe" ? "，仅记录不派活" : ""}`,
+        });
+        return { tasks: [], plan: { goals: [], from: "single" } };
+      }
+      this.recordMandate(origin, verdict);
     }
     const plan = await this.plan(text, opts.notes);
     const tasks = this.submitPlan(plan, text, threadId, opts);
@@ -2058,7 +2095,28 @@ export class Router {
     // 同步入口也过一遍准入：否则从 HTTP / 脚本进来的任务会缺授权凭据，
     // 任务表里一半有据可查、一半查无实据。
     const verdict = gate(event, this.intake, { hasOpenTicket: this.hasActiveTask(threadId) });
-    if (verdict.strength !== "none") this.recordMandate(event, verdict);
+    // 同步入口不能成为准入旁路：判 none 的事件（空文本、静默、未授权 bot、
+    // 白名单外被拒）不建任务、不排队执行；依据留台账，回一个未执行的失败态任务说明。
+    if (verdict.strength === "none") {
+      this.ledger.record({
+        triggerId,
+        threadId,
+        strength: verdict.strength,
+        decision: "ignore",
+        reason: verdict.reason,
+      });
+      const now = Date.now();
+      return {
+        id: `task_${now}_${Math.random().toString(36).slice(2, 6)}`,
+        threadId,
+        goal: event.text,
+        status: "failed",
+        result: `未通过准入策略：${verdict.reason}`,
+        createdAt: now,
+        updatedAt: now,
+      };
+    }
+    this.recordMandate(event, verdict);
     const task = this.createTask(event.text, threadId);
     this.triggerTasks.set(triggerId, task.id);
     await this.runTask(task, {});
