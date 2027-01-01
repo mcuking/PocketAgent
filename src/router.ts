@@ -566,6 +566,36 @@ export class Router {
     return lines.length > 0 ? lines : undefined;
   }
 
+  /**
+   * 给派出的任务附上来源会话的近期对话背景。
+   * 用户常在派活前几轮里先交代约束（预算、地点、口味……），Worker 只拿到一句 goal
+   * 时这些约束全部丢失；这里把来源 UI 会话最近几轮问答压平截断后作为一条 note 注入。
+   * 只在 llm 形态启用（program 形态没有常驻会话背景可借）；恢复延迟审批时严禁调用——
+   * 检查点里已带完整 messages，不得重拼 notes（ADR-0009）。
+   */
+  private buildOriginConversationNote(task: Task): string | undefined {
+    if (this.mode !== "llm") return undefined;
+    const uiThread = task.originThreadId ?? task.threadId;
+    const transcript = this.loadTranscript(uiThread);
+    const MAX_MESSAGES = 6;
+    const MAX_PER_MESSAGE = 200;
+    const MAX_TOTAL = 1200;
+    const picked: string[] = [];
+    let total = 0;
+    for (let i = transcript.length - 1; i >= 0 && picked.length < MAX_MESSAGES; i--) {
+      const msg = transcript[i];
+      if (msg.role !== "user" && msg.role !== "assistant") continue;
+      const text = (msg.content ?? "").replace(/\s+/g, " ").trim();
+      if (!text) continue;
+      const clipped = text.slice(0, MAX_PER_MESSAGE);
+      if (total + clipped.length > MAX_TOTAL) break;
+      total += clipped.length;
+      picked.unshift(`${msg.role === "user" ? "用户" : "助理"}：${clipped}`);
+    }
+    if (picked.length === 0) return undefined;
+    return `【来源会话近期对话背景（仅供参考上下文，具体执行目标以当前 user 指令为准）】\n${picked.join("\n")}`;
+  }
+
   private loadThreadModelsFromDisk(): void {
     if (!this.threadModelsFile || !fs.existsSync(this.threadModelsFile)) return;
     try {
@@ -2378,6 +2408,12 @@ export class Router {
       } catch {
         // 取不到记忆不影响干活
       }
+    }
+    // 给派出的任务补上来源会话近期对话背景（llm 形态、非恢复、非投机草稿）；
+    // 恢复延迟审批时严禁重拼 notes——模型上下文以检查点 messages 为准（ADR-0009）
+    if (!resume && !task.speculative) {
+      const originNote = this.buildOriginConversationNote(task);
+      if (originNote) runOpts.notes = [...(runOpts.notes ?? []), originNote];
     }
 
     let workerLlm: LLM | undefined;

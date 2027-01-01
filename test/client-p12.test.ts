@@ -134,6 +134,124 @@ describe("P12 异步远程审批（ApprovalBroker）与双端共享 Client API",
     expect(sessJson.messages.some((m) => m.content?.includes("文件已获批写入"))).toBe(true);
   });
 
+  it("Worker 执行多步工具调用期间，GET /sync 暴露运行中任务的 recentSteps 轻量轨迹", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pa-sync-steps-"));
+    cleanups.push(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    fs.writeFileSync(path.join(tmp, "a.txt"), "alpha", "utf8");
+    fs.writeFileSync(path.join(tmp, "b.txt"), "beta", "utf8");
+
+    const registry = new ToolRegistry();
+    const permissions = new PermissionManager({ read_file: "allow" });
+    const toolContext = { workspace: tmp, commandTimeoutMs: 5000 };
+
+    // 第二次模型调用挂在闸门后：制造「第一步 read_file 已完成、任务仍在跑」的窗口
+    let releaseSecond!: () => void;
+    const secondGate = new Promise<void>((r) => (releaseSecond = r));
+    let chatCalls = 0;
+    let secondCallStarted = false;
+    const workerLlm: LLM = {
+      async complete() {
+        return "done";
+      },
+      async chat() {
+        chatCalls++;
+        if (chatCalls === 1) {
+          return {
+            content: "",
+            toolCalls: [
+              {
+                id: "call_r1",
+                type: "function" as const,
+                function: { name: "read_file", arguments: JSON.stringify({ path: "a.txt" }) },
+              },
+            ],
+          };
+        }
+        if (chatCalls === 2) {
+          secondCallStarted = true;
+          await secondGate;
+          return {
+            content: "",
+            toolCalls: [
+              {
+                id: "call_r2",
+                type: "function" as const,
+                function: { name: "read_file", arguments: JSON.stringify({ path: "b.txt" }) },
+              },
+            ],
+          };
+        }
+        return { content: "两个文件都读完了。", toolCalls: [] };
+      },
+    };
+
+    const router = new Router({
+      llm: workerLlm,
+      longTerm: new InMemoryLongTerm(),
+      working: new InMemoryWorking(),
+      workers: [new ReActWorker("w1")],
+      mode: "program",
+      agentDefaults: { registry, permissions, toolContext, maxSteps: 6 },
+    });
+    const srv = await startServer({
+      router,
+      port: 0,
+      runOptions: { registry, permissions, toolContext, maxSteps: 6 },
+    });
+    cleanups.push(() => srv.close());
+
+    const ingestRes = await fetch(`${srv.url}/ingest`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text: "依次读取 a.txt 和 b.txt", thread: "trace-ui" }),
+    });
+    expect(ingestRes.status).toBe(202);
+
+    // 等第一步 read_file 完成、第二次模型调用被闸门挡住
+    const startedDeadline = Date.now() + 3000;
+    while (!secondCallStarted && Date.now() < startedDeadline) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    expect(secondCallStarted).toBe(true);
+
+    // 运行中的任务必须带 recentSteps：最近一步 read_file 的工具摘要可见
+    const mid = (await (await fetch(`${srv.url}/sync?thread=trace-ui`)).json()) as {
+      tasks: {
+        id: string;
+        status: string;
+        recentSteps?: {
+          at: number;
+          kind: string;
+          name: string;
+          summary: string;
+          failed?: boolean;
+          output?: string;
+        }[];
+      }[];
+    };
+    expect(mid.tasks).toHaveLength(1);
+    expect(mid.tasks[0].status).toBe("running");
+    expect(Array.isArray(mid.tasks[0].recentSteps)).toBe(true);
+    const step = mid.tasks[0].recentSteps!.at(-1)!;
+    expect(step.kind).toBe("tool");
+    expect(step.name).toBe("read_file");
+    expect(step.summary).toContain("a.txt");
+    expect(step.failed).toBeUndefined();
+    // 轻量轨迹严禁携带 output 原文，防止 450ms 轮询传输大量文本
+    expect("output" in step).toBe(false);
+
+    // 放行第二步并等任务完成：已完成任务不再带 recentSteps，保持 /sync 载荷精简
+    releaseSecond();
+    const until = Date.now() + 3000;
+    while (router.isBusy() && Date.now() < until) await new Promise((r) => setTimeout(r, 15));
+
+    const after = (await (await fetch(`${srv.url}/sync?thread=trace-ui`)).json()) as {
+      tasks: { status: string; recentSteps?: unknown }[];
+    };
+    expect(after.tasks[0].status).toBe("done");
+    expect(after.tasks[0].recentSteps).toBeUndefined();
+  });
+
   it("客户端上传多模态图片时自动路由至 vision 视觉模型槽位", async () => {
     let visionCalled = false;
     const visionLlm: LLM = {

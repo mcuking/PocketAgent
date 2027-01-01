@@ -13,6 +13,7 @@ import { ReActWorker, type WorkerHandle } from "../src/worker.js";
 import { InMemoryLongTerm, InMemoryWorking } from "../src/memory.js";
 import { createEvent } from "../src/events.js";
 import { ToolRegistry } from "../src/tools.js";
+import { PermissionManager } from "../src/permissions.js";
 import { loadSkillTool } from "../src/personal-tools.js";
 import { SkillRegistry } from "../src/skills.js";
 import type { AgentEvent, Task } from "../src/types.js";
@@ -478,6 +479,40 @@ class SplitLLM implements LLM {
   }
 }
 
+/** 验证来源会话背景注入：前两轮直答、第三轮派活；Worker 调用（BASE_PROMPT 开头）单独收进 workerCalls */
+class OriginContextLLM implements LLM {
+  workerCalls: ChatMessage[][] = [];
+
+  async complete(): Promise<string> {
+    return "";
+  }
+
+  async chat(messages: ChatMessage[], _opts?: ChatOptions): Promise<ChatResponse> {
+    const first = messages[0]?.content ?? "";
+    // Worker 的 ReAct 循环以「个人助理」系统提示开头；Router 的常驻会话以「调度中枢」开头
+    if (first.includes("个人助理")) {
+      this.workerCalls.push(messages.map((m) => ({ ...m })));
+      return { content: "骑行路线规划好了。", toolCalls: [] };
+    }
+    const last = messages.at(-1)?.content ?? "";
+    if (last.includes("来源=callback")) {
+      return { content: "路线出来了，发你了。", toolCalls: [] };
+    }
+    // 同一轮里已经派过活（历史里有 tool 消息），不再重复派，收尾等回调
+    if (messages.some((m) => m.role === "tool")) {
+      return { content: "已派下去，等结果。", toolCalls: [] };
+    }
+    // 提醒块会复述账本里的历史消息，关键词只匹配「用户这次说的话」之后的正文
+    const said = last.split("用户这次说的话在下面。").at(-1) ?? last;
+    if (said.includes("预算")) return { content: "记下了：总预算 500 元。", toolCalls: [] };
+    if (said.includes("杭州")) return { content: "记下了：地点限定杭州。", toolCalls: [] };
+    return {
+      content: "好，我派 Worker 去规划",
+      toolCalls: [call("dispatch_worker", { goal: "规划一条骑行路线", threadId: "th_1" })],
+    };
+  }
+}
+
 describe("Router 的 llm 形态", () => {
   it("派活 → Worker 跑完 → 结果回到 Router → Router 统一对用户汇报", async () => {
     const llm = new SplitLLM();
@@ -527,6 +562,58 @@ describe("Router 的 llm 形态", () => {
 
     worker.finish();
     for (let i = 0; i < 50 && router.isBusy(); i++) await tick(5);
+  });
+
+  it("派活时把来源会话前两轮对话背景注入 Worker 上下文", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-origin-note-"));
+    try {
+      const llm = new OriginContextLLM();
+      const replies: string[] = [];
+      const router = new Router({
+        llm,
+        longTerm: new InMemoryLongTerm(),
+        working: new InMemoryWorking(),
+        workers: [new ReActWorker("w1")],
+        mode: "llm",
+        onReply: (text) => replies.push(text),
+        // 挂上工具面，让 Worker 走完整 ReAct 循环（notes 只在 runAgent 路径注入系统消息）
+        agentDefaults: {
+          registry: new ToolRegistry(),
+          permissions: new PermissionManager({ read_file: "allow" }),
+          toolContext: { workspace: tmpDir, commandTimeoutMs: 5000 },
+        },
+      });
+
+      // 前两轮直答交代背景约束
+      router.post(createEvent("user", "先记住：总预算只有 500 元。", { threadId: "work" }));
+      for (let i = 0; i < 100 && replies.length < 1; i++) await tick(10);
+      router.post(createEvent("user", "还有：地点限定在杭州。", { threadId: "work" }));
+      for (let i = 0; i < 100 && replies.length < 2; i++) await tick(10);
+      expect(replies).toEqual(["记下了：总预算 500 元。", "记下了：地点限定杭州。"]);
+
+      // 第三轮触发 dispatch_worker 到新子线程 th_1（originThreadId = "work"）
+      router.post(createEvent("user", "帮我规划一条骑行路线", { threadId: "work" }));
+      for (let i = 0; i < 100 && llm.workerCalls.length === 0; i++) await tick(10);
+
+      const task = router.listTasks().find((t) => t.threadId === "th_1");
+      expect(task?.originThreadId).toBe("work");
+      expect(llm.workerCalls).toHaveLength(1);
+      // Worker 模型收到的 system 消息里必须带来源会话前两轮对话背景
+      const note = llm.workerCalls[0].find(
+        (m) => m.role === "system" && m.content.includes("已知上下文"),
+      );
+      expect(note?.content).toContain("来源会话近期对话背景（仅供参考上下文，具体执行目标以当前 user 指令为准）");
+      expect(note?.content).toContain("用户：先记住：总预算只有 500 元。");
+      expect(note?.content).toContain("助理：记下了：总预算 500 元。");
+      expect(note?.content).toContain("用户：还有：地点限定在杭州。");
+      expect(note?.content).toContain("助理：记下了：地点限定杭州。");
+
+      // 等回调汇报收尾，避免后台余波泄漏到后续用例
+      for (let i = 0; i < 100 && replies.length < 5; i++) await tick(10);
+      expect(replies.at(-1)).toBe("路线出来了，发你了。");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 
   it("program 形态完全不创建 Router 会话，行为与改造前一致", async () => {

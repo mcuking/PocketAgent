@@ -904,6 +904,19 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
             status: t.status,
             modelUsed: t.modelUsed,
             ...(t.waitingFor ? { waitingFor: t.waitingFor } : {}),
+            // 运行中/等审批的任务附最近几步轻量轨迹（不含 output 原文），
+            // 供客户端在 450ms 轮询里展示「进行到哪一步」；已完成任务不带，保持载荷精简
+            ...(t.status === "running" || t.status === "blocked"
+              ? {
+                  recentSteps: router.getTrace(t.id, 5).map((s) => ({
+                    at: s.at,
+                    kind: s.kind,
+                    name: s.name,
+                    summary: s.summary,
+                    ...(s.failed ? { failed: true } : {}),
+                  })),
+                }
+              : {}),
             updatedAt: t.updatedAt,
           })),
           pendingApprovals: opts.approvals?.listPending() ?? [],
