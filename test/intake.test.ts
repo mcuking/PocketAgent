@@ -10,6 +10,9 @@
  */
 
 import { describe, it, expect } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import {
   DEFAULT_INTAKE,
   IntakeLedger,
@@ -18,6 +21,7 @@ import {
   revalidate,
   validateRules,
 } from "../src/intake.js";
+import { loadConfig, saveIntakeConfigToDisk } from "../src/config.js";
 import { Router } from "../src/router.js";
 import { ReActWorker } from "../src/worker.js";
 import { InMemoryLongTerm, InMemoryWorking } from "../src/memory.js";
@@ -528,5 +532,84 @@ describe("被拒消息不产生 UI 副作用：归档、会话与思考态都在
     expect(router.listTasks()).toHaveLength(0);
     expect(llm.seen.length).toBe(0);
     expect(router.recentIntake(1)[0].decision).toBe("ignore");
+  });
+});
+
+describe("config.json 准入配置面：结构 + 规则双重校验", () => {
+  it("loadConfig 加载合法策略；缺失或非法一律回退 DEFAULT_INTAKE（防呆红线）", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pa-intake-load-"));
+    const prevHome = process.env.POCKETAGENT_HOME;
+    process.env.POCKETAGENT_HOME = tmp;
+    try {
+      // 合法策略原样加载
+      fs.writeFileSync(
+        path.join(tmp, "config.json"),
+        JSON.stringify({ workspace: "", intake: { mode: "auto", allowedSenders: ["老王"] } }),
+      );
+      const good = loadConfig();
+      expect(good.intake?.mode).toBe("auto");
+      expect(good.intake?.allowedSenders).toEqual(["老王"]);
+
+      // 规则不合法（match 为空对象会命中一切）：整个 intake 回退，绝不让坏规则进运行时
+      fs.writeFileSync(
+        path.join(tmp, "config.json"),
+        JSON.stringify({
+          intake: { mode: "auto", rules: [{ id: "r1", name: "空判据", instruction: "x", match: {} }] },
+        }),
+      );
+      expect(loadConfig().intake).toBeUndefined();
+
+      // 结构不合法（mode 非枚举）：同样回退
+      fs.writeFileSync(path.join(tmp, "config.json"), JSON.stringify({ intake: { mode: "sometimes" } }));
+      expect(loadConfig().intake).toBeUndefined();
+
+      // 未配置 intake：保持 DEFAULT_INTAKE 行为
+      fs.writeFileSync(path.join(tmp, "config.json"), JSON.stringify({}));
+      expect(loadConfig().intake).toBeUndefined();
+    } finally {
+      if (prevHome === undefined) delete process.env.POCKETAGENT_HOME;
+      else process.env.POCKETAGENT_HOME = prevHome;
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("saveIntakeConfigToDisk 原子写回并可被 loadConfig 读回；坏策略拒绝写盘", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pa-intake-save-"));
+    const prevHome = process.env.POCKETAGENT_HOME;
+    process.env.POCKETAGENT_HOME = tmp;
+    try {
+      saveIntakeConfigToDisk(
+        {
+          mode: "observe",
+          rules: [{ id: "r1", name: "值班", instruction: "线上告警", match: { keywords: ["告警"] } }],
+        },
+        tmp,
+      );
+      const saved = JSON.parse(fs.readFileSync(path.join(tmp, "config.json"), "utf8")) as {
+        intake: { mode: string; rules: { id: string }[] };
+      };
+      expect(saved.intake.mode).toBe("observe");
+      expect(saved.intake.rules.map((r) => r.id)).toEqual(["r1"]);
+      // 写回的配置能被 loadConfig 原样读回（消毒不误伤合法策略）
+      const loaded = loadConfig();
+      expect(loaded.intake?.mode).toBe("observe");
+      expect(loaded.intake?.rules?.map((r) => r.id)).toEqual(["r1"]);
+
+      // 坏策略拒绝写盘，已有文件不被覆盖
+      expect(() =>
+        saveIntakeConfigToDisk(
+          { mode: "auto", rules: [{ id: "r2", name: "空判据", instruction: "x", match: {} }] },
+          tmp,
+        ),
+      ).toThrow(/准入规则/);
+      const after = JSON.parse(fs.readFileSync(path.join(tmp, "config.json"), "utf8")) as {
+        intake: { mode: string };
+      };
+      expect(after.intake.mode).toBe("observe");
+    } finally {
+      if (prevHome === undefined) delete process.env.POCKETAGENT_HOME;
+      else process.env.POCKETAGENT_HOME = prevHome;
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });

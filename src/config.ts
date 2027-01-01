@@ -10,6 +10,8 @@ import { randomBytes } from "node:crypto";
 import { isIP } from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { z } from "zod";
+import { validateRules, type IntakePolicy } from "./intake.js";
 import type { ModelsConfig } from "./models.js";
 import type { VaultMountConfig } from "./vaults.js";
 import type { WebSearchConfig } from "./web-tools.js";
@@ -61,10 +63,85 @@ export interface PocketConfig {
   /** 主动式管家配置（P11 免打扰/简报；P23 外部订阅源与推送通道） */
   proactive?: ProactiveConfig;
   /**
+   * 准入策略（可选）。未配置时保持 `DEFAULT_INTAKE`（mode "auto"，无名单无规则），
+   * 单机无感开箱体验零变化；结构由 `IntakePolicySchema` 校验，规则经 `validateRules` 自检。
+   */
+  intake?: IntakePolicy;
+  /**
    * P20：固定公网域名的 HTTPS origin（例如 https://pa.example.com）。
    * 密钥永远不放这里；云隧道的 CLOUDFLARE_TUNNEL_TOKEN 只存状态目录的 .env（0600）。
    */
   publicDomain?: string;
+}
+
+/** 准入策略的 zod 结构校验（严格模式：多余字段直接拒绝，避免配置写错键名被静默丢弃） */
+const intakeRuleMatchSchema = z
+  .object({
+    keywords: z.array(z.string()).optional(),
+    regex: z.string().optional(),
+    channels: z.array(z.string()).optional(),
+    senders: z.array(z.string()).optional(),
+    sources: z.array(z.string()).optional(),
+  })
+  .strict();
+
+const intakeRuleSchema = z
+  .object({
+    id: z.string(),
+    name: z.string(),
+    instruction: z.string(),
+    enabled: z.boolean().optional(),
+    match: intakeRuleMatchSchema.optional(),
+    speculative: z.boolean().optional(),
+  })
+  .strict();
+
+const admissionTableSchema = z
+  .object({
+    mentionedByStranger: z.enum(["explicit", "inferred", "ignore"]).optional(),
+    followUpByKnown: z.enum(["explicit", "inferred", "ignore"]).optional(),
+    unaddressedByKnown: z.enum(["explicit", "inferred", "ignore"]).optional(),
+    followUpByStranger: z.enum(["explicit", "inferred", "ignore"]).optional(),
+    unaddressedByStranger: z.enum(["inferred", "ignore"]).optional(),
+  })
+  .strict();
+
+export const IntakePolicySchema = z
+  .object({
+    mode: z.enum(["off", "observe", "auto"]),
+    allowedSenders: z.array(z.string()).optional(),
+    botSenders: z.array(z.string()).optional(),
+    admission: admissionTableSchema.optional(),
+    rules: z.array(intakeRuleSchema).optional(),
+  })
+  .strict();
+
+/**
+ * 校验一份准入策略：先过 zod 结构（严格模式），再过 `validateRules` 规则自检。
+ * 任一步发现问题都抛错——坏规则绝不能带着「写了等于没写 / 命中一切」的隐患落地。
+ */
+export function parseIntakePolicy(value: unknown): IntakePolicy {
+  const result = IntakePolicySchema.safeParse(value);
+  if (!result.success) {
+    const issue = result.error.issues[0];
+    const where = issue && issue.path.length > 0 ? `${issue.path.join(".")}: ` : "";
+    throw new Error(`准入策略结构不合法（${where}${issue?.message ?? "未知问题"}）`);
+  }
+  const problems = validateRules(result.data.rules ?? []);
+  if (problems.length > 0) {
+    throw new Error(`准入规则有 ${problems.length} 处问题：\n- ${problems.join("\n- ")}`);
+  }
+  return result.data;
+}
+
+/** 读取配置时消毒 `intake` 字段：缺失或非法都回退 undefined（即 DEFAULT_INTAKE），绝不让坏策略进入运行时 */
+function sanitizeIntake(value: unknown): IntakePolicy | undefined {
+  if (value === undefined || value === null) return undefined;
+  try {
+    return parseIntakePolicy(value);
+  } catch {
+    return undefined;
+  }
 }
 
 export const DEFAULT_CONFIG: PocketConfig = {
@@ -481,11 +558,40 @@ export function loadConfig(): PocketConfig {
       // 未显式固定工作区时，始终以启动目录为准：在哪个项目里启动就在哪个项目里干活
       workspace: raw.workspace?.trim() || process.env.POCKETAGENT_WORKSPACE || process.cwd(),
       permissions: { ...DEFAULT_CONFIG.permissions, ...(raw.permissions ?? {}) },
+      // 准入策略必须过结构+规则双重校验；缺失或非法一律回退 undefined（DEFAULT_INTAKE）
+      intake: sanitizeIntake(raw.intake),
     };
   } catch {
     // 配置坏了不能让程序起不来，回退默认值
     return { ...DEFAULT_CONFIG, workspace: process.cwd() };
   }
+}
+
+/** 原子更新 `config.json` 中的 `intake` 准入策略（保留其他全部用户字段；策略写入前再次完整校验） */
+export function saveIntakeConfigToDisk(intake: IntakePolicy, customStateDir?: string): void {
+  const validated = parseIntakePolicy(intake);
+  const dir = customStateDir ?? ensureStateDir();
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, "config.json");
+  let current: Record<string, unknown> = {};
+  if (fs.existsSync(file)) {
+    try {
+      current = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
+    } catch {
+      current = { ...DEFAULT_CONFIG };
+    }
+  } else {
+    current = { ...DEFAULT_CONFIG };
+  }
+  current.intake = validated;
+  const tmp = `${file}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(current, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
+  try {
+    fs.chmodSync(tmp, 0o600);
+  } catch {
+    // 非 POSIX 文件系统
+  }
+  fs.renameSync(tmp, file);
 }
 
 /** 把工作区内部路径解析成绝对路径；越界或符号链接逃逸时抛错 */

@@ -6,6 +6,7 @@ import {
   DurableEventInbox,
   InMemoryLongTerm,
   InMemoryWorking,
+  PersonalMemoryStore,
   PermissionManager,
   ReActWorker,
   Router,
@@ -140,6 +141,99 @@ describe("RunMemory 接入 Router", () => {
       // 进程退出前事件已标 done（inbox 文件状态正确）
       await waitFor(() => eventInbox.pendingEvents().length === 0);
     } finally {
+      env.cleanup();
+    }
+  });
+
+  it("双层长期指令去重：与 instructions.md 完全相同的画像句子不在「用户核心画像」重复注入", async () => {
+    const env = makeEnv();
+    const store = new PersonalMemoryStore(":memory:");
+    try {
+      env.runMemory.addInstruction("回复先给结论，再给数据。");
+      // L1 画像里躺着一句与长期指令完全相同的话，另有一句不重复的习惯
+      store.upsert({
+        layer: "persona",
+        category: "style",
+        key: "style/conclusion-first",
+        content: "回复先给结论，再给数据。",
+      });
+      store.upsert({
+        layer: "persona",
+        category: "routine",
+        key: "routine/morning",
+        content: "工作日习惯早上 8:30 开始看当日待办",
+      });
+      const llm = new ScriptedLLM(["结论：已完成周报整理。"]);
+      const router = new Router({
+        llm,
+        longTerm: new InMemoryLongTerm(),
+        working: new InMemoryWorking(),
+        memoryStore: store,
+        workers: [new ReActWorker("w1")],
+        mode: "program",
+        runMemory: env.runMemory,
+        agentDefaults: {
+          registry: env.registry,
+          permissions: env.permissions,
+          toolContext: env.toolContext,
+          maxSteps: 4,
+        },
+      });
+      const task = router.submit("整理本周周报", "work");
+      await waitFor(() => task.status === "done");
+      const prompt = flattenMessages(llm.calls);
+
+      // 指令小节照常完整注入
+      expect(prompt).toContain("用户指令 · 每次运行必须遵守");
+      // 完全相同的句子全文只出现一次（在指令小节），画像小节被剔除
+      expect(prompt.split("回复先给结论，再给数据。").length - 1).toBe(1);
+      const personaSection = prompt.split("【用户核心画像（常驻遵守）】")[1]?.split("【")[0] ?? "";
+      expect(personaSection).not.toContain("回复先给结论，再给数据。");
+      // 不重复的画像条目保留
+      expect(personaSection).toContain("工作日习惯早上 8:30 开始看当日待办");
+    } finally {
+      store.close();
+      env.cleanup();
+    }
+  });
+
+  it("双层长期指令去重：画像小节被剔空时连标题一起省略", async () => {
+    const env = makeEnv();
+    const store = new PersonalMemoryStore(":memory:");
+    try {
+      env.runMemory.addInstruction("回复先给结论，再给数据。");
+      store.upsert({
+        layer: "persona",
+        category: "style",
+        key: "style/conclusion-first",
+        content: "回复先给结论，再给数据。",
+      });
+      const llm = new ScriptedLLM(["结论：已完成。"]);
+      const router = new Router({
+        llm,
+        longTerm: new InMemoryLongTerm(),
+        working: new InMemoryWorking(),
+        memoryStore: store,
+        workers: [new ReActWorker("w1")],
+        mode: "program",
+        runMemory: env.runMemory,
+        agentDefaults: {
+          registry: env.registry,
+          permissions: env.permissions,
+          toolContext: env.toolContext,
+          maxSteps: 4,
+        },
+      });
+      const task = router.submit("整理材料", "work");
+      await waitFor(() => task.status === "done");
+      const prompt = flattenMessages(llm.calls);
+
+      // 唯一画像与指令完全重复：画像标题不再出现，指令小节仍保留该句
+      expect(prompt).not.toContain("【用户核心画像（常驻遵守）】");
+      expect(prompt).toContain("用户指令 · 每次运行必须遵守");
+      expect(prompt).toContain("回复先给结论，再给数据。");
+    } finally {
+      store.close();
       env.cleanup();
     }
   });

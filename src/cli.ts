@@ -159,6 +159,8 @@ async function main() {
     : new MemoryExtractor({
         llm: modelHub.forRole("fast"),
         store: memoryStore,
+        // 双层长期指令去重（提炼侧）：已被 instructions.md 覆盖的沟通规则不再重复写入 L1 persona
+        listInstructions: () => runMemory.listInstructions().map((i) => i.text),
         onExtracted: (items) => {
           const meaningful = items.filter((i) => i.status !== "unchanged");
           if (meaningful.length > 0) {
@@ -209,6 +211,8 @@ async function main() {
     tasks: taskStore,
     plannerMode: config.planner,
     mode: config.router,
+    // 准入策略打通 config.json：未配置时保持 DEFAULT_INTAKE，单机开箱体验零变化
+    intake: config.intake,
     eventInbox,
     onCompact: (threadId, info) => compactNotice?.(threadId, info),
     onReply: (text) => {

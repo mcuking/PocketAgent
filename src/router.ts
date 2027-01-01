@@ -83,6 +83,14 @@ const SPECULATIVE_READONLY_TOOLS = new Set([
 ]);
 
 /**
+ * 双层长期指令去重的比较规范化：与 run-memory 的指令写入规范化同形
+ * （折叠空白、剥掉前导列表符号、trim），只用于「完全相同才过滤」的精确比较。
+ */
+function normalizeForDedup(text: string): string {
+  return text.replace(/\s+/g, " ").trim().replace(/^[-*+•](?:\s+|$)/, "").trim();
+}
+
+/**
  * 投机任务的权限包装：策略判定（allow/deny、危险命令黑名单、会话级放行）与原实例完全一致，
  * 但审批回调被强制换成「立即拒绝」——草稿在后台静默试做，没有确认通道，
  * 任何 ask 级工具立即按拒绝返回，绝不弹窗、绝不产生 deferred 票据。
@@ -558,7 +566,11 @@ export class Router {
         const scope = threadId ? this.scopeFor(threadId) : undefined;
         // P19：预取远程查询向量并显式传递（免共享状态依赖）；失败时静默降级为本地特征哈希
         const queryVector = query.trim() ? await this.memoryStore.primeQueryVector(query) : null;
-        lines.push(...this.memoryStore.buildContextNotes(query, scope, { queryVector }));
+        lines.push(
+          ...this.dedupePersonaAgainstInstructions(
+            this.memoryStore.buildContextNotes(query, scope, { queryVector }),
+          ),
+        );
       }
       if (this.skills) {
         lines.push(...this.skills.buildCatalogLines());
@@ -573,6 +585,58 @@ export class Router {
       }
     }
     return lines.length > 0 ? lines : undefined;
+  }
+
+  /**
+   * 双层长期指令去重（注入侧）：run_memory 的 instructions.md 每次运行都会整段注入，
+   * 若「用户核心画像」（L1 persona）里躺着完全相同的句子，两节会重复出现。
+   * 这里把画像小节中规范化后与指令文本完全相同的条目剔除；小节被剔空时连标题一起去掉。
+   * 只按精确匹配过滤，不做模糊去重；指令读取失败时不过滤，保持原有注入行为。
+   */
+  private dedupePersonaAgainstInstructions(notes: string[]): string[] {
+    if (!this.runMemory) return notes;
+    let instructionTexts: Set<string>;
+    try {
+      instructionTexts = new Set(
+        this.runMemory
+          .listInstructions()
+          .map((i) => normalizeForDedup(i.text))
+          .filter((t) => t.length > 0),
+      );
+    } catch {
+      return notes;
+    }
+    if (instructionTexts.size === 0) return notes;
+
+    const PERSONA_HEADING = "【用户核心画像（常驻遵守）】";
+    const out: string[] = [];
+    let inPersona = false;
+    let personaHeading = -1;
+    for (const line of notes) {
+      if (line === PERSONA_HEADING) {
+        inPersona = true;
+        personaHeading = out.length;
+        out.push(line);
+        continue;
+      }
+      if (line.startsWith("【")) inPersona = false;
+      if (inPersona && line.startsWith("- [")) {
+        const closeIdx = line.indexOf("] ");
+        if (closeIdx > 0) {
+          const content = normalizeForDedup(line.slice(closeIdx + 2));
+          if (content && instructionTexts.has(content)) continue; // 与长期指令完全重复，跳过
+        }
+      }
+      out.push(line);
+    }
+    // 画像小节被剔空时连标题一起省略，避免留一个空段落
+    if (
+      personaHeading >= 0 &&
+      (personaHeading + 1 >= out.length || out[personaHeading + 1].startsWith("【"))
+    ) {
+      out.splice(personaHeading, 1);
+    }
+    return out;
   }
 
   /**
@@ -1410,6 +1474,37 @@ export class Router {
       );
     }
     return { version: nextVersion, affected };
+  }
+
+  /**
+   * 当前生效的准入策略（深拷贝，供 HTTP `GET /intake` 与配置写回使用）。
+   * 未配置过 `intake` 时就是 `DEFAULT_INTAKE`：mode "auto"、无名单、无规则。
+   */
+  getIntake(): IntakePolicy {
+    return {
+      mode: this.intake.mode,
+      ...(this.intake.allowedSenders ? { allowedSenders: [...this.intake.allowedSenders] } : {}),
+      ...(this.intake.botSenders ? { botSenders: [...this.intake.botSenders] } : {}),
+      ...(this.intake.admission ? { admission: { ...this.intake.admission } } : {}),
+      ...(this.intake.rules
+        ? {
+            rules: this.intake.rules.map((rule) => ({
+              ...rule,
+              ...(rule.match
+                ? {
+                    match: {
+                      ...rule.match,
+                      ...(rule.match.keywords ? { keywords: [...rule.match.keywords] } : {}),
+                      ...(rule.match.channels ? { channels: [...rule.match.channels] } : {}),
+                      ...(rule.match.senders ? { senders: [...rule.match.senders] } : {}),
+                      ...(rule.match.sources ? { sources: [...rule.match.sources] } : {}),
+                    },
+                  }
+                : {}),
+            })),
+          }
+        : {}),
+    };
   }
 
   /** 放行即留凭据：任务创建时取这份快照，事后能回答"凭什么" */

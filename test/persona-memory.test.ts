@@ -313,4 +313,42 @@ describe("P9 无感记忆提炼、纠偏学习与工具/HTTP 闭环", () => {
     const delJson = (await delRes.json()) as { removed: number };
     expect(delJson.removed).toBe(1);
   });
+
+  it("双层长期指令去重（提炼侧）：提炼提示附上已有 run_memory 指令，要求已覆盖规则输出 []", async () => {
+    const store = new PersonalMemoryStore(":memory:");
+    cleanups.push(() => store.close());
+
+    const seenPrompts: string[] = [];
+    const captureLlm: LLM = {
+      async complete(messages: ChatMessage[]) {
+        seenPrompts.push(messages.map((m) => String(m.content ?? "")).join("\n"));
+        return "[]";
+      },
+    };
+    const extractor = new MemoryExtractor({
+      llm: captureLlm,
+      store,
+      listInstructions: () => ["回复先给结论，再给数据。", "正式文档不使用 Emoji"],
+    });
+    await extractor.extractFromExchange({ userText: "跟你确认一下，以后汇报工作都先给结论" });
+    const prompt = seenPrompts[0] ?? "";
+    expect(prompt).toContain("已有长期指令");
+    expect(prompt).toContain("回复先给结论，再给数据。");
+    expect(prompt).toContain("正式文档不使用 Emoji");
+    expect(prompt).toContain("不要再提炼进 layer=persona");
+
+    // 未注入 listInstructions 时提示不含该小节，保持旧行为零变化
+    const plainPrompts: string[] = [];
+    const plainExtractor = new MemoryExtractor({
+      llm: {
+        async complete(messages: ChatMessage[]) {
+          plainPrompts.push(messages.map((m) => String(m.content ?? "")).join("\n"));
+          return "[]";
+        },
+      },
+      store,
+    });
+    await plainExtractor.extractFromExchange({ userText: "跟你确认一下，以后汇报工作都先给结论" });
+    expect(plainPrompts[0] ?? "").not.toContain("已有长期指令");
+  });
 });

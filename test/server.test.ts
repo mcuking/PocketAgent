@@ -1,4 +1,7 @@
 import { describe, it, expect, afterEach } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { Router } from "../src/router.js";
 import { startServer, type ServerHandle } from "../src/server.js";
 import { InMemoryLongTerm, InMemoryWorking } from "../src/memory.js";
@@ -237,5 +240,114 @@ describe("HTTP 入口", () => {
 
     expect(buffer).toContain("data:");
     expect(buffer).toContain("推个事件");
+  });
+});
+
+describe("HTTP /intake 准入配置面", () => {
+  let server: ServerHandle | null = null;
+  afterEach(async () => {
+    await server?.close();
+    server = null;
+  });
+
+  it("GET /intake 返回当前策略与近期判定；未配置时保持 DEFAULT_INTAKE 开箱行为", async () => {
+    const router = makeRouter();
+    server = await startServer({ router, port: 0 });
+    const res = await fetch(`${server.url}/intake`);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      policy: { mode: string; allowedSenders?: string[]; rules?: unknown[] };
+      recent: unknown[];
+    };
+    expect(body.policy.mode).toBe("auto");
+    expect(body.policy.allowedSenders).toBeUndefined();
+    expect(body.policy.rules).toEqual([]);
+    expect(body.recent).toEqual([]);
+  });
+
+  it("POST /intake 校验生效并更新运行时策略；坏规则与坏结构 400 且原策略不变", async () => {
+    const router = makeRouter();
+    server = await startServer({ router, port: 0 });
+
+    const ok = await fetch(`${server.url}/intake`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ mode: "auto", allowedSenders: ["老王"] }),
+    });
+    expect(ok.status).toBe(200);
+    const okBody = (await ok.json()) as { ok: boolean; persisted: boolean };
+    expect(okBody.ok).toBe(true);
+    expect(okBody.persisted).toBe(false); // 未注入 stateDir：只改内存，不污染真机
+    expect(router.getIntake().allowedSenders).toEqual(["老王"]);
+
+    // 坏规则：match 为空对象会命中一切，必须 400 拒绝且运行中策略保持上一份
+    const badRule = await fetch(`${server.url}/intake`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        mode: "auto",
+        rules: [{ id: "r1", name: "空判据", instruction: "测试", match: {} }],
+      }),
+    });
+    expect(badRule.status).toBe(400);
+    expect(router.getIntake().allowedSenders).toEqual(["老王"]);
+    expect(router.getIntake().rules).toEqual([]);
+
+    // 坏结构：mode 不是合法枚举
+    const badShape = await fetch(`${server.url}/intake`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ mode: "sometimes" }),
+    });
+    expect(badShape.status).toBe(400);
+    expect(router.getIntake().allowedSenders).toEqual(["老王"]);
+  });
+
+  it("POST /intake 生效后写回 config.json（os.tmpdir 临时目录，绝不触碰真实状态目录）", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pa-intake-cfg-"));
+    try {
+      const router = makeRouter();
+      server = await startServer({ router, port: 0, stateDir: tmp });
+      const res = await fetch(`${server.url}/intake`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          mode: "auto",
+          allowedSenders: ["老王"],
+          rules: [
+            {
+              id: "r1",
+              name: "值班告警",
+              instruction: "线上告警要处理",
+              match: { keywords: ["告警"] },
+              speculative: true,
+            },
+          ],
+        }),
+      });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { ok: boolean; persisted: boolean };
+      expect(body.ok).toBe(true);
+      expect(body.persisted).toBe(true);
+      const saved = JSON.parse(
+        fs.readFileSync(path.join(tmp, "config.json"), "utf8"),
+      ) as { intake: { mode: string; allowedSenders: string[]; rules: { id: string }[] } };
+      expect(saved.intake.mode).toBe("auto");
+      expect(saved.intake.allowedSenders).toEqual(["老王"]);
+      expect(saved.intake.rules.map((r) => r.id)).toEqual(["r1"]);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("设了口令后 /intake 同样需要 Bearer 鉴权", async () => {
+    const router = makeRouter();
+    server = await startServer({ router, port: 0, token: "s3cret" });
+    const denied = await fetch(`${server.url}/intake`);
+    expect(denied.status).toBe(401);
+    const allowed = await fetch(`${server.url}/intake`, {
+      headers: { authorization: "Bearer s3cret" },
+    });
+    expect(allowed.status).toBe(200);
   });
 });

@@ -35,6 +35,12 @@ export interface MemoryExtractorOptions {
   store: PersonalMemoryStore;
   /** 提炼落库后通知（供日志、测试或 UI 轻提示） */
   onExtracted?: (results: UpsertMemoryResult[]) => void;
+  /**
+   * 已有 run_memory 长期指令（instructions.md）列表（可选）。
+   * 提炼提示附上该列表，要求模型对已被指令覆盖的沟通规则输出 []，
+   * 不再把同一句子重复写入 L1 persona（双层长期指令去重的提炼侧）。
+   */
+  listInstructions?: () => string[];
 }
 
 const TRIVIAL_UTTERANCE =
@@ -122,6 +128,7 @@ export class MemoryExtractor {
   private readonly llm: LLM;
   private readonly store: PersonalMemoryStore;
   private readonly onExtracted?: (results: UpsertMemoryResult[]) => void;
+  private readonly listInstructions?: () => string[];
   /** 串行化后台提炼，避免多轮并发提取在同一个 key 上竞态撞车 */
   private queue: Promise<void> = Promise.resolve();
 
@@ -129,6 +136,7 @@ export class MemoryExtractor {
     this.llm = opts.llm;
     this.store = opts.store;
     this.onExtracted = opts.onExtracted;
+    this.listInstructions = opts.listInstructions;
   }
 
   /** 等待队列中已挂起的后台提炼跑完（供测试或优雅退出时调用） */
@@ -177,9 +185,14 @@ export class MemoryExtractor {
     if (!shouldAttemptExtraction(params.userText)) return [];
 
     const existing = this.collectExistingHints(params.userText, params.scope);
+    const instructions = this.collectInstructionHints();
     const promptLines = [
       existing.length > 0
         ? `【已有相关记忆（若新信息改变了其中某条，请复用其 key）】\n${existing.join("\n")}\n`
+        : "",
+      instructions.length > 0
+        ? `【已有长期指令（instructions.md，每次运行都会注入）】\n${instructions.map((t) => `- ${t}`).join("\n")}\n` +
+          "其中已覆盖的沟通/风格规则每次运行都会注入，不要再提炼进 layer=persona：若本轮唯一可提炼的内容已被这些指令覆盖，直接输出 []。\n"
         : "",
       `【本轮对话】`,
       `用户：${params.userText.slice(0, 2000)}`,
@@ -240,6 +253,16 @@ export class MemoryExtractor {
     return [...merged.values()]
       .slice(0, 20)
       .map((m) => `- key="${m.key}" (${m.layer}/${m.category}): ${m.content}`);
+  }
+
+  /** 已有 run_memory 长期指令文本（供提炼去重）；读取失败时降级为无列表，绝不阻断提炼 */
+  private collectInstructionHints(): string[] {
+    if (!this.listInstructions) return [];
+    try {
+      return this.listInstructions().filter((t) => typeof t === "string" && t.trim());
+    } catch {
+      return [];
+    }
   }
 
   private commitCandidates(

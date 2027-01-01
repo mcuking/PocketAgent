@@ -24,12 +24,14 @@ import { isModelRole, type ProviderModelMeta } from "./models.js";
 import {
   saveMcpConfigToDisk,
   saveModelsConfigToDisk,
+  saveIntakeConfigToDisk,
   saveProactiveConfigToDisk,
   saveVaultsConfigToDisk,
   normalizePublicDomain,
   saveTunnelConfigToDisk,
   TunnelConfigSaveError,
   upsertEnvSecret,
+  IntakePolicySchema,
   type PermissionAction,
 } from "./config.js";
 import type { MemoryLayer } from "./memory-store.js";
@@ -718,6 +720,64 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
             tunnel: status,
           });
         }
+        return;
+      }
+
+      // 准入策略配置面：查询当前策略与近期判定；运行时更新并在校验生效后写回 config.json。
+      // 未配置过 intake 的实例返回 DEFAULT_INTAKE（mode "auto"，无名单无规则）。
+      if (path === "/intake" && req.method === "GET") {
+        json(res, 200, { policy: router.getIntake(), recent: router.recentIntake(50) });
+        return;
+      }
+
+      if (path === "/intake" && req.method === "POST") {
+        let parsedBody: unknown;
+        try {
+          parsedBody = JSON.parse((await readSmallBody(req)) || "{}");
+        } catch (err) {
+          json(res, err instanceof ProactiveRequestError ? err.status : 400, {
+            error: err instanceof ProactiveRequestError ? err.message : "请求体必须是合法 JSON",
+          });
+          return;
+        }
+        if (!parsedBody || typeof parsedBody !== "object" || Array.isArray(parsedBody)) {
+          json(res, 400, { error: "请求体必须是 JSON 对象（准入策略）" });
+          return;
+        }
+        // 结构校验（zod 严格模式）：坏结构 400，不触及运行中策略
+        const shape = IntakePolicySchema.safeParse(parsedBody);
+        if (!shape.success) {
+          const issue = shape.error.issues[0];
+          const where = issue && issue.path.length > 0 ? `${issue.path.join(".")}: ` : "";
+          json(res, 400, { error: `准入策略结构不合法（${where}${issue?.message ?? "未知问题"}）` });
+          return;
+        }
+        // 规则自检 + 生效：坏规则抛错 400，运行中策略保持不变
+        let applied: { version: string; affected: string[] };
+        try {
+          applied = router.setIntake(shape.data);
+        } catch (err) {
+          json(res, 400, { error: err instanceof Error ? err.message : "准入规则校验未通过" });
+          return;
+        }
+        // 校验生效后写回 config.json（0600 原子替换）；未注入 stateDir 时只改内存（单测不污染真机）
+        let persisted = false;
+        if (opts.stateDir) {
+          try {
+            saveIntakeConfigToDisk(router.getIntake(), opts.stateDir);
+            persisted = true;
+          } catch {
+            json(res, 500, { error: "准入策略已生效，但写回 config.json 失败，请检查状态目录写入权限" });
+            return;
+          }
+        }
+        json(res, 200, {
+          ok: true,
+          policy: router.getIntake(),
+          version: applied.version,
+          affected: applied.affected,
+          persisted,
+        });
         return;
       }
 

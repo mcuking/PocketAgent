@@ -39,6 +39,7 @@ related: [ADR-0003, ADR-0008, ADR-0009, ADR-0010, IDEA-0004, VER-0002, VER-0003,
 | `GET /notifications?since=&kinds=` | 是 | 低功耗增量通知流（内存环形缓冲最多 100 条；种类 `reminder`/`proactive`/`approval`/`reply`）；返回 `serverTime` 与 `items` |
 | `GET /approvals`、`POST /approvals/:id` | 是 | 待批票据与最近记录（含重启恢复的 deferred 票据）；回填 `allow`/`always`/`deny`，见第 2 节 |
 | `POST /tasks/:id/cancel`、`POST /tasks/:id/steer` | 是 | 取消任务；steer 需要非空 `note`，优先 `guideTask`（下一步注入），否则 `steerTask`（立即注入）；成功 200 / 不存在 404 |
+| `GET /intake`、`POST /intake` | 是 | 准入策略查询与运行时更新：GET 返回 `{ policy: router.getIntake(), recent: router.recentIntake(50) }`（未配置时为 `DEFAULT_INTAKE`）；POST 经 `IntakePolicySchema`（zod 严格模式）结构校验与 `router.setIntake()` 规则自检，生效后写回 `config.json`（0600 原子替换，未注入 `stateDir` 时只改内存），坏结构/坏规则 400 且运行中策略不变。语义归 [SPEC-0001](SPEC-0001-intake-routing-and-session-serial-execution.md) |
 | `GET /models`、`POST /model`、`GET /usage`、`/providers*`、`/memories*`、`/persona`、`/vaults*`、`/mcp*`、`/fs/dirs`、`/schedules*`、`/todos*`、`/goals*`、`/logs*`、`/briefing`、`/proactive` | 是 | 模型与记忆、知识库/MCP 热管理、个人事务与主动管家接口；状态与语义分别归 [SPEC-0003](SPEC-0003-context-memory-models-and-persistence.md)、[SPEC-0004](SPEC-0004-proactive-butler-and-external-integrations.md)，本文只覆盖客户端接入与工具边界 |
 | `GET /connection`、`POST /connection/tunnel`、`POST /connection/tunnel/config` | 是 | 连接信息、Quick 启停与固定域名配置；语义归 [SPEC-0006](SPEC-0006-tunnel-docker-and-cloud-node.md) |
 | `GET/POST /nodes*` | 是（仅请求头） | 端云节点通道；语义归 [SPEC-0006](SPEC-0006-tunnel-docker-and-cloud-node.md) |

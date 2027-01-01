@@ -95,6 +95,8 @@ export async function runServe(argv: string[]): Promise<void> {
     : new MemoryExtractor({
         llm: modelHub.forRole("fast"),
         store: memoryStore,
+        // 双层长期指令去重（提炼侧）：已被 instructions.md 覆盖的沟通规则不再重复写入 L1 persona
+        listInstructions: () => runMemory.listInstructions().map((i) => i.text),
         onExtracted: (items) =>
           line(`[memory] 后台提炼 ${items.length} 条记忆：${items.map((i) => i.item.key).join(", ")}`),
       });
@@ -198,6 +200,8 @@ export async function runServe(argv: string[]): Promise<void> {
     tasks: taskStore,
      plannerMode: config.planner,
      mode: config.router,
+     // 准入策略打通 config.json：未配置时保持 DEFAULT_INTAKE，单机开箱体验零变化
+     intake: config.intake,
      // 调度层本地工具不做阻塞式审批等待（ADR-0011）：ask 级工具直接回引导文案
      // 派给后台 Worker 走 deferred 授权，避免一次审批把全局事件队列堵到票据超时
      routerNonBlockingAsk: true,
