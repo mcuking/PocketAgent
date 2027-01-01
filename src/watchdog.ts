@@ -111,8 +111,10 @@ export class Watchdog {
       const idleMs = now - progressAt;
 
       // 硬兜底：与形态无关，久到离谱就中止
+      // 这是系统超时中止，不是用户叫停：byPerson: false，不置 stoppedByPerson，
+      // 任务按普通失败处理，之后人话仍可续接
       if (this.abortMs !== undefined && idleMs > this.abortMs) {
-        if (this.router.abortTask(task.id, `卡住 ${Math.round(idleMs / 1000)}s 无进展`)) {
+        if (this.router.abortTask(task.id, `卡住 ${Math.round(idleMs / 1000)}s 无进展`, { byPerson: false })) {
           this.onAbort?.(task);
           continue;
         }
@@ -199,7 +201,8 @@ export class Watchdog {
     if (!current || current.status !== "running") return;
 
     if (verdict.verdict === "abort") {
-      if (this.router.abortTask(task.id, verdict.reason)) {
+      // 判官中止同样是系统行为：byPerson: false，不置 stoppedByPerson
+      if (this.router.abortTask(task.id, verdict.reason, { byPerson: false })) {
         this.onAbort?.(current);
         this.onVerdict?.(current, verdict);
       }

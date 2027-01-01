@@ -228,17 +228,29 @@ export class JobManager {
    * match 是必须的语义：多个任务并行时，任何作业结束都会走到这里，
    * 不筛就会「别人的命令结束把我叫醒」，醒来发现没有自己的结果，于是
    * 提前收尾——任务标成完成、自己的命令还在后台跑、结果永远没人收。
+   *
+   * signal 是任务级中止：任务被取消时立刻唤醒返回 undefined，
+   * 而不是空等到超时或某个不相干的作业结束。
    */
   waitNext(
     timeoutMs?: number,
     match?: (job: JobInfo) => boolean,
+    signal?: AbortSignal,
   ): Promise<JobInfo | undefined> {
+    if (signal?.aborted) return Promise.resolve(undefined);
     if (this.runningCount === 0) return Promise.resolve(undefined);
     return new Promise((resolve) => {
+      const onAbort = () => {
+        // 中止也只摘掉自己，别人的等待不能受影响
+        this.waiters = this.waiters.filter((w) => w !== waiter);
+        if (timer) clearTimeout(timer);
+        resolve(undefined);
+      };
       const waiter: Waiter = {
         match,
         resolve: (job) => {
           if (timer) clearTimeout(timer);
+          signal?.removeEventListener("abort", onAbort);
           resolve(job);
         },
       };
@@ -247,10 +259,12 @@ export class JobManager {
         ? setTimeout(() => {
             // 到点只摘掉自己，别人的等待不能受影响
             this.waiters = this.waiters.filter((w) => w !== waiter);
+            signal?.removeEventListener("abort", onAbort);
             resolve(undefined);
           }, timeoutMs)
         : undefined;
       timer?.unref?.();
+      signal?.addEventListener("abort", onAbort, { once: true });
     });
   }
 

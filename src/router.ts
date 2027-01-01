@@ -338,7 +338,8 @@ export class Router {
     // 容量淘汰挤出草稿时，还在跑的关联任务一并停掉，别让它空跑
     const task = this.tasks.get(draft.taskId);
     if (task && (task.status === "running" || task.status === "queued" || task.status === "blocked")) {
-      this.abortTask(task.id, "投机草稿超出上限被淘汰");
+      // 容量淘汰是系统行为，不是用户叫停：不置 stoppedByPerson
+      this.abortTask(task.id, "投机草稿超出上限被淘汰", { byPerson: false });
     }
   });
   /** 每个任务的进展留痕：监督者靠它判断「有没有实质进展」 */
@@ -1004,32 +1005,58 @@ export class Router {
   }
 
   /**
-   * 重跑一个中断的任务：沿用原来的会话与目标，相当于“接着干”。
-   * 按 id 或序号（/tasks 列表中的顺序）都行。
+   * 重跑一个任务：沿用原来的会话与目标，相当于“接着干”。
+   * 先按 id 或序号（/tasks 列表中的顺序）在 interrupted 里找；
+   * 找不到且 target 是显式任务 id（非纯数字）时，再在本进程任务表里
+   * 找失败（含被叫停）的未隐藏任务重跑。
    */
   retry(target: string, opts: RunOptions = {}): Task | null {
     const byId = this.interrupted.find((t) => t.id === target);
     const byIndex = /^\d+$/.test(target) ? this.interrupted[Number(target) - 1] : undefined;
     const origin = byId ?? byIndex;
-    if (!origin) return null;
-    this.interrupted = this.interrupted.filter((t) => t.id !== origin.id);
-    const task = this.createTask(
-      origin.goal,
-      origin.threadId,
-      origin.modelTier ? { modelTier: origin.modelTier } : undefined,
-    );
-    this.taskOpts.set(task.id, opts);
-    // 重跑后立刻把「剩下的中断任务」写回去，避免快照还指着已经重跑的那条
-    this.persist();
-    this.pump();
-    return task;
+    if (origin) {
+      this.interrupted = this.interrupted.filter((t) => t.id !== origin.id);
+      const task = this.createTask(
+        origin.goal,
+        origin.threadId,
+        origin.modelTier ? { modelTier: origin.modelTier } : undefined,
+      );
+      this.taskOpts.set(task.id, opts);
+      // 重跑后立刻把「剩下的中断任务」写回去，避免快照还指着已经重跑的那条
+      this.persist();
+      this.pump();
+      return task;
+    }
+    // 本进程内失败的任务：按任务 id 重跑，沿用目标/会话/模型档位与来源会话
+    if (!/^\d+$/.test(target)) {
+      const failed = this.tasks.get(target);
+      if (failed && failed.status === "failed" && !failed.hidden) {
+        const task = this.createTask(failed.goal, failed.threadId, {
+          ...(failed.modelTier ? { modelTier: failed.modelTier } : {}),
+          ...(failed.originThreadId ? { originThreadId: failed.originThreadId } : {}),
+        });
+        this.taskOpts.set(task.id, opts);
+        this.pump();
+        return task;
+      }
+    }
+    return null;
   }
 
-  /** 中止一个任务：在跑的下发中止信号，排队的直接标失败（否则它会一直占着会话） */
-  abortTask(id: string, reason = "任务被中止"): boolean {
+  /**
+   * 中止一个任务：在跑的下发中止信号，排队的直接标失败（否则它会一直占着会话）。
+   *
+   * byPerson 区分「人叫停」与「系统中止」：缺省按人叫停（/cancel、cancel_task、
+   * 删除会话等显式动作不传第 3 参），置 stoppedByPerson——阶段显示「已停」、
+   * 不会被后续人话自动续接；Watchdog 硬阈值/判官 abort、草稿淘汰/超期等系统
+   * 中止传 { byPerson: false }，不置 stoppedByPerson，任务按普通失败处理、
+   * 之后人话仍可续接。
+   */
+  abortTask(id: string, reason = "任务被中止", opts: { byPerson?: boolean } = {}): boolean {
+    const byPerson = opts.byPerson ?? true;
     const task = this.tasks.get(id);
     const controller = this.aborts.get(id);
-    if (task) task.stoppedByPerson = true;
+    if (task && byPerson) task.stoppedByPerson = true;
     if (controller) {
       controller.abort(reason);
       return true;
@@ -1851,7 +1878,7 @@ export class Router {
   dropDraft(draftId: string): { ok: boolean; reason?: string } {
     const draft = this.drafts.get(draftId);
     if (!draft) return { ok: false, reason: `没有草稿 ${draftId}` };
-    if (draft.status === "running") this.abortTask(draft.taskId);
+    if (draft.status === "running") this.abortTask(draft.taskId, undefined, { byPerson: false });
     this.drafts.drop(draftId);
     return { ok: true };
   }
@@ -1863,7 +1890,8 @@ export class Router {
       // expire() 已把草稿状态改成 dropped：要不要停任务得查任务表，不能看草稿状态
       const task = this.tasks.get(draft.taskId);
       if (task && (task.status === "running" || task.status === "queued" || task.status === "blocked")) {
-        this.abortTask(task.id, "投机草稿超期丢弃");
+        // 超期清理同样是系统行为：不置 stoppedByPerson
+        this.abortTask(task.id, "投机草稿超期丢弃", { byPerson: false });
       }
     }
     return gone.length;

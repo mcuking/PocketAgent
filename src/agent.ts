@@ -428,8 +428,10 @@ export async function runAgent(
           if (settled.length === 0) {
             // 必须只等自己的作业：别的任务/会话的命令结束不该把我叫醒，
             // 否则醒来发现没有自己的结果就提前收尾，命令还在跑、结果没了
-            await jobs.waitNext(opts.jobWaitMs ?? DEFAULT_JOB_WAIT_MS, (job) =>
-              myJobs.has(job.id),
+            await jobs.waitNext(
+              opts.jobWaitMs ?? DEFAULT_JOB_WAIT_MS,
+              (job) => myJobs.has(job.id),
+              signal,
             );
           }
           if (drainSettled() > 0) continue;
@@ -472,7 +474,7 @@ export async function runAgent(
     if (jobs && hasRunningMine()) {
       const until = Date.now() + Math.min(opts.jobWaitMs ?? DEFAULT_JOB_WAIT_MS, 120_000);
       while (hasRunningMine() && Date.now() < until) {
-        await jobs.waitNext(Math.min(15_000, until - Date.now()), (job) => myJobs.has(job.id));
+        await jobs.waitNext(Math.min(15_000, until - Date.now()), (job) => myJobs.has(job.id), signal);
         drainSettled();
       }
       drainSettled();
@@ -510,7 +512,7 @@ async function executeToolCall(
 ): Promise<string> {
   const name = call.function.name;
   if (jobs && (name === "job_output" || name === "list_jobs" || name === "stop_job")) {
-    return runJobTool(name, call, jobs, emit);
+    return runJobTool(name, call, jobs, emit, signal);
   }
   const spec = deps.registry.get(name);
   if (!spec) {
@@ -568,7 +570,8 @@ async function executeToolCall(
     if (jobs && name === "run_shell") {
       return startShellJob(args, deps.toolContext, jobs, emit, ownerId);
     }
-    const output = await spec.run(args, deps.toolContext);
+    // 把任务级中止信号透传给工具：长等待工具（如联网抓取）可据此立即收尾
+    const output = await spec.run(args, { ...deps.toolContext, signal });
     const clipped =
       output.length > MAX_TOOL_OUTPUT
         ? output.slice(0, MAX_TOOL_OUTPUT) + `\n…（输出过长，已截断，共 ${output.length} 字符）`
@@ -625,6 +628,7 @@ async function runJobTool(
   call: ToolCall,
   jobs: JobManager,
   emit: (e: ToolEvent) => void,
+  signal?: AbortSignal,
 ): Promise<string> {
   let args: Record<string, unknown>;
   try {
@@ -665,7 +669,7 @@ async function runJobTool(
     if (waitMs > 0) {
       const startedAt = Date.now();
       emit({ phase: "allowed", tool: name, summary: `${summary}（等待中）` });
-      await jobs.waitNext(waitMs, (j) => j.id === jobId);
+      await jobs.waitNext(waitMs, (j) => j.id === jobId, signal);
       job = jobs.get(jobId) ?? job;
       if (job.status === "running") {
         const out = `作业 ${job.id} 仍在运行（已等 ${Math.round(

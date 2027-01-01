@@ -163,6 +163,80 @@ describe("中断恢复与中止", () => {
   });
 });
 
+describe("按任务 id 重跑本进程失败任务", () => {
+  function makeRouter(worker: WorkerHandle) {
+    return new Router({
+      llm: okLLM,
+      longTerm: new InMemoryLongTerm(),
+      working: new InMemoryWorking(),
+      workers: [worker],
+      plannerMode: "off",
+      maintenanceIntervalMs: 0,
+    });
+  }
+
+  it("运行期失败的任务可 retry(task.id) 重跑：沿用目标与会话", async () => {
+    let attempts = 0;
+    class FlakyWorker implements WorkerHandle {
+      constructor(readonly id = "w1") {}
+      async run(task: Task): Promise<string> {
+        attempts++;
+        if (attempts === 1) throw new Error("首次必败");
+        return `完成：${task.goal}`;
+      }
+    }
+    const router = makeRouter(new FlakyWorker());
+    const task = router.submit("先败后成", "default");
+    await new Promise((r) => setTimeout(r, 50));
+    expect(router.getTask(task.id)?.status).toBe("failed");
+
+    const retried = router.retry(task.id);
+    expect(retried).not.toBeNull();
+    expect(retried!.id).not.toBe(task.id);
+    expect(retried!.goal).toBe("先败后成");
+    expect(retried!.threadId).toBe("default");
+
+    await new Promise((r) => setTimeout(r, 50));
+    expect(router.getTask(retried!.id)?.status).toBe("done");
+    expect(attempts).toBe(2);
+    router.dispose();
+  });
+
+  it("被人叫停（stoppedByPerson）的任务也可 retry(task.id) 重跑", async () => {
+    const router = makeRouter(new HangingWorker());
+    const task = router.submit("会被取消", "default");
+    await new Promise((r) => setTimeout(r, 20));
+    expect(router.abortTask(task.id, "用户手动取消")).toBe(true);
+    await new Promise((r) => setTimeout(r, 30));
+    const after = router.getTask(task.id)!;
+    expect(after.status).toBe("failed");
+    expect(after.stoppedByPerson).toBe(true);
+
+    const retried = router.retry(task.id);
+    expect(retried).not.toBeNull();
+    expect(retried!.goal).toBe("会被取消");
+    expect(retried!.threadId).toBe("default");
+    await new Promise((r) => setTimeout(r, 20));
+    expect(["queued", "running"]).toContain(router.getTask(retried!.id)?.status);
+    // 新任务是全新记录，不继承旧任务的叫停标记
+    expect(router.getTask(retried!.id)?.stoppedByPerson).toBeFalsy();
+    // 收尾：取消重跑出来的挂起任务
+    router.abortTask(retried!.id, "测试收尾");
+    await new Promise((r) => setTimeout(r, 20));
+    router.dispose();
+  });
+
+  it("done 的任务按 id retry 返回 null；纯数字 target 不会误命中任务表", async () => {
+    const router = makeRouter(new DoneWorker());
+    const task = router.submit("很快完成", "default");
+    await new Promise((r) => setTimeout(r, 30));
+    expect(router.getTask(task.id)?.status).toBe("done");
+    expect(router.retry(task.id)).toBeNull();
+    expect(router.retry("1")).toBeNull();
+    router.dispose();
+  });
+});
+
 describe("收尾期的后台命令", () => {
   it("任务结束后命令还在跑：阶段是「收尾」，超期被掐掉并留下原因", async () => {
     let router: Router;

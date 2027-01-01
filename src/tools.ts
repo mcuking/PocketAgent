@@ -73,6 +73,8 @@ export interface ToolContext {
   webSearch?: WebSearchConfig;
   /** 跨 Run 记忆文件层（run_memory 工具用）：独立用户指令 / 任务进度 / 已报告清单 */
   runMemory?: RunMemoryStore;
+  /** 任务级中止信号：会长时间等待的工具（如 web_fetch / web_search）应据此尽快收尾 */
+  signal?: AbortSignal;
 }
 
 export interface ToolSpec {

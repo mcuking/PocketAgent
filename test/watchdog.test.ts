@@ -25,7 +25,12 @@ import { ApprovalBroker } from "../src/approvals.js";
 import { PermissionManager } from "../src/permissions.js";
 import { ToolRegistry } from "../src/tools.js";
 import type { ChatMessage, ChatOptions, ChatResponse, LLM, ToolCall } from "../src/llm.js";
-import type { Router } from "../src/router.js";
+import { Router } from "../src/router.js";
+import { InMemoryLongTerm, InMemoryWorking } from "../src/memory.js";
+import { deriveStage } from "../src/stage.js";
+import { createEvent } from "../src/events.js";
+import type { RunOptions, WorkerHandle } from "../src/worker.js";
+import type { WorkingMemory } from "../src/memory.js";
 import type { Task } from "../src/types.js";
 
 function task(over: Partial<Task> = {}): Task {
@@ -414,5 +419,104 @@ describe("判官取证材料", () => {
     expect(text).toContain("距上次动作：90s");
     expect(text).toContain("最近动作高度重复");
     expect(text).toContain("job_1 running");
+  });
+});
+
+/**
+ * 系统中止（Watchdog 硬阈值 / 判官 abort）不是人为叫停：
+ * 不置 stoppedByPerson，阶段按失败显示，之后人话仍可续接。
+ */
+describe("系统中止不算人为叫停（byPerson: false）", () => {
+  /** 挂住的 Worker：直到被中止才结束 */
+  class HangingWorker implements WorkerHandle {
+    constructor(readonly id = "w1") {}
+    async run(_t: Task, _l: LLM, _m: WorkingMemory, opts?: RunOptions): Promise<string> {
+      await new Promise<void>((_resolve, reject) => {
+        opts?.signal?.addEventListener("abort", () => reject(new Error("任务已被中止")));
+      });
+      return "never";
+    }
+  }
+
+  /** 只回一句话的假模型：续接事件进 RouterSession 后直接回话，不再派新任务 */
+  class TalkerLLM implements LLM {
+    async complete(): Promise<string> {
+      return "知道了";
+    }
+    async chat(): Promise<ChatResponse> {
+      return { content: "知道了", toolCalls: [] };
+    }
+  }
+
+  function realRouter() {
+    return new Router({
+      llm: new TalkerLLM(),
+      longTerm: new InMemoryLongTerm(),
+      working: new InMemoryWorking(),
+      workers: [new HangingWorker()],
+      plannerMode: "off",
+      mode: "llm",
+      onReply: () => {},
+      maintenanceIntervalMs: 0,
+    });
+  }
+
+  async function waitFailed(router: Router, id: string): Promise<Task> {
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline) {
+      const cur = router.getTask(id);
+      if (cur && cur.status !== "running" && cur.status !== "queued") return cur;
+      await tick(15);
+    }
+    throw new Error("任务没有按预期被中止");
+  }
+
+  async function expectResumableAfterSystemAbort(router: Router, task: Task) {
+    const after = await waitFailed(router, task.id);
+    expect(after.status).toBe("failed");
+    // 关键断言：系统中止不置 stoppedByPerson
+    expect(after.stoppedByPerson).toBeFalsy();
+    // 阶段视图按失败显示，而不是「已停」
+    expect(deriveStage(after).stage).toBe("failed");
+
+    // 后续人话在同一会话触发 findResumable 续接（凭据仍成立）
+    router.post(
+      createEvent("user", "那接着把它跑完", {
+        threadId: after.threadId,
+        meta: { sender: "老王" },
+        triggerId: `resume_${after.id}`,
+      }),
+    );
+    await tick(80);
+    expect(
+      router.recentIntake(3).some((d) => d.reason.includes("续接该会话已结束的任务")),
+    ).toBe(true);
+  }
+
+  it("判官 abort 的任务：stoppedByPerson 为假、阶段 failed、人话可续接", async () => {
+    const router = realRouter();
+    const judge: WatchdogJudge = async () => ({ verdict: "abort", reason: "死循环且无产物" });
+    const w = new Watchdog({ router, intervalMs: 10, stuckMs: 20, judge, reviewCooldownMs: 0 });
+    const t = router.submit("挂住的任务", "wd_judge");
+    w.start();
+    try {
+      await expectResumableAfterSystemAbort(router, t);
+    } finally {
+      w.stop();
+      router.dispose();
+    }
+  });
+
+  it("硬阈值 abortMs 中止的任务：stoppedByPerson 为假、阶段 failed、人话可续接", async () => {
+    const router = realRouter();
+    const w = new Watchdog({ router, intervalMs: 10, stuckMs: 20, abortMs: 40, onStuck: () => {} });
+    const t = router.submit("挂住的任务", "wd_abortms");
+    w.start();
+    try {
+      await expectResumableAfterSystemAbort(router, t);
+    } finally {
+      w.stop();
+      router.dispose();
+    }
   });
 });

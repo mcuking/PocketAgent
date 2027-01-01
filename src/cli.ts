@@ -388,7 +388,7 @@ async function main() {
     },
     onStuck: (task, idleMs) => {
       printLine(
-        C.yellow(`⚠ 任务 ${task.id} 已 ${Math.round(idleMs / 1000)}s 无进展，可 /cancel 中止后 /retry`),
+        C.yellow(`⚠ 任务 ${task.id} 已 ${Math.round(idleMs / 1000)}s 无进展，可 /cancel 中止后用 /retry <taskId> 重跑`),
       );
     },
     onReviewExhausted: (task, reviews) => {

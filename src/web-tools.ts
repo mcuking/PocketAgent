@@ -104,7 +104,7 @@ export function htmlToCleanText(html: string): { title?: string; content: string
 
 export async function fetchWebPage(
   rawUrl: string,
-  opts: { maxChars?: number; timeoutMs?: number; allowPrivate?: boolean } = {},
+  opts: { maxChars?: number; timeoutMs?: number; allowPrivate?: boolean; signal?: AbortSignal } = {},
 ): Promise<string> {
   let parsed: URL;
   try {
@@ -122,6 +122,8 @@ export async function fetchWebPage(
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), opts.timeoutMs ?? 15_000);
   timer.unref?.();
+  // 任务取消与自身超时任一触发都立即中断抓取
+  const signal = opts.signal ? AbortSignal.any([ctrl.signal, opts.signal]) : ctrl.signal;
 
   try {
     const res = await fetch(parsed.toString(), {
@@ -130,7 +132,7 @@ export async function fetchWebPage(
         Accept: "text/html,application/xhtml+xml,text/plain,application/json;q=0.9,*/*;q=0.5",
       },
       redirect: "follow",
-      signal: ctrl.signal,
+      signal,
     });
     if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`);
 
@@ -158,7 +160,13 @@ export async function fetchWebPage(
 
 export async function searchWeb(
   query: string,
-  opts: { limit?: number; config?: WebSearchConfig; env?: NodeJS.ProcessEnv; timeoutMs?: number } = {},
+  opts: {
+    limit?: number;
+    config?: WebSearchConfig;
+    env?: NodeJS.ProcessEnv;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+  } = {},
 ): Promise<WebSearchItem[]> {
   const clean = query.trim();
   if (!clean) throw new Error("搜索关键词不能为空");
@@ -170,22 +178,27 @@ export async function searchWeb(
     (cfg.provider === "tavily" && (cfg.apiKey || (cfg.apiKeyEnv ? env[cfg.apiKeyEnv] : undefined))) ||
     env.TAVILY_API_KEY;
   if (tavilyKey && (!cfg.provider || cfg.provider === "tavily")) {
-    return searchTavily(clean, tavilyKey, limit, opts.timeoutMs);
+    return searchTavily(clean, tavilyKey, limit, opts.timeoutMs, opts.signal);
   }
 
   const braveKey =
     (cfg.provider === "brave" && (cfg.apiKey || (cfg.apiKeyEnv ? env[cfg.apiKeyEnv] : undefined))) ||
     env.BRAVE_API_KEY;
   if (braveKey && (!cfg.provider || cfg.provider === "brave")) {
-    return searchBrave(clean, braveKey, limit, opts.timeoutMs);
+    return searchBrave(clean, braveKey, limit, opts.timeoutMs, opts.signal);
   }
 
   const searxUrl = cfg.searxngUrl || env.SEARXNG_URL;
   if (searxUrl && (!cfg.provider || cfg.provider === "searxng")) {
-    return searchSearxng(clean, searxUrl, limit, opts.timeoutMs);
+    return searchSearxng(clean, searxUrl, limit, opts.timeoutMs, opts.signal);
   }
 
-  return searchDuckDuckGoHtml(clean, limit, opts.timeoutMs);
+  return searchDuckDuckGoHtml(clean, limit, opts.timeoutMs, opts.signal);
+}
+
+/** 任务取消与搜索自身超时任一触发都立即中断请求 */
+function mergedSignal(ctrl: AbortController, signal?: AbortSignal): AbortSignal {
+  return signal ? AbortSignal.any([ctrl.signal, signal]) : ctrl.signal;
 }
 
 async function searchTavily(
@@ -193,6 +206,7 @@ async function searchTavily(
   apiKey: string,
   limit: number,
   timeoutMs = 12_000,
+  signal?: AbortSignal,
 ): Promise<WebSearchItem[]> {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
@@ -202,7 +216,7 @@ async function searchTavily(
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ api_key: apiKey, query, max_results: limit }),
-      signal: ctrl.signal,
+      signal: mergedSignal(ctrl, signal),
     });
     if (!res.ok) throw new Error(`Tavily 搜索失败：HTTP ${res.status}`);
     const data = (await res.json()) as {
@@ -226,6 +240,7 @@ async function searchBrave(
   apiKey: string,
   limit: number,
   timeoutMs = 12_000,
+  signal?: AbortSignal,
 ): Promise<WebSearchItem[]> {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
@@ -236,7 +251,7 @@ async function searchBrave(
     u.searchParams.set("count", String(limit));
     const res = await fetch(u.toString(), {
       headers: { Accept: "application/json", "X-Subscription-Token": apiKey },
-      signal: ctrl.signal,
+      signal: mergedSignal(ctrl, signal),
     });
     if (!res.ok) throw new Error(`Brave 搜索失败：HTTP ${res.status}`);
     const data = (await res.json()) as {
@@ -260,6 +275,7 @@ async function searchSearxng(
   baseUrl: string,
   limit: number,
   timeoutMs = 12_000,
+  signal?: AbortSignal,
 ): Promise<WebSearchItem[]> {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
@@ -268,7 +284,7 @@ async function searchSearxng(
     const u = new URL("/search", baseUrl);
     u.searchParams.set("q", query);
     u.searchParams.set("format", "json");
-    const res = await fetch(u.toString(), { signal: ctrl.signal });
+    const res = await fetch(u.toString(), { signal: mergedSignal(ctrl, signal) });
     if (!res.ok) throw new Error(`SearXNG 搜索失败：HTTP ${res.status}`);
     const data = (await res.json()) as {
       results?: { title?: string; url?: string; content?: string }[];
@@ -314,6 +330,7 @@ async function searchDuckDuckGoHtml(
   query: string,
   limit: number,
   timeoutMs = 12_000,
+  signal?: AbortSignal,
 ): Promise<WebSearchItem[]> {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
@@ -327,7 +344,7 @@ async function searchDuckDuckGoHtml(
         "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/537.36",
       },
       body: body.toString(),
-      signal: ctrl.signal,
+      signal: mergedSignal(ctrl, signal),
     });
     if (!res.ok) throw new Error(`搜索请求返回 HTTP ${res.status}`);
     const html = await res.text();

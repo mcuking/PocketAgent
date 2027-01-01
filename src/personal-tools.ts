@@ -333,7 +333,7 @@ export const webSearchTool: ToolSpec = {
   async run(args, ctx) {
     const query = reqStr(args, "query");
     const limit = typeof args.limit === "number" ? args.limit : 6;
-    const hits = await searchWeb(query, { limit, config: ctx.webSearch });
+    const hits = await searchWeb(query, { limit, config: ctx.webSearch, signal: ctx.signal });
     if (hits.length === 0) return `未搜索到与「${query}」相关的网页结果`;
     return hits
       .map((h, i) => `${i + 1}. ${h.title}\n   URL: ${h.url}\n   摘要: ${h.snippet}`)
@@ -353,10 +353,10 @@ export const webFetchTool: ToolSpec = {
     required: ["url"],
   },
   summarize: (a) => `阅读网页 ${String(a.url ?? "").slice(0, 80)}`,
-  async run(args) {
+  async run(args, ctx) {
     const url = reqStr(args, "url");
     const maxChars = typeof args.maxChars === "number" ? args.maxChars : 12_000;
-    return fetchWebPage(url, { maxChars });
+    return fetchWebPage(url, { maxChars, signal: ctx.signal });
   },
 };
 
