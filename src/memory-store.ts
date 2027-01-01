@@ -79,6 +79,8 @@ export interface MemorySearchOptions {
   /** 是否包含已被接替的历史旧记录，默认 false */
   includeSuperseded?: boolean;
   limit?: number;
+  /** 调用方显式传入的预取查询向量（彻底免共享状态依赖）；不传则按查询字符串查内部 prime 缓存，再降级本地哈希 */
+  queryVector?: Float32Array | null;
 }
 
 export interface MemoryContextBudget {
@@ -86,9 +88,14 @@ export interface MemoryContextBudget {
   personaMaxChars?: number;
   /** L2/L3 按相关性动态召回的最大条数，默认 8 */
   recallLimit?: number;
+  /** 调用方显式传入的预取查询向量，透传给内部 search */
+  queryVector?: Float32Array | null;
 }
 
 const EMBED_DIMS = 128;
+
+/** 远程查询向量缓存的容量上限（按查询字符串为键，超出时淘汰最早写入项） */
+const MAX_PRIMED_VECTORS = 32;
 
 /** 本地特征哈希向量的固定标识与维度（P19 前默认方案，始终作为降级兜底） */
 export const LOCAL_EMBEDDING_SPEC = "local-hash-128";
@@ -692,36 +699,45 @@ export class PersonalMemoryStore implements LongTermMemory {
    * 解析当前查询用的向量：优先尝试远端 embedding（已注入时），维度对不上或调用失败
    * 都安全降级为本地特征哈希（128 维），保证检索永不报错、永不与存储向量维度冲突。
    */
-  private resolveQueryVector(query: string): Float32Array {
+  private resolveQueryVector(query: string, explicit?: Float32Array | null): Float32Array {
     // queryEmbedder 是异步接口，但 SQLite 的 search 是同步路径；
-    // 因此这里只接受「同步可用」的预取向量——远程向量由 ensureRemoteIndex 预取并缓存。
-    const cached = this.remoteQueryVector;
-    if (cached && cached.query === query) return cached.vector;
+    // 因此这里只接受「同步可用」的预取向量——调用方显式传入优先，其次按查询字符串查 prime 缓存。
+    if (explicit !== null && explicit !== undefined) return explicit;
+    const cached = this.primedQueryVectors.get(query);
+    if (cached) return cached;
     return computeLocalEmbedding(query);
   }
 
-  /** 远程查询向量的一次性缓存（在同一次 search 调用前由调用方预取） */
-  private remoteQueryVector: { query: string; vector: Float32Array } | null = null;
+  /**
+   * 远程查询向量缓存：按查询字符串为键，容量封顶 MAX_PRIMED_VECTORS，
+   * 并发查询各自按键写入、互不覆盖——消除单槽位跨会话并发覆盖竞态。
+   */
+  private readonly primedQueryVectors = new Map<string, Float32Array>();
 
   /**
-   * 若配置了远程 embedder，预取当前查询的远程向量并暂存（供下一次 search() 使用）。
-   * 失败或返回维度与现有索引不一致时静默清空缓存，后续 search 自动用本地哈希。
+   * 若配置了远程 embedder，预取该查询的远程向量并按查询字符串缓存（供后续 search() 命中）。
+   * 成功返回向量；空查询、未配置、返回空或抛错时，只移除该查询自身的旧缓存项并返回 null，
+   * 绝不清空其他并发查询的缓存，后续 search 自动用本地特征哈希降级。
    */
-  async primeQueryVector(query: string): Promise<void> {
-    if (!this.queryEmbedder) {
-      this.remoteQueryVector = null;
-      return;
-    }
+  async primeQueryVector(query: string): Promise<Float32Array | null> {
+    const q = query.trim();
+    if (!q || !this.queryEmbedder) return null;
     try {
-      const r = await this.queryEmbedder([query]);
-      if (r && r.vectors.length === 1) {
-        this.remoteQueryVector = { query, vector: r.vectors[0] };
-      } else {
-        this.remoteQueryVector = null;
+      const r = await this.queryEmbedder([q]);
+      const vector = r?.vectors[0];
+      if (vector) {
+        if (this.primedQueryVectors.size >= MAX_PRIMED_VECTORS && !this.primedQueryVectors.has(q)) {
+          const oldest = this.primedQueryVectors.keys().next().value;
+          if (oldest !== undefined) this.primedQueryVectors.delete(oldest);
+        }
+        this.primedQueryVectors.set(q, vector);
+        return vector;
       }
     } catch {
-      this.remoteQueryVector = null;
+      // 远程失败落入下方：只移除本查询的旧缓存项
     }
+    this.primedQueryVectors.delete(q);
+    return null;
   }
 
   /**
@@ -837,7 +853,7 @@ export class PersonalMemoryStore implements LongTermMemory {
       .prepare(`SELECT * FROM memories WHERE ${clauses.join(" AND ")} LIMIT 500`)
       .all(...params) as unknown as RawRow[];
 
-    const qVec = this.resolveQueryVector(q);
+    const qVec = this.resolveQueryVector(q, opts.queryVector);
     const qLower = q.toLowerCase();
     const now = Date.now();
 
@@ -955,7 +971,9 @@ export class PersonalMemoryStore implements LongTermMemory {
     }
 
     const recalled = query.trim()
-      ? this.search({ query, scope, limit: recallLimit }).filter((m) => m.layer !== "persona")
+      ? this.search({ query, scope, limit: recallLimit, queryVector: budget.queryVector }).filter(
+          (m) => m.layer !== "persona",
+        )
       : this.list({ scope, limit: 4 }).filter((m) => m.layer !== "persona");
 
     if (recalled.length > 0) {

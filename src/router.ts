@@ -519,11 +519,9 @@ export class Router {
     } else {
       if (this.memoryStore) {
         const scope = threadId ? this.scopeFor(threadId) : undefined;
-        // P19：异步预取远程查询向量；失败时静默降级为本地特征哈希
-        if (query.trim()) {
-          await this.memoryStore.primeQueryVector(query);
-        }
-        lines.push(...this.memoryStore.buildContextNotes(query, scope));
+        // P19：预取远程查询向量并显式传递（免共享状态依赖）；失败时静默降级为本地特征哈希
+        const queryVector = query.trim() ? await this.memoryStore.primeQueryVector(query) : null;
+        lines.push(...this.memoryStore.buildContextNotes(query, scope, { queryVector }));
       }
       if (this.skills) {
         lines.push(...this.skills.buildCatalogLines());

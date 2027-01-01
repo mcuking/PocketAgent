@@ -304,14 +304,15 @@ export const memorySearchTool: ToolSpec = {
           ? (args.layer as MemoryLayer)
           : undefined;
       const limit = Math.max(1, Math.min(30, Number(args.limit ?? 8)));
-      // P19：异步预取远程查询向量（若已配置 embedding 槽位），失败自动降级本地哈希
-      await ctx.memoryStore.primeQueryVector(query);
+      // P19：预取远程查询向量并显式传递（免共享状态依赖），失败自动降级本地哈希
+      const queryVector = await ctx.memoryStore.primeQueryVector(query);
       const hits = ctx.memoryStore.search({
         query,
         layer,
         scope: ctx.scope,
         includeSuperseded: Boolean(args.includeHistory),
         limit,
+        queryVector,
       });
       if (hits.length === 0) return `未找到与「${query}」相关的个人记忆`;
       return hits

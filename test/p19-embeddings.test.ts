@@ -270,4 +270,73 @@ describe("P19 记忆库语义检索升级与一键重建索引", () => {
     // 不应抛错；内部应对存储向量现场重算（computeLocalEmbedding 兜底）以匹配查询向量维度
     expect(() => store.search({ query: "红油火锅" })).not.toThrow();
   });
+
+  it("并发预取远程查询向量互不覆盖：慢查询 A 与快查询 B 各自命中预期，失败查询只清自身缓存", async () => {
+    const store = new PersonalMemoryStore(":memory:");
+    cleanups.push(() => store.close());
+
+    store.upsert({
+      layer: "semantic",
+      key: "diet/avoid",
+      content: "术后恢复期严格控制饮食，避免重口与刺激性食物",
+    });
+    store.upsert({
+      layer: "semantic",
+      key: "diet/brew",
+      content: "早上习惯喝一杯美式咖啡",
+    });
+
+    // 可控延迟假 embedder：「辣」组慢（50ms）→ 方向 0；「咖啡」组快（10ms）→ 方向 1；
+    // 含 boom 的文本模拟远程失败（抛错）
+    const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+    const delayedEmbed = async (texts: string[]) => {
+      const vectors = await Promise.all(
+        texts.map(async (text) => {
+          const t = text.toLowerCase();
+          if (t.includes("boom")) {
+            await sleep(10);
+            throw new Error("模拟远程 embedding 失败");
+          }
+          const spicy = /火锅|辣|辛辣|刺激|重口|spicy|hotpot/.test(t);
+          await sleep(spicy ? 50 : 10);
+          const v = new Float32Array(8);
+          v[spicy ? 0 : 1] = 1;
+          return v;
+        }),
+      );
+      return { vectors, model: "delayed-embed-8" };
+    };
+
+    // 先把库存向量重建到假模型的 8 维空间，再挂为查询向量来源
+    await store.reindexEmbeddings(delayedEmbed, "fake/delayed-embed-8");
+    store.setQueryEmbedder(delayedEmbed);
+
+    // 并发预取：A 慢（50ms）、B 快（10ms）。旧单槽实现会被后完成的 A 覆盖，
+    // 新实现按查询字符串各自缓存，互不干扰
+    const queryA = "spicy hotpot";
+    const queryB = "morning coffee";
+    const [vecA, vecB] = await Promise.all([
+      store.primeQueryVector(queryA),
+      store.primeQueryVector(queryB),
+    ]);
+    expect(vecA).not.toBeNull();
+    expect(vecB).not.toBeNull();
+    expect(vecA![0]).toBeCloseTo(1, 5);
+    expect(vecB![1]).toBeCloseTo(1, 5);
+
+    // 显式传向量（免共享状态依赖）：A 只命中「辣」语义的记忆
+    const hitsA = store.search({ query: queryA, queryVector: vecA });
+    expect(hitsA.map((m) => m.key)).toEqual(["diet/avoid"]);
+    // 缓存命中路径（与既有旧单测同写法）：B 只命中「咖啡」语义的记忆
+    const hitsB = store.search({ query: queryB });
+    expect(hitsB.map((m) => m.key)).toEqual(["diet/brew"]);
+
+    // 失败查询只移除自身缓存项，绝不清空其他并发查询的缓存
+    const vecC = await store.primeQueryVector("boom 触发失败");
+    expect(vecC).toBeNull();
+    const hitsA2 = store.search({ query: queryA });
+    expect(hitsA2.map((m) => m.key)).toEqual(["diet/avoid"]);
+    const hitsB2 = store.search({ query: queryB });
+    expect(hitsB2.map((m) => m.key)).toEqual(["diet/brew"]);
+  });
 });

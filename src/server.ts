@@ -1230,10 +1230,10 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
         const category = url.searchParams.get("category")?.trim() || undefined;
         const includeSuperseded = url.searchParams.get("includeSuperseded") === "1";
         const limit = Math.max(1, Math.min(200, Number(url.searchParams.get("limit") ?? 50)));
-        // P19：异步预取远程查询向量（若已配置 embedding 槽位），失败自动降级本地哈希
-        if (q) await store.primeQueryVector(q);
+        // P19：预取远程查询向量并显式传递（免共享状态依赖），失败自动降级本地哈希
+        const queryVector = q ? await store.primeQueryVector(q) : null;
         const memories = q
-          ? store.search({ query: q, layer, category, includeSuperseded, limit })
+          ? store.search({ query: q, layer, category, includeSuperseded, limit, queryVector })
           : store.list({ layer, category, includeSuperseded, limit });
         json(res, 200, { memories });
         return;
