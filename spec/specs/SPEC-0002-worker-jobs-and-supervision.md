@@ -225,7 +225,7 @@ related: [ADR-0003, ADR-0004, ADR-0009, VER-0003]
 
 #### 5.3 Watchdog：阈值形态与模型形态
 
-`Watchdog` 有两种形态：不传 `judge` 时是纯阈值秒表；传了 `judge` 时阈值只决定“什么时候值得看一眼”，判决交给独立会话。构造默认值：`intervalMs = 5000`、`stuckMs = 60_000`、`abortMs = undefined`（未设则无硬中止）、`reviewCooldownMs = 120_000`、`maxReviews = 3`、`maxConcurrentReviews = 2`。CLI 的接线为：`intervalMs: 5000`、`stuckMs: 120_000`、`abortMs: 600_000`、`reviewCooldownMs: 120_000`、`maxReviews: 3`，`judge = createModelJudge({ llm: modelHub.forRole("fast"), registry: toolRegistry, permissions, toolContext: { ...toolContext, commandTimeoutMs: 20_000 } })`；`maxConcurrentReviews` 未显式覆盖，取默认 2。
+`Watchdog` 有两种形态：不传 `judge` 时是纯阈值秒表；传了 `judge` 时阈值只决定“什么时候值得看一眼”，判决交给独立会话。构造默认值：`intervalMs = 5000`、`stuckMs = 60_000`、`abortMs = undefined`（未设则无硬中止）、`reviewCooldownMs = 120_000`、`maxReviews = 3`、`maxConcurrentReviews = 2`。CLI 与 `serve` 两个入口均已启用 Watchdog，接线参数一致：`intervalMs: 5000`、`stuckMs: 120_000`、`abortMs: 600_000`、`reviewCooldownMs: 120_000`、`maxReviews: 3`，`judge = createModelJudge({ llm: modelHub.forRole("fast"), registry: toolRegistry, permissions, toolContext: { ...toolContext, commandTimeoutMs: 20_000 } })`；`maxConcurrentReviews` 未显式覆盖，取默认 2。`serve` 在 `modelHub.isMock`（无 API Key 离线模式）时不传 `judge`，走零成本纯阈值形态，不拿 `MockFallbackLLM` 输出当判官结论；两个入口在停机收尾时都调用 `watchdog.stop()` 清理 `setInterval` 句柄。
 
 `start()` 用 `setInterval(() => tick(), intervalMs)`（`unref()`）；`stop()` 清定时器。`tick()` 遍历 `router.listTasks()`：
 
@@ -245,15 +245,15 @@ related: [ADR-0003, ADR-0004, ADR-0009, VER-0003]
 - **判官抛错**：不中止任务；调用 `remindOnce(task, idleMs)` 退回阈值提醒，再 `onVerdict(task, { verdict: "continue", reason: "监督者不可用：<message>" })`；不额外重试本次复审。
 - **判官返回不可解析结论**：由 `createModelJudge` 直接归一为 `{ verdict: "continue", reason: "监督者未给出可解析结论，按无异常处理" }`，不中止任务。因此“判官异常按 continue 处理”包含抛错与不可解析两条路径。
 
-`apply(task, verdict)`：先重查 `router.getTask(task.id)`，任务已结束或不再是 `running` 就忽略（判决出来时对空气下手无意义）；`abort` → `router.abortTask(task.id, verdict.reason)`，成功才 `onAbort` 与 `onVerdict`；`steer` 且带 `note` → `router.guideTask(task.id, verdict.note)`，并 `onVerdict`；其余（`continue`，或没有 note 的 `steer`）→ 仅 `onVerdict`。CLI 的 `onVerdict` 对 `continue` 直接返回不打扰，对 `steer`/`abort` 打印黄色提示（含判官理由与注入指示）；`onAbort` 打印红色中止提示；`onStuck` 打印阈值提醒（含可 `/cancel` 的旧文案，见文末边界）。
+`apply(task, verdict)`：先重查 `router.getTask(task.id)`，任务已结束或不再是 `running` 就忽略（判决出来时对空气下手无意义）；`abort` → `router.abortTask(task.id, verdict.reason)`，成功才 `onAbort` 与 `onVerdict`；`steer` 且带 `note` → `router.guideTask(task.id, verdict.note)`，并 `onVerdict`；其余（`continue`，或没有 note 的 `steer`）→ 仅 `onVerdict`。CLI 的 `onVerdict` 对 `continue` 直接返回不打扰，对 `steer`/`abort` 打印黄色提示（含判官理由与注入指示）；`onAbort` 打印红色中止提示；`onStuck` 打印阈值提醒（含可 `/cancel` 的旧文案，见文末边界）。`serve` 以 `line()` 打印等价日志：`onVerdict` 同样跳过 `continue`，`onStuck` 文案指向 `POST /tasks/:id/cancel`（不含重跑暗示），`onReviewExhausted` 说明不再重复巡检，`onAbort` 指向 `GET /tasks` 查看。
 
 #### 5.4 判官 `createModelJudge` 与 `parseVerdict`
 
 `createModelJudge({ llm, registry?, permissions?, toolContext?, maxSteps? })` 返回 `WatchdogJudge`：
 
 - **只给取证类工具**：把源 `registry`（缺省为空 `ToolRegistry`）过滤为 `read_file`、`list_dir`、`run_shell`，重新装进新的 `ToolRegistry`；没有 `write_file`、`edit_file` 及任何其他写工具。`run_shell` 是取证手段，但**不是只读沙箱**：它在判官路径里同步执行（`runAgent` 不传 `jobs`），仍经 `PermissionManager` 的 `screenCommand` 危险命令筛选与审批策略；`run_shell` 本身可以产生文件系统副作用。因此“只读取证”是工具集约定与权限闸门的组合，不是内核级只读隔离。
-- `permissions` 用传入的（CLI 传真实 `PermissionManager`）；未传时构造 `new PermissionManager({}, async () => "allow")` 的宽松兜底（缺省 ask 会由该回调放行，但危险命令仍被 `screenCommand` 拒绝），只适用于测试/自担风险的嵌入调用。
-- `toolContext` 缺省 `{ workspace: process.cwd(), commandTimeoutMs: 30_000 }`；CLI 传 `commandTimeoutMs: 20_000`（同步取证要立刻拿到结果，不在后台挂着等）。`maxSteps` 缺省 4（“监督者不该比被监督者还费钱”）。`runAgent` 的 `opts` 不传 `jobs`，所以判官的 `run_shell` 是同步的，不会产生后台作业。
+- `permissions` **绝不直接使用传入实例**：判官以 `permissions.getPolicies()` 的策略浅拷贝派生无交互副本 `new PermissionManager(policies, async () => "deny")`——完整保留用户的 `deny`/`allow` 配置与 `screenCommand` 危险命令黑名单，但任何 `ask` 级取证工具立即静默拒绝，**绝不产生 `ApprovalTicket`、绝不抛 `DeferredToolCallError`、绝不打断终端用户**（CLI 的交互审批框与 `serve` 的 `approvals.defer()` 都不会被复审触发）。未传 `permissions` 时构造 `new PermissionManager({}, async () => "allow")` 的宽松兜底（缺省 ask 由该回调放行，但危险命令仍被 `screenCommand` 拒绝），只适用于测试/自担风险的嵌入调用。回归锚点：`test/watchdog.test.ts` 的“判官强制走无交互失败关闭权限”用例——绑定 `approvals.defer()` 的主权限器（`read_file: "allow"`、`run_shell: "ask"`）传入后，假判官先调 `run_shell` 被静默拒绝且 `approvals.listPending()` 保持为空，再调 `read_file` 取证并返回 steer 判决，Watchdog 正常完成注入而不抛错。
+- `toolContext` 缺省 `{ workspace: process.cwd(), commandTimeoutMs: 30_000 }`；CLI 与 `serve` 均传 `commandTimeoutMs: 20_000`（同步取证要立刻拿到结果，不在后台挂着等）。`maxSteps` 缺省 4（“监督者不该比被监督者还费钱”）。`runAgent` 的 `opts` 不传 `jobs`，所以判官的 `run_shell` 是同步的，不会产生后台作业。
 - 判官提示词 `JUDGE_PROMPT` 说明判断依据只能是事实（最近动作、产物、在跑作业），区分“在等慢构建 → continue / 重复失败或偏离 → steer 给具体纠正 / 没动作没作业产物没变 → abort”；要求只输出一行 JSON `{"verdict":"continue|steer|abort","reason":"...","note":"..."}`，`steer` 的 note 必须能直接执行（如“改用 rg 而不是 grep -r”）。`renderReviewContext(ctx, clip = 1600)` 把任务目标、会话/状态/已跑秒数、标签为“距上次动作”的秒数（数值来自 `idleMs`/`lastProgressAt`，见边界 11；含“最近动作高度重复”标记）、当前产出（截到 1600 字）、该任务在跑作业列表、最近动作留痕（`renderTrace` 默认最近 24 条）拼成“待判断的任务”上下文。
 - `parseVerdict(text)`：去掉 ```json / ``` 代码围栏，按 `/\{[\s\S]*?\}/g` 找出所有 JSON 片段，**从后往前**尝试解析；`verdict` 必须是 `continue`/`steer`/`abort` 之一，`reason` 不是字符串则用“（模型未给理由）”，`note` trim 后作为可选纠正；`steer` 缺少非空 `note` 直接跳过该片段（“steer 不给具体动作等于没纠”）。全部失败返回 `null`。回归锚点：`test/watchdog.test.ts` 的“判官输出解析”与“判官取证材料”。
 
@@ -279,11 +279,11 @@ related: [ADR-0003, ADR-0004, ADR-0009, VER-0003]
 
 ### 源码核对边界（与迁移前 docs 的差异）
 
-1. **“只读取证”不是只读隔离**：判官可用 `run_shell`，它在判官路径同步执行、能产生副作用；只是没有 `write_file`/`edit_file` 与权限闸门仍在。CLI 传真实权限管理器（`ask` 级会走审批），未传 `permissions` 的嵌入构造会用宽松允许回调；不要把判官描述成无法改文件的安全监督者。
+1. **“只读取证”不是只读隔离**：判官可用 `run_shell`，它在判官路径同步执行、能产生副作用；只是没有 `write_file`/`edit_file` 与权限闸门仍在。CLI 与 `serve` 传入的真实权限管理器只提供策略表（`getPolicies()`），判官据此派生无交互失败关闭副本：`deny`/`allow` 配置与危险命令黑名单原样生效，`ask` 级工具一律立即静默拒绝——不挂审批票据、不抛 `DeferredToolCallError`、不打扰终端用户；未传 `permissions` 的嵌入构造会用宽松允许回调。不要把判官描述成无法改文件的安全监督者。
 2. **`stoppedByPerson` 范围比文档宽**：迁移前 docs 称“只有本人叫停才置位”，当前 `abortTask()` 被 Watchdog 等系统路径共用并总置位；被 Watchdog 中止的任务阶段显示“已停”而非“失败”，且不会自动续接。
 3. **`maxReviews` 用尽后的行为**：CLI 提供 `onReviewExhausted`，故只发“判为仍在推进、不再重复巡检”；若嵌入方未提供该回调，Watchdog 仍退回 `onStuck` 阈值提醒（旧行为）。“审满后绝不触发 onStuck”只在提供 `onReviewExhausted` 时成立。
-4. **`stuckMs`/`abortMs` 默认值分层**：`Watchdog` 构造默认 `stuckMs = 60s`、`abortMs` 未设；CLI 显式设 `120s`/`600s`；`maxConcurrentReviews` 默认 2，CLI 未覆盖；`intervalMs` 默认 5s。迁移前附录把 120s/600s 写成通用常量，现按入口区分。
-5. **`onVerdict` 对 `continue` 也会触发**：CLI 选择不打印；嵌入方若把 `onVerdict` 当作“异常事件”会收到正常推进的 `continue`。`steer` 无 note 时 `apply()` 只调用 `onVerdict`，不注入（`parseVerdict` 已在解析层拒收无 note 的 steer）。
+4. **`stuckMs`/`abortMs` 默认值分层**：`Watchdog` 构造默认 `stuckMs = 60s`、`abortMs` 未设；CLI 与 `serve` 接线均显式设 `120s`/`600s`；`maxConcurrentReviews` 默认 2，两个入口均未覆盖；`intervalMs` 两个入口均显式传 5000（与默认一致）。`serve` 在 `modelHub.isMock` 时不传判官，同参数下走纯阈值形态。迁移前附录把 120s/600s 写成通用常量，现按入口区分。
+5. **`onVerdict` 对 `continue` 也会触发**：CLI 与 `serve` 均选择不打印；嵌入方若把 `onVerdict` 当作“异常事件”会收到正常推进的 `continue`。`steer` 无 note 时 `apply()` 只调用 `onVerdict`，不注入（`parseVerdict` 已在解析层拒收无 note 的 steer）。
 6. **`job_output` 的归属与分段**：Worker 的 `job_output` 按 id 读任意已知作业并可等待/分段；`runAgent` 的自动等待只等 `myJobs`；常驻会话的 `job_output` 直接裁剪到 4000 字、不等待。迁移前文档统称“`job_output` 等 30s、上限 5min”只对 Worker 的 `runJobTool` 成立。
 7. **CLI `onStuck` 文案的 `/retry` 提示与实际 `/retry` 范围不一致**：`retry()` 只从 `interrupted` 取任务；被中止的在跑任务进入 `failed` 且 `stoppedByPerson`，不在 `/retry` 列表。
 8. **`reapBackground` 触发时机**：只在 `pump()`；不是定时器；quiet 进程可能超过 30 分钟才回收；仅在 llm 形态登记 orphan。
@@ -301,14 +301,14 @@ related: [ADR-0003, ADR-0004, ADR-0009, VER-0003]
 | [`test/agent.test.ts`](../../test/agent.test.ts) | 路径沙箱与符号链接逃逸；权限三态、`always`、无审批通道拒绝、危险命令即使 allow 也拦；ReAct 写文件再读回；工具被拒原因回灌后仍收敛；同步 shell 真执行；同名命令第 3 次之后被拦；`job_output` 等到终态；后台作业不继承 60s 同步超时；纯等作业轮次不耗步数 |
 | [`test/duplex.test.ts`](../../test/duplex.test.ts) | `JobManager` 启动即返回 id、`stop` 保留输出、超时标 `timedOut`、结束事件不被别的运行串味；异步 ReAct：`run_shell` 立即 `Started`、作业结果注入后收尾；Router 一句话小事自己读文件不派 Worker；Router `run_shell` 走后台作业不阻塞；`sleep 60` 被拒且不建作业、短 sleep 照跑；30 秒预算收窄；直通事件以概要进下一轮、原文用 `read_events`；空文本/mute 不唤醒模型不建任务；订阅直投且 Router 留观测；任务收尾后仍在跑的作业结果补投回来 |
 | [`test/jobs.test.ts`](../../test/jobs.test.ts) | `waitNext` 只唤醒关心该作业的人：别人的作业结束不叫醒我；不匹配的等待者保留；超时只摘自己；没有在跑作业立即返回 |
-| [`test/watchdog.test.ts`](../../test/watchdog.test.ts) | `parseVerdict` 三种结论、代码块/解释中抠 JSON、steer 无 note 拒收、乱码/非法结论返回 null；`TaskTrace` 重复动作不推进 `lastProgressAt`、换做法算进展、`looksRepetitive`；`renderTrace` 空/含输出；`GuidanceQueue` 丢弃空白与 `GUIDANCE_HEADER`；模型化 Watchdog：`continue` 不动、`steer` 立即注入、`abort` 中止、判官抛错退回阈值提醒、复审次数封顶、复审用尽不触发 `onStuck`、硬阈值先于判官（`judgeCalls === 0`）、无判官只提醒一次且不篡改状态；`renderReviewContext` 含任务/留痕/在跑作业 |
+| [`test/watchdog.test.ts`](../../test/watchdog.test.ts) | `parseVerdict` 三种结论、代码块/解释中抠 JSON、steer 无 note 拒收、乱码/非法结论返回 null；`TaskTrace` 重复动作不推进 `lastProgressAt`、换做法算进展、`looksRepetitive`；`renderTrace` 空/含输出；`GuidanceQueue` 丢弃空白与 `GUIDANCE_HEADER`；模型化 Watchdog：`continue` 不动、`steer` 立即注入、`abort` 中止、判官抛错退回阈值提醒、复审次数封顶、复审用尽不触发 `onStuck`、硬阈值先于判官（`judgeCalls === 0`）、无判官只提醒一次且不篡改状态；判官无交互失败关闭权限：绑定 `approvals.defer()` 的主权限器传入时 `run_shell`（ask）静默拒绝、`approvals.listPending()` 为空、命令未执行、`steer` 正常注入不抛错；`renderReviewContext` 含任务/留痕/在跑作业 |
 | [`test/deferred-approval.test.ts`](../../test/deferred-approval.test.ts) | 延迟审批挂起不占 Worker（任务 `blocked`、Worker 给其它会话）；llm 模式审批事件经持久 Inbox 确定性恢复；always/deny；并行调用 `pendingCalls` 顺序与已完成调用不重复；超时/取消/重启（未决、离线过期、已 decided 未恢复、孤儿）与损坏文件；旧 `request()`/`closeAll({ keepDeferred })`；`checkResolved` 复核策略/黑名单/abort；同会话串行/跨会话并行；参数不匹配；早到审批；后台作业跨 defer；再次 defer；恢复失败 |
 | [`test/deferred-liveness.test.ts`](../../test/deferred-liveness.test.ts) | 审批事件完成排程后释放 `RouterSession`；恢复中的长任务运行期间其它会话事件仍被处理 |
 | [`test/stage.test.ts`](../../test/stage.test.ts) | `deriveStage` 优先级：叫停优先于一切、失败排在在跑前、done 且有命令在跑为“收尾”、结束可续为“待续”、隐藏子任务为“内部”；`renderStageLine` 含标签与 `waitingFor`；`BACKGROUND_GRACE_MS` 为具体数值（30 分钟）；延迟审批 `blocked` → `waiting_approval`/“待授权”/`needsPerson` 的用例见 `test/deferred-approval.test.ts` |
 | [`test/tasks.test.ts`](../../test/tasks.test.ts) | 收尾期：任务结束后命令还在跑 → 阶段“收尾”，`reapBackground(0)` 掐掉并写入原因；Watchdog 硬超时：`abortMs` 到点中止真实 Router 的挂住任务，状态 `failed`、触发 `onAbort` |
 | [`test/core.test.ts`](../../test/core.test.ts) | Router + Worker 最小闭环（与 [SPEC-0001](SPEC-0001-intake-routing-and-session-serial-execution.md) 共用）；不覆盖新的作业/监督分支 |
 
-`test/deferred-approval.test.ts` 与 `test/deferred-liveness.test.ts` 使用**假 LLM、临时目录、注入时钟/短超时与回环 HTTP** 验证延迟审批的挂起、恢复、重启与调度边界；不证明真实进程强杀/断电、真实 5 分钟等待、真实长任务或 `JobManager` 跨重启恢复，测试中“恰好执行一次”只属于所构造的假模型场景。`test/watchdog.test.ts` 的模型化用例使用**假 Router 与假 `WatchdogJudge`** 验证 Watchdog 的控制流；`parseVerdict`/`renderReviewContext` 是纯函数测试；`createModelJudge` 的真实 `runAgent` 取证链路与真实模型判决质量没有端到端回归，`test/duplex.test.ts` 中真实模型分支为可选（`LIVE` 条件跳过）。`test/agent.test.ts`、`test/duplex.test.ts` 使用真实本地子进程执行 `sleep`/`echo` 等短命令，但不覆盖真实长构建、真实模型长时间挂起、系统休眠或跨机器行为。
+`test/deferred-approval.test.ts` 与 `test/deferred-liveness.test.ts` 使用**假 LLM、临时目录、注入时钟/短超时与回环 HTTP** 验证延迟审批的挂起、恢复、重启与调度边界；不证明真实进程强杀/断电、真实 5 分钟等待、真实长任务或 `JobManager` 跨重启恢复，测试中“恰好执行一次”只属于所构造的假模型场景。`test/watchdog.test.ts` 的模型化用例使用**假 Router 与假 `WatchdogJudge`** 验证 Watchdog 的控制流；`parseVerdict`/`renderReviewContext` 是纯函数测试；无交互权限用例经**脚本化假模型**走通了 `createModelJudge` 的真实 `runAgent` 取证链路（含权限派生与工具执行），但真实模型的判决质量仍没有端到端回归，`test/duplex.test.ts` 中真实模型分支为可选（`LIVE` 条件跳过）。`test/agent.test.ts`、`test/duplex.test.ts` 使用真实本地子进程执行 `sleep`/`echo` 等短命令，但不覆盖真实长构建、真实模型长时间挂起、系统休眠或跨机器行为。
 
 **未覆盖与未验收：**
 

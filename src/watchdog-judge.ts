@@ -47,6 +47,11 @@ export type WatchdogJudge = (ctx: WatchdogReviewContext) => Promise<WatchdogVerd
 export interface ModelJudgeOptions {
   llm: LLM;
   registry?: ToolRegistry;
+  /**
+   * 基础权限器：只取其策略表派生判官专用副本，绝不直接使用原实例——
+   * 原实例的审批钩子在 CLI 会弹终端交互框、在 serve 会触发 approvals.defer()
+   * 抛 DeferredToolCallError，两者都会打断取证复审或打扰用户。
+   */
   permissions?: PermissionManager;
   toolContext?: ToolContext;
   /** 取证最多几步（默认 4）；监督者不该比被监督者还费钱 */
@@ -114,8 +119,13 @@ export function createModelJudge(opts: ModelJudgeOptions): WatchdogJudge {
     const allowed = new Set(["read_file", "list_dir", "run_shell"]);
     const source = opts.registry ?? new ToolRegistry();
     const registry = new ToolRegistry(source.list().filter((t) => allowed.has(t.name)));
-    const permissions =
-      opts.permissions ?? new PermissionManager({}, async () => "allow");
+    // 判官专用无交互权限器：完整继承用户的 deny/allow 策略表（screenCommand
+    // 危险命令黑名单照常生效），但任何 ask 级工具立即静默拒绝——绝不产生
+    // ApprovalTicket、绝不抛 DeferredToolCallError、绝不打断终端用户。
+    const permissions = opts.permissions
+      ? new PermissionManager(opts.permissions.getPolicies(), async () => "deny")
+      : // 未传权限器的嵌入调用（测试/自担风险）：保留宽松允许兜底
+        new PermissionManager({}, async () => "allow");
 
     const answer = await runAgent(
       `${JUDGE_PROMPT}\n\n===== 待判断的任务 =====\n${renderReviewContext(ctx)}`,

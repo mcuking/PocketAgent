@@ -133,6 +133,14 @@ export class PermissionManager {
     this.policies[tool] = action;
   }
 
+  /**
+   * 当前策略表的只读浅拷贝：供派生专用权限器（如 Watchdog 判官的无交互
+   * 失败关闭副本）完整继承用户的 deny/allow 配置，调用方改返回值不影响本实例。
+   */
+  getPolicies(): Record<string, PermissionAction> {
+    return { ...this.policies };
+  }
+
   /** 会话键：未传或空白 threadId 统一落入 "default" 桶 */
   private threadKey(threadId?: string): string {
     return threadId?.trim() || "default";

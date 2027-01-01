@@ -35,6 +35,8 @@ import {
   ScopedMemory,
   PermissionManager,
   ToolRegistry,
+  Watchdog,
+  createModelJudge,
   NodeBridgeHub,
   registerRemoteNodeTools,
   ensureStateDir,
@@ -220,6 +222,52 @@ export async function runServe(argv: string[]): Promise<void> {
       router.notifyApprovalResolved(ev.ticket);
     }
   });
+  // 巡检：先由模型判「是在推进 / 偏了 / 卡死」，判不出来或久到离谱再按阈值兜底。
+  // 判官走无交互失败关闭权限（见 createModelJudge）：ask 级取证工具立即静默拒绝，
+  // 绝不挂起 approvals.defer() 票据打断客户端。离线无 Key（isMock）时不配判官，
+  // 走零成本纯阈值模式，不拿 MockFallbackLLM 输出当判官结论。
+  const judge = modelHub.isMock
+    ? undefined
+    : createModelJudge({
+        llm: modelHub.forRole("fast"),
+        registry: toolRegistry,
+        permissions,
+        // 监督者用同步 shell 取证：它要立刻拿到结果，不该在后台挂着等
+        toolContext: { ...toolContext, commandTimeoutMs: 20_000 },
+      });
+  const watchdog = new Watchdog({
+    router,
+    intervalMs: 5000,
+    stuckMs: 120_000,
+    abortMs: 600_000,
+    judge,
+    reviewCooldownMs: 120_000,
+    maxReviews: 3,
+    onVerdict: (task, verdict) => {
+      if (verdict.verdict === "continue") return; // 正常推进就不打扰
+      const how = verdict.verdict === "steer" ? "已纠偏" : "已中止";
+      line(
+        `⚠ 巡检${how} ${task.id}：${verdict.reason}` +
+          (verdict.note ? `\n  注入指示：${verdict.note}` : ""),
+      );
+    },
+    onStuck: (task, idleMs) => {
+      line(
+        `⚠ 任务 ${task.id} 已 ${Math.round(idleMs / 1000)}s 无进展，` +
+          `可 POST /tasks/${task.id}/cancel 中止`,
+      );
+    },
+    onReviewExhausted: (task, reviews) => {
+      line(
+        `  任务 ${task.id} 已连续复核 ${reviews} 次，判为仍在推进；不再重复巡检，` +
+          "有结果或真卡死会再提示（GET /tasks 可看状态）",
+      );
+    },
+    onAbort: (task) => {
+      line(`✕ 任务 ${task.id} 长时间无进展，已中止；GET /tasks 可查看`);
+    },
+  });
+  watchdog.start();
   scheduler.setDefaultFire((rm) => {
     const reminderTitle = rm.rule ? `⏰ 周期提醒 (${rm.spec})` : "⏰ 定时提醒";
     // P23：统一分派器先过 AttentionGate，再触发内部提醒并等待外推；不阻塞其它定时器。
@@ -354,10 +402,13 @@ export async function runServe(argv: string[]): Promise<void> {
     // 优雅关闭：blocking 票据照旧失败关闭；deferred 票据保留 pending 与持久化，等重启后用户答复
     approvals.closeAll({ keepDeferred: true });
     butler.stop();
+    watchdog.stop();
     scheduler.stopTimers();
     await mcpHub.closeAll();
     await memoryExtractor?.flush();
   } finally {
+    // 清理巡检定时器，避免残留 setInterval 句柄阻止进程退出
+    watchdog.stop();
     // 容器收到 SIGTERM 时一并结束 cloudflared 子进程，避免孤儿隧道继续指向已停服务
     tunnel.stop();
     memoryStore.close();

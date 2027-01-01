@@ -9,10 +9,22 @@
  */
 
 import { describe, it, expect } from "vitest";
-import { parseVerdict, renderReviewContext, type WatchdogJudge } from "../src/watchdog-judge.js";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {
+  createModelJudge,
+  parseVerdict,
+  renderReviewContext,
+  type WatchdogJudge,
+} from "../src/watchdog-judge.js";
 import { Watchdog } from "../src/watchdog.js";
 import { TaskTrace, renderTrace } from "../src/trace.js";
 import { GuidanceQueue, GUIDANCE_HEADER } from "../src/guidance.js";
+import { ApprovalBroker } from "../src/approvals.js";
+import { PermissionManager } from "../src/permissions.js";
+import { ToolRegistry } from "../src/tools.js";
+import type { ChatMessage, ChatOptions, ChatResponse, LLM, ToolCall } from "../src/llm.js";
 import type { Router } from "../src/router.js";
 import type { Task } from "../src/types.js";
 
@@ -29,6 +41,30 @@ function task(over: Partial<Task> = {}): Task {
 }
 
 const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
+
+/** 按脚本应答的假模型：每轮吐一个预设的 tool_calls 或最终文本（与 test/agent.test.ts 同款） */
+class ScriptedLLM implements LLM {
+  private turns: { content?: string; toolCalls?: ToolCall[] }[];
+  calls = 0;
+
+  constructor(turns: { content?: string; toolCalls?: ToolCall[] }[]) {
+    this.turns = [...turns];
+  }
+
+  async complete(): Promise<string> {
+    return "unused";
+  }
+
+  async chat(_messages: ChatMessage[], _opts?: ChatOptions): Promise<ChatResponse> {
+    this.calls++;
+    const turn = this.turns.shift() ?? { content: "（脚本已用完）" };
+    return { content: turn.content ?? "", toolCalls: turn.toolCalls ?? [] };
+  }
+}
+
+function toolCall(name: string, args: Record<string, unknown>, id = `c_${name}`): ToolCall {
+  return { id, type: "function", function: { name, arguments: JSON.stringify(args) } };
+}
 
 describe("判官输出解析", () => {
   it("三种结论都能认", () => {
@@ -291,6 +327,64 @@ describe("Watchdog 模型化", () => {
     w.stop();
     expect(warnings).toBe(1);
     expect(t.status).toBe("running");
+  });
+
+  it("判官强制走无交互失败关闭权限：ask 工具静默拒绝、零审批票据，steer 正常注入", async () => {
+    // 隔离审计日志与票据持久化，绝不触碰真实 ~/.pocketagent
+    const prevHome = process.env.POCKETAGENT_HOME;
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "pa-judge-home-"));
+    const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pa-judge-ws-"));
+    process.env.POCKETAGENT_HOME = home;
+    try {
+      fs.writeFileSync(path.join(workspace, "note.txt"), "构建日志停在三小时前", "utf8");
+      const approvals = new ApprovalBroker();
+      // serve 形态的主权限器：ask 级工具一旦被判官直接使用就会 approvals.defer()
+      // 挂起票据并抛 DeferredToolCallError 中断复审——本用例锁住「绝不发生」
+      const permissions = new PermissionManager(
+        { read_file: "allow", run_shell: "ask" },
+        async (req, ctx) => approvals.defer(req, ctx),
+      );
+      const llm = new ScriptedLLM([
+        { toolCalls: [toolCall("run_shell", { command: "touch SHOULD_NOT_EXIST" }, "c_shell")] },
+        { toolCalls: [toolCall("read_file", { path: "note.txt" }, "c_read")] },
+        { content: '{"verdict":"steer","reason":"卡住","note":"换方案"}' },
+      ]);
+      const judge = createModelJudge({
+        llm,
+        registry: new ToolRegistry(),
+        permissions,
+        toolContext: { workspace, commandTimeoutMs: 5_000 },
+      });
+      const t = task();
+      const { router, guided, aborted } = fakeRouter(t);
+      const verdicts: string[] = [];
+      const w = new Watchdog({
+        router,
+        intervalMs: 0,
+        stuckMs: 1000,
+        judge,
+        reviewCooldownMs: 0,
+        maxReviews: 1,
+        onVerdict: (_t, v) => verdicts.push(v.verdict),
+      });
+      w.start();
+      await tick(60);
+      w.stop();
+
+      // 正常完成 steer 注入而不抛错
+      expect(guided).toEqual(["换方案"]);
+      expect(verdicts).toEqual(["steer"]);
+      expect(aborted).toHaveLength(0);
+      // 关键断言：run_shell 被静默拒绝——没有挂起任何审批票据，命令也没有真的执行
+      expect(approvals.listPending()).toEqual([]);
+      expect(fs.existsSync(path.join(workspace, "SHOULD_NOT_EXIST"))).toBe(false);
+      expect(llm.calls).toBe(3);
+    } finally {
+      if (prevHome === undefined) delete process.env.POCKETAGENT_HOME;
+      else process.env.POCKETAGENT_HOME = prevHome;
+      fs.rmSync(home, { recursive: true, force: true });
+      fs.rmSync(workspace, { recursive: true, force: true });
+    }
   });
 });
 
