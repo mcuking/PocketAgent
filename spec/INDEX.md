@@ -23,7 +23,7 @@
 | --- | --- | --- | --- | --- |
 | [ADR-0001](decisions/ADR-0001-adopt-spec-anchored-governance.md) | `superseded` | 2026-12-27 | 采用规格锚定的轻量工程治理（旧版四类记录） | 建立旧版四类记录与严格校验器；后被 ADR-0002 取代，原文保留供追溯。 |
 | [ADR-0002](decisions/ADR-0002-align-spec-governance-with-interactive-studio.md) | `accepted` | 2026-12-27 | 对齐 Interactive Studio 的五类记录与校验模型 | 采用 SPEC/ADR/IDEA/INC/VER 五类记录、_templates 与零依赖校验器，将旧 ADR/TEST 迁移并把 docs 内容并入 spec。 |
-| [ADR-0003](decisions/ADR-0003-programmatic-guardrails-for-intake-and-execution.md) | `accepted` | 2026-12-27 | 用程序护栏约束准入、幂等、串行与投机边界 | 准入强度、幂等与同会话串行由程序强制，模型只做语义判断；只读投机目前靠规则约定与草稿隔离而非工具白名单强制，且不自动猜测 replyTo。 |
+| [ADR-0003](decisions/ADR-0003-programmatic-guardrails-for-intake-and-execution.md) | `accepted` | 2026-12-27 | 用程序护栏约束准入、幂等、串行与投机边界 | 准入强度、幂等与同会话串行由程序强制，模型只做语义判断；投机只读边界其后已由只读工具白名单程序强制（见正文 2026-12-30 闭环注记），且不自动猜测 replyTo。 |
 | [ADR-0004](decisions/ADR-0004-full-duplex-jobs-with-model-watchdog-and-hard-thresholds.md) | `accepted` | 2026-12-27 | 全双工后台作业配模型判官与硬阈值兜底 | 长命令后台化并异步回注；Watchdog 只在有界取证下给出 continue/steer/abort，硬超时不交给模型。 |
 | [ADR-0005](decisions/ADR-0005-local-first-state-backends-without-distributed-locks.md) | `accepted` | 2026-12-27 | 本地优先状态后端接口，不承诺分布式锁或事务 | 以原子文件为默认、可选 HTTP 状态后端承载任务快照；不提供跨进程锁、分布式事务或历史/记忆远端迁移。 |
 | [ADR-0006](decisions/ADR-0006-cloud-node-proxies-local-capabilities-without-cloud-execution.md) | `accepted` | 2026-12-27 | 云端只代理本机能力，由本地节点出站执行 | macOS 原生工具只在本地权限与沙箱内执行，云端仅保留代理；离线立即失败不排队，不保证跨重启恰好一次。 |
@@ -42,7 +42,7 @@
 | [IDEA-0002](issues/ideas/IDEA-0002-real-environment-acceptance-p20-p21.md) | `inbox` | 2026-12-27 | P20/P21 真实云主机、隧道与家用 Mac 原生验收 | 用真实 Docker 构建、Cloudflare Named Tunnel、跨公网 Mac 节点与 osascript 验证离线/回环测试覆盖不到的部署与原生路径。 |
 | [IDEA-0003](issues/ideas/IDEA-0003-real-third-party-delivery-and-outbound-safety.md) | `inbox` | 2026-12-27 | 真实订阅源、第三方推送送达与出站安全边界验证 | 验证真实 ICS/RSS、Bark/飞书/企微/Telegram 收件端、真实 embedding 供应商与 DNS rebinding/代理环境；现有证据仅注入或回环。 |
 | [IDEA-0004](issues/ideas/IDEA-0004-android-real-device-and-p22-remaining-branches.md) | `inbox` | 2026-12-27 | Android 真机与 P22 其余分享、缓存分支验收 | 当前只有模拟器与四视口浏览器回归；真机 Gradle 构建、完整分享分支、缓存失效与真实坐标点按仍未验证。 |
-| [IDEA-0005](issues/ideas/IDEA-0005-agent-runtime-hardening-and-evolution.md) | `inbox` | 2026-12-30 | Agent 运行时隔离加固、常驻治理与上下文扩展推演 | 盘点源码走查发现的会话授权串域、调度层阻塞审批、serve 缺巡检、内存无界等缺口及按会话隔离与循环内压缩的分阶段演进方案；当前仅 inbox。 |
+| [IDEA-0005](issues/ideas/IDEA-0005-agent-runtime-hardening-and-evolution.md) | `graduated` | 2026-12-30 | Agent 运行时隔离加固、常驻治理与上下文扩展推演 | 盘点源码走查发现的会话授权串域、调度层阻塞审批、serve 缺巡检、内存无界等缺口及按会话隔离与循环内压缩的分阶段演进方案；13 张施工单已全部按单落地（P2-4 可选第 2 步标记 parked），2026-12-30 结项 graduated。 |
 
 ## Incident 与根因闭环
 

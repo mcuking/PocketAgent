@@ -4,7 +4,7 @@ type: adr
 title: 用程序护栏约束准入、幂等、串行与投机边界
 status: accepted
 date: 2026-12-27
-summary: 准入强度、幂等与同会话串行由程序强制，模型只做语义判断；只读投机目前靠规则约定与草稿隔离而非工具白名单强制，且不自动猜测 replyTo。
+summary: 准入强度、幂等与同会话串行由程序强制，模型只做语义判断；投机只读边界其后已由只读工具白名单程序强制（见正文 2026-12-30 闭环注记），且不自动猜测 replyTo。
 related: [SPEC-0001, SPEC-0002, INC-0001, VER-0003, VER-0004]
 ---
 
@@ -101,6 +101,8 @@ PocketAgent 把来自 CLI、Web、HTTP、webhook、定时器、任务回调和�
 - **`stoppedByPerson` 语义偏宽**（与 [ADR-0004](ADR-0004-full-duplex-jobs-with-model-watchdog-and-hard-thresholds.md) 的共享实现）：`abortTask()` 被 Watchdog 与系统路径共用并总置位，导致被系统中止的任务也显示“已停”且不自动续接；`/retry` 只覆盖 `interrupted`，与 CLI 某些提示文案不完全一致。见 [SPEC-0001](../specs/SPEC-0001-intake-routing-and-session-serial-execution.md) 与 [SPEC-0002](../specs/SPEC-0002-worker-jobs-and-supervision.md)。
 - **性能与规模边界**：台账 200 条、消息账本默认 500 条、草稿 20 份、观测/旁路各 200 条都是有界内存；超出后丢最旧或显式 `gap`，不是持久审计；`maxActiveThreads` 拒绝新会话，可能让用户先收敛任务；常驻会话是单点，模型慢时队列积压。
 - **证据边界**：批处理历史数字只来自 2026-12-09 假模型探针与特定机器（[VER-0004](../issues/verifications/VER-0004-batch-probe-historical-evidence.md)，历史证据，非本轮执行）；备选 B 中的多实例/分布式锁与真实模型质量均未验证。未接入/未验收的真实 IM/webhook、真实模型下的候选判断与 `instruction` 规则效果见 [VER-0003](../issues/verifications/VER-0003-historical-phase-acceptance-and-gaps.md) 与 [IDEA-0003](../issues/ideas/IDEA-0003-real-third-party-delivery-and-outbound-safety.md) 等登记项。
+
+**2026-12-30 后续闭环（[IDEA-0005](../issues/ideas/IDEA-0005-agent-runtime-hardening-and-evolution.md) 施工单落地）**：上文残余风险中多项已由程序强制关闭——投机只读工具白名单 + 审批拒绝包装 + 历史隔离 + 超期/淘汰中止（P0-3，`f6a8165`）；`post()` 准入前副作用延后与 `ingest()`/`planAndSubmit()` 的 `none`/`off`/`observe` 收口（P0-4，`392667a`；直接 `ingest()` 推断候选在 `off`/`observe` 下仍旁路，该差距保留）；准入策略配置面 `config.intake` 与 `GET/POST /intake`（P2-3，`5de7d71`）；`abortTask` 区分人为/系统中止、`/retry` 支持失败任务 ID（P1-3，`f2dc257`）。现行行为以 [SPEC-0001](../specs/SPEC-0001-intake-routing-and-session-serial-execution.md)、[SPEC-0002](../specs/SPEC-0002-worker-jobs-and-supervision.md)、[SPEC-0005](../specs/SPEC-0005-clients-sync-and-tools.md) 正文为准，本节历史风险描述保留供追溯。
 
 ## 落地状态、迁移与复审触发条件
 

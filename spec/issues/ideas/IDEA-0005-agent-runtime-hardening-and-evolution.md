@@ -2,15 +2,15 @@
 id: IDEA-0005
 type: idea
 title: Agent 运行时隔离加固、常驻治理与上下文扩展推演
-status: inbox
+status: graduated
 date: 2026-12-30
-summary: 盘点源码走查发现的会话授权串域、调度层阻塞审批、serve 缺巡检、内存无界等缺口及按会话隔离与循环内压缩的分阶段演进方案；当前仅 inbox。
+summary: 盘点源码走查发现的会话授权串域、调度层阻塞审批、serve 缺巡检、内存无界等缺口及按会话隔离与循环内压缩的分阶段演进方案；13 张施工单已全部按单落地（P2-4 可选第 2 步标记 parked），2026-12-30 结项 graduated。
 related: [SPEC-0001, SPEC-0002, SPEC-0003, SPEC-0005, ADR-0003, ADR-0004, ADR-0009, ADR-0010]
 ---
 
 # IDEA-0005：Agent 运行时隔离加固、常驻治理与上下文扩展推演
 
-> 本记录是针对当前 Agent 核心架构源码走查后的**未开发缺口盘点与原子级施工蓝图**，不是已生效的行为契约（`SPEC`）、已批准架构决定（`ADR`）或排期承诺。当前 `status: inbox`：截至 2026-12-30 仅完成源码静态核对，**尚未修改任何产品源码**；已上线/已生效的行为契约仍以 [SPEC-0001](../../specs/SPEC-0001-intake-routing-and-session-serial-execution.md)～[SPEC-0005](../../specs/SPEC-0005-clients-sync-and-tools.md) 为准，避免未开发项混入现行规格。
+> 本记录是针对 Agent 核心架构源码走查后的**缺口盘点与原子级施工蓝图**。2026-12-30 当天 13 张施工单已全部按单落地并独立提交（进度见文末「当前状态与限制」），已实现行为已原地并入 [SPEC-0001](../../specs/SPEC-0001-intake-routing-and-session-serial-execution.md)～[SPEC-0005](../../specs/SPEC-0005-clients-sync-and-tools.md) 及 [ADR-0011](../../decisions/ADR-0011-per-thread-router-trunks-and-nonblocking-router-tools.md)、[ADR-0012](../../decisions/ADR-0012-intra-run-tool-output-compaction.md)，本记录状态随之结项为 `graduated`。下方施工单正文保留作施工档案，不再代表待办。
 
 ## 触发背景与已观察事实
 
@@ -456,6 +456,24 @@ related: [SPEC-0001, SPEC-0002, SPEC-0003, SPEC-0005, ADR-0003, ADR-0004, ADR-00
 
 ## 当前状态与限制
 
-- **当前状态**：`inbox`（2026-12-30 初次建档并细化为 13 张独立原子施工单 `P0-1`～`P2-4`）。
-- **已完成施工单进度**：暂无（0 / 13，全部待开发）。
-- **限制**：本轮未修改任何业务源码，未运行新的产品回归测试；各施工单中的函数签名、测试文件与行号特征基于 2026-12-30 的 `main` 分支源码核对，执行每张施工单前仍须按 [AGENTS.md](../../../AGENTS.md)「先读再改」原则先读取目标文件的最新内容。
+- **当前状态**：`graduated`（2026-12-30 建档当天完成全部施工并结项）。
+- **已完成施工单进度**：13 / 13。每张施工单均独立通过 `pnpm typecheck && pnpm test`（及施工单要求的 `build:core` / `batch-probe` / `spec:check`）门禁后单独提交并推送 `origin/main`：
+
+  | 施工单 | 提交 | 说明 |
+  | --- | --- | --- |
+  | P0-1 | `f4b7939` | `sessionAllow` 按 `threadId` 隔离，重命名迁移、删会话回收 |
+  | P0-2 | `500f6f7` | `RouterSession` 本地工具白名单补入 `load_skill` |
+  | P0-3 | `f6a8165` | 投机任务只读白名单 + 审批拒绝包装、超期/淘汰中止、历史隔离与采用回补 |
+  | P0-4 | `392667a` | `post()` 副作用延后至准入后、`ingest`/`planAndSubmit` 收口 `none`/`off`/`observe`、DISPATCH-01 拦截清空流式草稿 |
+  | P0-5 | `4c7c024` | `primeQueryVector` 单槽竞态改为容量封顶键值缓存 + 显式向量透传 |
+  | P1-1 | `731b4a3` | 判官无交互失败关闭权限副本；`serve` 接入 `Watchdog` 并在停机时清理 |
+  | P1-2 | `ac2df12` | 任务/轨迹/作业有界淘汰、POSIX 进程组清理、维护定时器与 `Router.dispose()` |
+  | P1-3 | `f2dc257` | `waitNext`/工具层 `AbortSignal` 传播、`byPerson` 区分、`retry` 支持失败任务 ID |
+  | P1-4 | `93634ec` | Worker 注入来源会话近期对话背景、`GET /sync` 运行中任务 `recentSteps` |
+  | P2-1 | `8d73ec4` | 按会话 `router__<threadId>` 主干隔离（含旧文件迁移与侧栏过滤）、`serve` 非阻塞本地工具护栏；前置 [ADR-0011](../../decisions/ADR-0011-per-thread-router-trunks-and-nonblocking-router-tools.md) |
+  | P2-2 | `f0ab302` | `runAgent` 循环内早期超长工具输出原地折叠（48k/保 2 轮/降至 80%）；前置 [ADR-0012](../../decisions/ADR-0012-intra-run-tool-output-compaction.md) |
+  | P2-3 | `5de7d71` | 双层长期指令去重、`config.intake` 与 `GET/POST /intake` 配置面 |
+  | P2-4 | `0380f93` | `HttpMcpConnection` 会话失效自动重握手（仅重试一次）；可选第 2 步「超阈值按需激活」**parked** |
+
+- **parked 项与依据**：P2-4 第 2 步（MCP 工具 >24 时按需激活）经源码核实暂不实施——`runAgent`/`runBatch` 在运行开始处一次性快照工具 Schema，中途注册不会进入当轮；`McpHub.connectAll()` 调用时序早于 `ToolRegistry`/`PermissionManager` 构造，元工具闭包无法同时持有两者；热插拔路径与权限覆盖合并顺序需重新设计；动态激活还会引入延迟审批检查点恢复一致性风险。如需推进应先就工具快照/注册时序新建 ADR 再实施。
+- **结项证据**：结项时 `pnpm test` 547 passed / 2 skipped（基线 498 起逐单累加），`pnpm spec:check` 30 records 通过；各单偏差点与测试名见对应提交说明。已实现行为的现行契约以 SPEC-0001～SPEC-0005 正文为准，本记录仅作施工档案保留。
