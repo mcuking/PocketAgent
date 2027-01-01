@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <!-- Windows 桌面可执行程序（WinForms 薄壳，不产出控制台窗口） -->
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+
+    <AssemblyName>PocketAgent.Windows</AssemblyName>
+    <RootNamespace>PocketAgent.Windows</RootNamespace>
+    <Version>0.9.0</Version>
+
+    <!-- 单文件发布时把 WebView2Loader.dll 等原生库嵌入 exe（运行时自解压） -->
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+
+    <!-- 高 DPI 模式在 Program.cs 里用 Application.SetHighDpiMode 显式设置，
+         故不额外提供 ApplicationManifest（可选件，暂缺）。 -->
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- WebView2 WinForms 控件。版本为编写时（2027-01）最新稳定版，可按需升级。 -->
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4443.33" />
+  </ItemGroup>
+
+</Project>
