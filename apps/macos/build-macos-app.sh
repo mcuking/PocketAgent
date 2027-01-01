@@ -3,7 +3,7 @@ set -euo pipefail
 
 # PocketAgent macOS 原生桌面端打包与本地安装脚本
 # 用法：
-#   bash apps/macos/build-macos-app.sh             # 编译产出通用分发包 dist/PocketAgent-v0.5.1-macos-arm64.zip（不含本机个人路径）
+#   bash apps/macos/build-macos-app.sh             # 编译产出分发包 dist/PocketAgent-vX.Y.Z-macos-<arm64|x64>.zip（架构随构建机器，不含本机个人路径）
 #   bash apps/macos/build-macos-app.sh --install   # 编译并直接安装到 /Applications/PocketAgent.app
 
 ROOT_DIR="$(node -e 'console.log(require("path").resolve(process.argv[1], "../../.."))' "${BASH_SOURCE[0]}")"
@@ -155,7 +155,16 @@ if [[ "${1:-}" == "--install" ]]; then
   "${LSREGISTER}" -f "${TARGET_DIR}/${APP_NAME}.app" 2>/dev/null || true
   echo "✓ 已唯一安装至：${TARGET_DIR}/${APP_NAME}.app"
 else
-  OUT_ZIP="${ROOT_DIR}/dist/${APP_NAME}-v0.9.0-macos-arm64.zip"
+  # zip 文件名按构建机器真实架构标注（swiftc 默认产出宿主架构 Mach-O），避免 Intel 构建被误标为 arm64
+  HOST_ARCH="$(uname -m)"
+  case "${HOST_ARCH}" in
+    arm64)  ARCH_LABEL="arm64" ;;
+    x86_64) ARCH_LABEL="x64" ;;
+    *)      ARCH_LABEL="${HOST_ARCH}" ;;
+  esac
+  BIN_ARCH="$(lipo -info "${MACOS_DIR}/${APP_NAME}" 2>/dev/null | awk -F': ' '{print $NF}')"
+  echo "▸ 构建机器架构：${HOST_ARCH}，外壳 Mach-O 架构：${BIN_ARCH:-未知}"
+  OUT_ZIP="${ROOT_DIR}/dist/${APP_NAME}-v0.9.0-macos-${ARCH_LABEL}.zip"
   rm -f "${ROOT_DIR}/dist/${APP_NAME}-"*macos*.zip
   ditto -c -k --sequesterRsrc --keepParent "${OUT_APP}" "${OUT_ZIP}"
   echo "✓ 已生成桌面应用安装包：${OUT_ZIP}"
