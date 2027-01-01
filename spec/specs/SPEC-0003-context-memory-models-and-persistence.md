@@ -42,6 +42,7 @@ related: [ADR-0005, ADR-0008, ADR-0009, ADR-0010, IDEA-0001, IDEA-0003, VER-0003
 - **成功结果**：返回 `[摘要头, ...keep]`；摘要头是 `role: "user"`、内容为固定前缀换行加模型摘要。`compacted: true`、`summarized: true`、`dropped` 为被移出的原始条数。因固定前缀被识别，下次压缩会把旧摘要与新段落合并重写，**摘要恒为一条**，不会层层累积。
 - **失败退化**：模型抛错或返回空摘要时返回 `keep`（`compacted: true`、`summarized: false`），`dropped` 计入 `older` 与被丢弃的旧摘要；这是保守截断，任务继续而不因压缩失败挂掉。此降级路径**不会**保留旧摘要内容，只是少丢最近若干条。
 - **Router 接线**：`src/router.ts` 的 `compactThread(threadId, persist)` 用 `fastLLM()` 调用压缩；仅当确实 `compacted` 时更新内存历史、在非 hidden 任务上调用 `sessions.save()` 回写磁盘，并通过 `onCompact(threadId, { dropped, summarized })` 通知调用方（CLI 打印灰字提示）。`runTask` 在任务开始前调用 `compactThread(task.threadId, !task.hidden)`；传入 `contextBudget: false` 可关闭压缩。任务完成时写入完整历史、不按条数截断，体积控制留给下一次压缩。隐藏子任务会话不落盘，避免污染 `/sessions` 列表。
+- **作用边界**：`compactHistory()` 管的是**跨任务**的会话历史（任务开始之前）；单次 Run 的 ReAct 循环内工具输出累积由 `src/agent.ts` 的循环内折叠负责（`compactIntraRunToolOutputs`，默认 48,000 字符预算、保留最近 2 个活跃助手轮、降到 80% 即停，只原地缩短旧 `role: "tool"` 消息的 `content`、绝不删除消息或破坏 `tool_call_id` 配对，见 [SPEC-0002](SPEC-0002-worker-jobs-and-supervision.md) 第 1.2 节与 [ADR-0012](../decisions/ADR-0012-intra-run-tool-output-compaction.md)）。两者阈值与触发时机独立，互不调借用对方实现，共用 `estimateChars()` 的字符级粗估。
 
 ### 2. 个人记忆：作用域分层与 SQLite 三层库
 

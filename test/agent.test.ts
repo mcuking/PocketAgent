@@ -2,7 +2,8 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { runAgent } from "../src/agent.js";
+import { compactIntraRunToolOutputs, runAgent } from "../src/agent.js";
+import { estimateChars } from "../src/context.js";
 import { JobManager } from "../src/jobs.js";
 import { ToolRegistry } from "../src/tools.js";
 import { PermissionManager } from "../src/permissions.js";
@@ -284,5 +285,173 @@ describe("ReAct 工具循环", () => {
     );
     expect(exhausted).toBe(false);
     jobs.dispose();
+  });
+
+  it("连续 8 轮 7,500 字工具输出：早期 tool 消息折叠在预算内且 tool_call_id 配对完整", async () => {
+    // 头尾带标记的 7,500 字大输出（低于单次 MAX_TOOL_OUTPUT=8000 截断）
+    const bigOutput = (i: number): string => {
+      const head = `H${i}:`;
+      const tail = `:T${i}`;
+      return head + "m".repeat(7500 - head.length - tail.length) + tail;
+    };
+    const registry = new ToolRegistry();
+    registry.register({
+      name: "big_output",
+      description: "返回 7,500 字大输出",
+      parameters: { type: "object", properties: { index: { type: "number" } } },
+      summarize: () => "产生大输出",
+      run: async (args) => bigOutput(Number(args.index ?? 0)),
+    });
+
+    const turns: { content?: string; toolCalls?: ToolCall[] }[] = Array.from(
+      { length: 8 },
+      (_, i) => ({ toolCalls: [call("big_output", { index: i + 1 }, `c_big_${i + 1}`)] }),
+    );
+    turns.push({ content: "八轮大输出全部处理完。" });
+    const llm = new ScriptedLLM(turns);
+    // 记录每一轮送进模型的消息（浅拷贝数组，消息对象与运行内共享，反映折叠后的最终状态）
+    const seen: ChatMessage[][] = [];
+    const originalChat = llm.chat.bind(llm);
+    llm.chat = async (messages, opts) => {
+      seen.push([...messages]);
+      return originalChat(messages, opts);
+    };
+
+    const answer = await runAgent(
+      "连续产生 8 轮大输出",
+      {
+        llm,
+        registry,
+        permissions: new PermissionManager({ big_output: "allow" }),
+        toolContext: { workspace: root, commandTimeoutMs: 10_000 },
+        maxSteps: 12,
+      },
+      {},
+    );
+
+    expect(answer).toBe("八轮大输出全部处理完。");
+    const final = seen[seen.length - 1];
+
+    // 生死线：一条消息都没删——8 条 tool 消息与 8 条带 tool_calls 的 assistant 一一配对
+    const toolMsgs = final.filter((m) => m.role === "tool");
+    expect(toolMsgs).toHaveLength(8);
+    let pairs = 0;
+    for (let i = 0; i < final.length; i++) {
+      const m = final[i];
+      if (m.role === "assistant" && m.tool_calls?.length) {
+        const follower = final[i + 1];
+        expect(follower?.role).toBe("tool");
+        expect(follower?.tool_call_id).toBe(m.tool_calls[0].id);
+        pairs++;
+      }
+    }
+    expect(pairs).toBe(8);
+
+    // 早期轮已被折叠：带标记、注明原长、保留头 400 字与尾 300 字
+    const compacted = toolMsgs.filter(
+      (m) => typeof m.content === "string" && m.content.startsWith("【早期工具输出已折叠"),
+    );
+    expect(compacted.length).toBeGreaterThanOrEqual(1);
+    for (const m of compacted) {
+      expect(m.content).toContain("原长 7500 字符");
+      expect((m.content ?? "").length).toBeLessThan(1200);
+    }
+    expect(compacted[0].content).toContain("H1:");
+    expect(compacted[0].content).toContain(":T1");
+    // 最近 2 轮（第 7、8 轮）属于活跃保护区，完全未动
+    for (const m of toolMsgs.slice(-2)) {
+      expect(m.content).toHaveLength(7500);
+    }
+    // 折叠后总字符回到 48,000 预算内
+    expect(estimateChars(final)).toBeLessThanOrEqual(48_000);
+  });
+});
+
+describe("循环内工具输出折叠（compactIntraRunToolOutputs）", () => {
+  const bigMsg = (id: string, size: number): ChatMessage[] => [
+    { role: "assistant", content: null, tool_calls: [call("big_output", {}, id)] },
+    { role: "tool", tool_call_id: id, content: "x".repeat(size) },
+  ];
+
+  it("未超预算时不动手，返回 0", () => {
+    const messages: ChatMessage[] = [
+      { role: "system", content: "sys" },
+      ...bigMsg("c1", 5000),
+      ...bigMsg("c2", 5000),
+      ...bigMsg("c3", 5000),
+    ];
+    expect(compactIntraRunToolOutputs(messages, 48_000, 2)).toBe(0);
+    expect(messages[2].content).toBe("x".repeat(5000));
+  });
+
+  it("超预算时折叠保护区之前的超长 tool 消息，最近 2 轮不动，幂等不重复折叠", () => {
+    const messages: ChatMessage[] = [
+      { role: "system", content: "sys" },
+      ...bigMsg("c1", 9000),
+      ...bigMsg("c2", 9000),
+      ...bigMsg("c3", 9000),
+      ...bigMsg("c4", 9000),
+      ...bigMsg("c5", 9000),
+    ];
+    const n = compactIntraRunToolOutputs(messages, 20_000, 2);
+    expect(n).toBeGreaterThanOrEqual(1);
+    // 最近 2 轮（c4、c5）是活跃保护区，原样保留
+    expect(messages[8].content).toBe("x".repeat(9000));
+    expect(messages[10].content).toBe("x".repeat(9000));
+    // 被折叠的消息带标记且缩短到头尾片段
+    const compactedContents = messages
+      .filter((m) => m.role === "tool")
+      .map((m) => String(m.content));
+    const folded = compactedContents.filter((c) => c.startsWith("【早期工具输出已折叠"));
+    expect(folded.length).toBe(n);
+    for (const c of folded) {
+      expect(c).toContain("原长 9000 字符");
+      expect(c.length).toBeLessThan(1200);
+    }
+    // 消息条数与配对保持不变
+    expect(messages).toHaveLength(11);
+    for (let i = 0; i < messages.length; i++) {
+      const m = messages[i];
+      if (m.role === "assistant" && m.tool_calls?.length) {
+        expect(messages[i + 1].role).toBe("tool");
+        expect(messages[i + 1].tool_call_id).toBe(m.tool_calls[0].id);
+      }
+    }
+    // 幂等：第二次调用不再折叠同一条（startsWith 守卫）
+    const again = compactIntraRunToolOutputs(messages, 20_000, 2);
+    expect(again).toBe(0);
+    expect(
+      messages
+        .filter((m) => m.role === "tool")
+        .map((m) => String(m.content))
+        .filter((c) => c.startsWith("【早期工具输出已折叠")).length,
+    ).toBe(folded.length);
+  });
+
+  it("降到 80% 水位线即停，不把上下文压得更狠", () => {
+    // 6 轮 9,000 字（估算约 54,500），预算 48,000 → 目标 38,400
+    // 每折一条省约 8,300：折完 c1 约 46,200、折完 c2 约 38,000 ≤ 38,400 即停，
+    // 可折叠的 c3/c4 不再继续动（达标即停），c5/c6 属保护区完全不动
+    const messages: ChatMessage[] = [
+      { role: "system", content: "sys" },
+      ...bigMsg("c1", 9000),
+      ...bigMsg("c2", 9000),
+      ...bigMsg("c3", 9000),
+      ...bigMsg("c4", 9000),
+      ...bigMsg("c5", 9000),
+      ...bigMsg("c6", 9000),
+    ];
+    const n = compactIntraRunToolOutputs(messages);
+    expect(n).toBe(2);
+    const toolContents = messages.filter((m) => m.role === "tool").map((m) => String(m.content));
+    expect(toolContents[0]).toContain("【早期工具输出已折叠");
+    expect(toolContents[1]).toContain("【早期工具输出已折叠");
+    // 达标即停：c3/c4 虽可折叠但被保留原文
+    expect(toolContents[2]).toBe("x".repeat(9000));
+    expect(toolContents[3]).toBe("x".repeat(9000));
+    // 保护区：c5/c6 原文
+    expect(toolContents[4]).toBe("x".repeat(9000));
+    expect(toolContents[5]).toBe("x".repeat(9000));
+    expect(estimateChars(messages)).toBeLessThanOrEqual(48_000 * 0.8);
   });
 });

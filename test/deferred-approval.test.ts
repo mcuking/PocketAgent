@@ -1861,3 +1861,152 @@ describe("延迟审批：竞态与恢复边界", () => {
     await waitFor(() => !router.isBusy(), "router idle");
   });
 });
+
+// ---------------------------------------------------------------------------
+// 10. 循环内折叠与延迟审批共存（ADR-0012）：折叠发生后挂起并恢复，配对完好
+// ---------------------------------------------------------------------------
+
+describe("延迟审批：循环内折叠后挂起并恢复", () => {
+  it("连续大输出触发折叠后 ask 挂起：检查点上下文与 tool_call_id 完好，恢复后写入恰好一次", async () => {
+    const workspace = tempDir("pa-def-compact-ws-");
+    const store = new DeferredCheckpointStore();
+    const approvals = trackBroker(new ApprovalBroker({ timeoutMs: 10_000 }));
+
+    const bigOutput = (i: number): string => {
+      const head = `H${i}:`;
+      const tail = `:T${i}`;
+      return head + "m".repeat(7500 - head.length - tail.length) + tail;
+    };
+    const registry = new ToolRegistry();
+    registry.register({
+      name: "big_output",
+      description: "返回 7,500 字大输出",
+      parameters: { type: "object", properties: { index: { type: "number" } } },
+      summarize: () => "产生大输出",
+      run: async (args) => bigOutput(Number(args.index ?? 0)),
+    });
+
+    // 前 7 轮大输出（累积超过 48,000 字符触发循环内折叠），第 8 轮写文件（ask → defer）
+    const workerLlm = new FnLLM((messages) => {
+      const tools = toolMessages(messages);
+      if (tools.length < 7) {
+        const i = tools.length + 1;
+        return { content: "", toolCalls: [call("big_output", { index: i }, `c_big_${i}`)] };
+      }
+      if (tools.length === 7) {
+        return {
+          content: "",
+          toolCalls: [
+            call("write_file", { path: "after-compact.txt", content: "compact-ok" }, "c_write"),
+          ],
+        };
+      }
+      return { content: "大输出后写文件完成。", toolCalls: [] };
+    });
+
+    const permissions = makePermissions(approvals, {
+      big_output: "allow",
+      write_file: "ask",
+      read_file: "allow",
+      run_shell: "ask",
+    });
+    const router = new Router({
+      llm: workerLlm,
+      longTerm: new InMemoryLongTerm(),
+      working: new InMemoryWorking(),
+      workers: [new ReActWorker("w1")],
+      mode: "program",
+      contextBudget: false,
+      deferredApprovals: store,
+      onCancelDeferred: (id) => {
+        approvals.cancelDeferred(id);
+      },
+      agentDefaults: {
+        registry,
+        permissions,
+        toolContext: { workspace, commandTimeoutMs: 5000 },
+        maxSteps: 12,
+      },
+    });
+    cleanups.push(wireApprovals(router, approvals));
+
+    const task = router.submit("连续大输出后写文件", "thread-compact");
+    await waitFor(() => approvals.listPending().length === 1, "ticket pending");
+    await waitFor(() => task.status === "blocked", "blocked");
+    const ticket = approvals.listPending()[0];
+
+    // 检查点：折叠已在挂起前发生，但消息条数与 tool_call_id 配对完好
+    const record = store.get(ticket.id)!;
+    const cpTools = toolMessages(record.resume.messages);
+    expect(cpTools.map((m) => m.tool_call_id)).toEqual([
+      "c_big_1",
+      "c_big_2",
+      "c_big_3",
+      "c_big_4",
+      "c_big_5",
+      "c_big_6",
+      "c_big_7",
+    ]);
+    const cpFolded = cpTools.filter(
+      (m) => typeof m.content === "string" && m.content.startsWith("【早期工具输出已折叠"),
+    );
+    expect(cpFolded.length).toBeGreaterThanOrEqual(1);
+    // 最早的 c_big_1 必然已被折叠，且注明原长
+    expect(cpTools[0].content).toContain("【早期工具输出已折叠");
+    expect(cpTools[0].content).toContain("原长 7500 字符");
+    // 最近 2 轮（c_big_6、c_big_7）属活跃保护区，未折叠
+    expect(cpTools[5].content).toHaveLength(7500);
+    expect(cpTools[6].content).toHaveLength(7500);
+    // 配对：7 个完整回合各自 assistant.tool_calls 后面紧跟同 id 的 tool 消息；
+    // 被挂起的 write_file 那一轮 assistant 还没有 tool 结果（恢复时才补）
+    let cpPairs = 0;
+    for (let i = 0; i < record.resume.messages.length; i++) {
+      const m = record.resume.messages[i];
+      if (m.role === "assistant" && m.tool_calls?.length) {
+        const follower = record.resume.messages[i + 1];
+        if (follower?.role === "tool") {
+          expect(follower.tool_call_id).toBe(m.tool_calls[0].id);
+          cpPairs++;
+        }
+      }
+    }
+    expect(cpPairs).toBe(7);
+    const lastMsg = record.resume.messages[record.resume.messages.length - 1];
+    expect(lastMsg.role).toBe("assistant");
+    expect(lastMsg.tool_calls?.map((c) => c.id)).toEqual(["c_write"]);
+
+    // 放行恢复：写入恰好一次，收尾正常，检查点清理
+    expect(approvals.decide(ticket.id, "allow")?.status).toBe("resolved");
+    await waitFor(() => task.status === "done", "task done", 4000);
+    expect(task.result).toBe("大输出后写文件完成。");
+    expect(fs.readFileSync(path.join(workspace, "after-compact.txt"), "utf8")).toBe("compact-ok");
+    expect(store.size).toBe(0);
+
+    // 恢复后的模型上下文：7 条大输出结果 + write_file 结果，配对依然完好
+    expect(workerLlm.calls.length).toBe(9);
+    const resumed = workerLlm.calls[8];
+    const resumedTools = toolMessages(resumed);
+    expect(resumedTools.map((m) => m.tool_call_id)).toEqual([
+      "c_big_1",
+      "c_big_2",
+      "c_big_3",
+      "c_big_4",
+      "c_big_5",
+      "c_big_6",
+      "c_big_7",
+      "c_write",
+    ]);
+    let resumedPairs = 0;
+    for (let i = 0; i < resumed.length; i++) {
+      const m = resumed[i];
+      if (m.role === "assistant" && m.tool_calls?.length) {
+        const follower = resumed[i + 1];
+        expect(follower?.role).toBe("tool");
+        expect(follower?.tool_call_id).toBe(m.tool_calls[0].id);
+        resumedPairs++;
+      }
+    }
+    expect(resumedPairs).toBe(8);
+    await waitFor(() => !router.isBusy(), "router idle");
+  });
+});

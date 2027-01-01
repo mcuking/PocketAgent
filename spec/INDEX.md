@@ -2,7 +2,7 @@
 
 > 本文件由 `node scripts/spec.mjs --write` 确定性生成，请勿手动编辑。运行 `pnpm spec:check` 校验记录、链接与本索引。
 
-共 29 条有效记录；`spec/_templates/` 下的空白模板不是记录，不参与编号、引用或本索引。日期为记录日期，不代表历史决定或测试发生日期。权威说明与生命周期见 [工程上下文指南](README.md)。
+共 30 条有效记录；`spec/_templates/` 下的空白模板不是记录，不参与编号、引用或本索引。日期为记录日期，不代表历史决定或测试发生日期。权威说明与生命周期见 [工程上下文指南](README.md)。
 
 ## 行为规格
 
@@ -32,6 +32,7 @@
 | [ADR-0009](decisions/ADR-0009-deferred-tool-calls-with-durable-checkpoints.md) | `accepted` | 2026-12-29 | 用持久检查点与审批事件实现延迟工具调用 | 让 Worker 的 ask 级工具挂起为持久 deferred 票据并保存 ReAct 检查点，结束本轮 Run 释放 Worker；审批结果经 ApprovalBroker 事件回到持久 Inbox，由 Router 确定性恢复同一任务/会话。恢复为至少一次，不承诺恰好一次、跨重启保留 JobManager 或跨进程锁。 |
 | [ADR-0010](decisions/ADR-0010-run-memory-markdown-file-layer.md) | `accepted` | 2026-12-29 | 用状态目录内的 Markdown 文件层承载跨 Run 记忆 | 在状态目录 run-memory/ 下以 instructions.md、reported.md、progress/<thread>.md 与 index.md 承载跨 Run 指令、任务进度与已报告清单，每轮注入并自动记录；采用同步原子写、有界裁剪与轻量脱敏，不引入跨进程锁、数据库或语义检索，脱敏只是启发式。 |
 | [ADR-0011](decisions/ADR-0011-per-thread-router-trunks-and-nonblocking-router-tools.md) | `accepted` | 2026-12-30 | RouterSession 按会话拆分调度主干并在 serve 下改用非阻塞本地工具护栏 | 把常驻调度会话的单一 router 主干文件按会话拆分为 router__<threadId>，default 会话一次性兼容迁移旧 router 文件，删除/重命名会话同步清理；serve 下调度层本地工具改为 nonBlockingAsk 无副作用预判，ask 级工具直接回引导文案派给 Worker，不再走 5 分钟阻塞审批，也绝不产生孤儿 deferred 票据。代价是磁盘会话文件增多、旧单主干文件不再更新。 |
+| [ADR-0012](decisions/ADR-0012-intra-run-tool-output-compaction.md) | `accepted` | 2026-12-30 | 长 ReAct 循环内原地折叠早期超长工具输出 | 在 runAgent 主循环每轮模型调用前，按 48,000 字符预算对早期超长 role:"tool" 消息原地缩短 content（保留最近 2 个活跃助手轮、逐条折叠、降到 80% 即停），严格保持消息条数与 tool_call_id 配对不变，以兼容 OpenAI/Anthropic 协议与 ADR-0009 延迟审批检查点恢复；代价是折叠后旧工具输出只剩头尾片段，模型需要细节时须按偏移量重新读取。 |
 
 ## Idea 与可行性推演
 

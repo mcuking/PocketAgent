@@ -16,6 +16,7 @@ import type { PermissionManager } from "./permissions.js";
 import type { ToolContext, ToolRegistry } from "./tools.js";
 import { renderJobEvent, type JobInfo, type JobManager } from "./jobs.js";
 import { GUIDANCE_HEADER, type GuidanceQueue } from "./guidance.js";
+import { estimateChars } from "./context.js";
 
 /**
  * 工具调用的进度阶段。
@@ -64,6 +65,14 @@ export interface AgentRunOptions {
    * 不重新拼 system/history/goal。
    */
   resume?: DeferredResumeState;
+  /**
+   * 循环内折叠（Intra-Run Compaction）的总字符预算：messages 估算超过它时，
+   * 把早期超长 role:"tool" 消息的 content 原地缩短为头尾片段（默认 48_000）。
+   * 只改 content，绝不删除消息或破坏 tool_call_id 配对（见 ADR-0012）。
+   */
+  intraRunMaxChars?: number;
+  /** 循环内折叠保留的最近活跃助手轮数（带 tool_calls 的轮），默认 2 */
+  keepRecentToolRounds?: number;
 }
 
 export interface AgentDeps {
@@ -188,6 +197,64 @@ export class DeferredToolCallError extends Error {
     this.callId = info.callId;
     this.state = state;
   }
+}
+
+/** 循环内折叠的标记前缀：识别已折叠的旧工具输出，避免重复折叠 */
+export const COMPACTED_TOOL_OUTPUT_PREFIX = "【早期工具输出已折叠";
+
+/**
+ * 循环内折叠（Intra-Run Compaction）：长任务循环里 tool 输出持续累积，
+ * 超过 maxChars 后把早期超长 role:"tool" 消息的 content 原地缩短为头尾片段。
+ *
+ * 生死线（见 ADR-0012）：绝不删除 messages 里的任何元素，绝不触碰
+ * assistant.tool_calls 或 tool.tool_call_id——否则 OpenAI/Anthropic 协议
+ * 立即返回 HTTP 400，延迟审批检查点（DeferredResumeState.messages）恢复也会崩。
+ *
+ * @param messages 运行中的完整上下文（原地修改）
+ * @param maxChars 触发折叠的总字符预算（estimateChars 粗估）
+ * @param keepRecentAssistantTurns 保留不动的最近活跃助手轮数（带 tool_calls 的轮）
+ * @returns 本次折叠了几条 tool 消息
+ */
+export function compactIntraRunToolOutputs(
+  messages: ChatMessage[],
+  maxChars = 48_000,
+  keepRecentAssistantTurns = 2,
+): number {
+  if (estimateChars(messages) <= maxChars) return 0;
+
+  // 最近 N 个带工具调用的 assistant 轮及其后的消息是活跃区，完全不动：
+  // 最近几轮的工具结果是模型当前决策的直接依据，折叠它们等于打断正在进行的推理
+  const assistantTurns: number[] = [];
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i];
+    if (m.role === "assistant" && m.tool_calls?.length) assistantTurns.push(i);
+  }
+  const protectedFrom =
+    assistantTurns.length > keepRecentAssistantTurns
+      ? assistantTurns[assistantTurns.length - keepRecentAssistantTurns]
+      : 0;
+
+  const target = maxChars * 0.8;
+  let compacted = 0;
+  for (let i = 0; i < protectedFrom; i++) {
+    const m = messages[i];
+    if (
+      m.role === "tool" &&
+      typeof m.content === "string" &&
+      m.content.length > 1200 &&
+      !m.content.startsWith(COMPACTED_TOOL_OUTPUT_PREFIX)
+    ) {
+      const original = m.content.length;
+      const head = m.content.slice(0, 400);
+      const tail = m.content.slice(-300);
+      m.content =
+        `${COMPACTED_TOOL_OUTPUT_PREFIX}（原长 ${original} 字符，需要细节请按偏移量重新读取）】\n` +
+        `${head}\n…\n${tail}`;
+      compacted++;
+      if (estimateChars(messages) <= target) break;
+    }
+  }
+  return compacted;
 }
 
 const BASE_PROMPT = `你是 PocketAgent 的个人助理，运行在常驻 Router/Worker 架构里。
@@ -408,6 +475,13 @@ export async function runAgent(
       if (notes.length > 0) {
         messages.push({ role: "user", content: `${GUIDANCE_HEADER}\n${notes.join("\n")}` });
       }
+      // 循环内折叠：每轮调模型前把早期超长工具输出压回预算内。
+      // 只原地改旧 tool 消息的 content，绝不删消息、不动 tool_call_id 配对（ADR-0012）
+      compactIntraRunToolOutputs(
+        messages,
+        opts.intraRunMaxChars ?? 48_000,
+        opts.keepRecentToolRounds ?? 2,
+      );
       const chatOpts = {
         tools,
         signal,

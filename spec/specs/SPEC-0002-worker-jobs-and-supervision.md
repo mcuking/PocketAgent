@@ -33,7 +33,7 @@ related: [ADR-0003, ADR-0004, ADR-0009, VER-0003]
 | 模块 | 当前职责 | 源码锚点 |
 | --- | --- | --- |
 | Worker 执行单元 | 有工具时走 `runAgent`，无工具时退化纯文本；`RunOptions.resume` 透传给 `runAgent`（缺工具/权限/工作区配置时带 `resume` 直接抛错）；写 `WorkingMemory` | [`src/worker.ts`](../../src/worker.ts) |
-| ReAct 循环 | 步数/迭代上限、工具调用、权限检查、输出截断、重复调用拦截、等待自身作业、收尾；`DeferredToolCallError`、`DeferredResumeState` 与恢复续跑 | [`src/agent.ts`](../../src/agent.ts) |
+| ReAct 循环 | 步数/迭代上限、工具调用、权限检查、输出截断、循环内工具输出折叠、重复调用拦截、等待自身作业、收尾；`DeferredToolCallError`、`DeferredResumeState` 与恢复续跑 | [`src/agent.ts`](../../src/agent.ts) |
 | 延迟审批检查点 | `DeferredCheckpointStore` 保存/加载 ReAct 恢复状态与任务快照（`deferred.json`）；Router 按票据挂起与恢复 | [`src/deferred-checkpoints.ts`](../../src/deferred-checkpoints.ts)、[`src/router.ts`](../../src/router.ts) |
 | 后台作业 | `start`/`stop`/超时/输出累计/等待者匹配/结束订阅 | [`src/jobs.ts`](../../src/jobs.ts) |
 | 阶段视图 | `deriveStage()` 从任务与作业事实现场推导“在等谁”，含 `waiting_approval`（待授权）；收尾期常量 | [`src/stage.ts`](../../src/stage.ts) |
@@ -82,6 +82,8 @@ related: [ADR-0003, ADR-0004, ADR-0009, VER-0003]
 **循环退出后的收尾**（步数耗尽或迭代上限到达）：若启用了 `jobs` 且自己的作业仍在跑，先等最多 `Math.min(jobWaitMs ?? 10min, 120_000)`（即最多 2 分钟），循环里每次最多等 15 秒并 `drainSettled()`，到时后再 `drainSettled()` 一次把已有结果收进上下文；随后无论如何追加一条 user 消息“工具调用步数已达上限。请基于目前掌握的信息直接给出结论，不要再调用工具。”，并以 `toolChoice: "none"` 再调一次模型（`streamChat` 优先，否则 `chat`），返回 `settle(final.content)`。这是“到顶不是硬切断，而是让它把已知信息说出来”；若 2 分钟内作业尚未结束，收尾只基于已收进的结果与已知信息，不等待无限长。
 
 **三个上限/刹车的关系**：`maxSteps`（默认 12，来自 `config.maxToolSteps`，经 Router 的 `RunOptions.maxSteps` 传入）限制“真动手”的轮次；`iterations` 上限限制含等待/查作业在内的总模型调用轮次；`MAX_TOOL_OUTPUT = 8000` 限制单次非作业工具结果长度；`MAX_IDENTICAL_CALLS = 3` 限制同名同参重复。`ensureAlive()` 在每轮循环开始与每个工具调用之前检查 `signal.aborted`，命中即抛“任务已被中止（可能是长时间无进展，或你手动取消）”。它不在工具执行中途强制打断；但 `waitNext` 等待会响应 `signal` 立即返回 `undefined`（见第 2 节），协作式中止在下一个检查点生效，不再空等本次等待超时。
+
+**循环内工具输出折叠（Intra-Run Compaction）**：`MAX_TOOL_OUTPUT` 只截单次结果，循环内累积仍需一道总闸门。每轮调用模型之前，`compactIntraRunToolOutputs(messages, intraRunMaxChars ?? 48_000, keepRecentToolRounds ?? 2)` 用 `estimateChars()` 粗估总字符，超过预算才动手：找出所有带 `tool_calls` 的 assistant 轮，最近 `keepRecentToolRounds` 轮（默认 2）及其后消息属“近期活跃轮”完全不动；从最早向后扫描保护区之前的 `role: "tool"` 消息，对超过 1,200 字符且未带折叠标记的 `content` 原地替换为「`【早期工具输出已折叠（原长 N 字符，需要细节请按偏移量重新读取）】`＋头 400 字＋`…`＋尾 300 字」，每折一条重新估算，降到 `maxChars * 0.8` 以下即停。**生死线**：绝不删除 `messages` 中的任何元素，绝不改写 `assistant.tool_calls` 或 `tool.tool_call_id`——否则 OpenAI/Anthropic 协议立即报 HTTP 400，且延迟审批检查点（1.5、3.1）恢复会崩溃；折叠只原地缩短旧 tool 消息的 `content` 字符串，因此挂起前/后的检查点仍是合法消息序列。长期取舍见 [ADR-0012](../decisions/ADR-0012-intra-run-tool-output-compaction.md)；跨任务的会话历史压缩归 [SPEC-0003](SPEC-0003-context-memory-models-and-persistence.md) 的 `compactHistory()`，两者作用时机与阈值互相独立。
 
 #### 1.3 工具执行与权限闸门
 
