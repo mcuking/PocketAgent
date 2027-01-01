@@ -182,6 +182,18 @@ export interface RouterOptions {
   onCancelDeferred?: (ticketId: string) => void;
   /** 任务因 ask 工具挂起为 blocked 时通知（观测/CLI/UI） */
   onDeferred?: (task: Task, ticketId: string) => void;
+  /**
+   * 已结束任务（done/failed）在任务表中的保留上限（默认 200）：
+   * 超过后按 updatedAt 从旧到新淘汰，常驻进程的任务表/轨迹表不长 unlimited。
+   * 活跃任务组的子任务与未过期草稿关联的任务受保护，不参与淘汰。
+   */
+  maxFinishedTasks?: number;
+  /**
+   * 低频维护间隔（默认 60_000ms）：周期执行 reapBackground 与 expireDrafts，
+   * 让「安静期」也能回收收尾期作业与超期草稿；传 0 关闭（测试友好）。
+   * 定时器 unref，不拖住进程退出。
+   */
+  maintenanceIntervalMs?: number;
 }
 
 export interface CompactInfo {
@@ -382,6 +394,10 @@ export class Router {
   private groupSeq = 0;
   /** threadId -> 取消订阅（Worker 起来就订阅，会话收敛就退订） */
   private subs = new Map<string, () => void>();
+  /** 已结束任务保留上限（见 RouterOptions.maxFinishedTasks） */
+  private maxFinishedTasks: number;
+  /** 低频维护定时器（unref）：安静期也回收收尾期作业与超期草稿 */
+  private maintenanceTimer?: NodeJS.Timeout;
 
   constructor(opts: RouterOptions) {
     this.llm = opts.llm;
@@ -427,6 +443,17 @@ export class Router {
     this.deferredApprovals = opts.deferredApprovals ?? new DeferredCheckpointStore();
     this.onCancelDeferred = opts.onCancelDeferred;
     this.onDeferred = opts.onDeferred;
+    this.maxFinishedTasks = opts.maxFinishedTasks ?? 200;
+    const maintenanceIntervalMs = opts.maintenanceIntervalMs ?? 60_000;
+    if (maintenanceIntervalMs > 0) {
+      // 与 pump() 里顺手做的是同两件事；单靠 pump 时安静进程永远不回收。
+      // 必须 unref：不拖住没调 dispose() 的进程/测试退出。
+      this.maintenanceTimer = setInterval(() => {
+        this.reapBackground();
+        this.expireDrafts();
+      }, maintenanceIntervalMs);
+      this.maintenanceTimer.unref?.();
+    }
 
     // Router 自己起的后台命令（owner=router）跑完后作为事件回到调度会话；
     // Worker 内部的命令由它自己的循环等结果，不往 Router 这里搅。
@@ -1842,6 +1869,50 @@ export class Router {
     return gone.length;
   }
 
+  /**
+   * 任务表有界淘汰：常驻进程里任务只增不减会把 tasks/traces 拖成无底洞。
+   *
+   * 只动 done/failed 的任务；两类任务受保护不淘汰：
+   *  - 仍在活跃的 TaskGroup 里的子任务（聚合还没完成，删了结果就丢了）；
+   *  - DraftStore 里未删除草稿的关联任务（ready 待采用的草稿被删任务后
+   *    adoptDraft 会找不到原任务转正）。
+   * 超额时按 updatedAt 从旧到新删，顺带清掉 traces 与 taskOpts。
+   */
+  private pruneFinishedTasks(): void {
+    const protectedIds = new Set<string>();
+    for (const group of this.groups.values()) {
+      for (const id of group.pending) protectedIds.add(id);
+      for (const id of group.results.keys()) protectedIds.add(id);
+    }
+    for (const draft of this.drafts.list()) protectedIds.add(draft.taskId);
+
+    const eligible: Task[] = [];
+    for (const task of this.tasks.values()) {
+      if (task.status !== "done" && task.status !== "failed") continue;
+      if (protectedIds.has(task.id)) continue;
+      eligible.push(task);
+    }
+    if (eligible.length <= this.maxFinishedTasks) return;
+    eligible.sort((a, b) => a.updatedAt - b.updatedAt);
+    for (const task of eligible.slice(0, eligible.length - this.maxFinishedTasks)) {
+      this.tasks.delete(task.id);
+      this.traces.delete(task.id);
+      this.taskOpts.delete(task.id);
+    }
+  }
+
+  /**
+   * 进程退出收尾：停掉维护定时器，并终止所有还在跑的后台作业。
+   * 幂等：重复调用安全（入口的多个退出路径可能先后触到）。
+   */
+  dispose(): void {
+    if (this.maintenanceTimer) {
+      clearInterval(this.maintenanceTimer);
+      this.maintenanceTimer = undefined;
+    }
+    this.jobs.dispose();
+  }
+
     private notifyRouter(task: Task, source: "task" | "follow-up" = "task"): void {
     if (this.mode !== "llm") return;
     const session = this.routerSession ?? this.ensureRouterSession();
@@ -2400,6 +2471,8 @@ export class Router {
       // 先释放“正在恢复”标记再 pump：恢复成功/失败后同一会话排队的 follow-up 才能轮到；
       // 若本次又 defer 成 blocked，deferredThreads 仍在，pump 会继续跳过该会话。
       this.finishRecovery(task);
+      // 顺带做任务表有界淘汰：每个任务收尾时顺手清，不必再造一条定时器
+      this.pruneFinishedTasks();
       this.pump();
       if (deferredTicketId) {
         // 先通知观察者（此时任务仍是 blocked，waitingFor 可读），再消费可能早到的审批决定

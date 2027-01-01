@@ -76,3 +76,46 @@ describe("JobManager.waitNext 只唤醒关心的人", () => {
     expect(Date.now() - started).toBeLessThan(100);
   });
 });
+
+describe("进程组清理与作业自动裁剪", () => {
+  // POSIX 下 spawn(detached: true) 让子进程自成进程组，stop 整组 SIGKILL；
+  // Windows 无进程组语义，只杀直接子进程，该用例跳过。
+  it.skipIf(process.platform === "win32")(
+    "stop 会连同派生的后台孙进程一起终止",
+    async () => {
+      const jobs = new JobManager();
+      const dir = tmpWorkspace();
+      const marker = path.join(dir, "grandchild-fired");
+      // 孙进程脱离直接子进程（bash）存活：若只杀直接子进程，孙进程到点仍会写出 marker
+      const job = jobs.start(`(sleep 0.4; touch "${marker}") & wait`, {
+        cwd: dir,
+        timeoutMs: 10_000,
+      });
+      // 等孙进程派生出来再停，确保验证的是「杀进程组」而不是「还没来得及派生」
+      await new Promise((r) => setTimeout(r, 200));
+      expect(jobs.stop(job.id, "测试终止")).toBe(true);
+      // 孙进程若活着，0.4s 到点就会写出 marker；等足 0.8s 仍不存在才算被整组带走
+      await new Promise((r) => setTimeout(r, 800));
+      expect(jobs.get(job.id)?.status).toBe("stopped");
+      expect(fs.existsSync(marker)).toBe(false);
+      jobs.dispose();
+    },
+  );
+
+  it("已结束作业超过 100 条后 list() 自动封顶", async () => {
+    const jobs = new JobManager();
+    const dir = tmpWorkspace();
+    const total = 105;
+    for (let i = 0; i < total; i++) {
+      jobs.start("echo hi", { cwd: dir, timeoutMs: 10_000 });
+    }
+    const deadline = Date.now() + 15_000;
+    while (jobs.runningCount > 0 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(jobs.runningCount).toBe(0);
+    // settle 时检测到已结束数超线，自动 prune(100)：表不会无限长
+    expect(jobs.list()).toHaveLength(100);
+    jobs.dispose();
+  });
+});

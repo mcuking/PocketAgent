@@ -1517,6 +1517,8 @@ async function main() {
             await memoryExtractor?.flush();
             // 退出前把最后一次快照刷完：留一份只在内存里的任务表等于没存
             if (taskStore instanceof StateTaskStore) await taskStore.flush();
+            // 停掉维护定时器并终止所有还在跑的后台作业（含进程组），别把孙进程留在系统里
+            router.dispose();
             memoryStore.close();
             todoStore.close();
             out(C.dim("  再见。") + "\n");
@@ -1568,6 +1570,8 @@ async function main() {
       scheduler.stopTimers();
       await mcpHub.closeAll();
       await memoryExtractor?.flush();
+      // 同上：回收 Router 的维护定时器与后台作业进程组
+      router.dispose();
       memoryStore.close();
       todoStore.close();
       out("\n");

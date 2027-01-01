@@ -76,6 +76,8 @@ interface Waiter {
 export class JobManager {
   private jobs = new Map<string, JobRecord>();
   private seq = 0;
+  /** POSIX 下让子进程自成进程组首领，终止时整组 SIGKILL，孙进程不逃脱 */
+  private readonly useProcessGroup = process.platform !== "win32";
   /** 有作业结束时唤醒等待者（worker 的「等结果」分支靠它） */
   private waiters: Waiter[] = [];
   /** 作业结束的全局订阅（Router 用它把结果变成一条事件） */
@@ -111,6 +113,7 @@ export class JobManager {
       cwd: opts.cwd,
       shell: "/bin/bash",
       stdio: ["ignore", "pipe", "pipe"],
+      detached: this.useProcessGroup,
     });
     record.child = child;
 
@@ -146,7 +149,7 @@ export class JobManager {
         if (record.status !== "running") return;
         record.timedOut = true;
         record.output += `\n（超时 ${timeout}ms，已终止）`;
-        child.kill("SIGKILL");
+        this.killChild(record.child);
         finish("failed", null);
       }, timeout);
       record.timer.unref?.();
@@ -161,12 +164,33 @@ export class JobManager {
     const record = this.jobs.get(id);
     if (!record || record.status !== "running") return false;
     record.output += `\n（${reason}）`;
-    record.child?.kill("SIGKILL");
+    this.killChild(record.child);
     record.status = "stopped";
     record.endedAt = Date.now();
     if (record.timer) clearTimeout(record.timer);
     this.settle(record);
     return true;
+  }
+
+  /**
+   * 终止子进程。POSIX 下子进程是进程组首领（detached），先整组 SIGKILL，
+   * 孙进程一并带走；进程组已随子进程退出而消失时 kill(-pid) 抛 ESRCH，
+   * 属正常竞态，忽略后兜底只杀直接子进程。
+   */
+  private killChild(child?: ChildProcess): void {
+    if (this.useProcessGroup && child?.pid) {
+      try {
+        process.kill(-child.pid, "SIGKILL");
+        return;
+      } catch {
+        // 子进程刚退出，进程组已不存在；走兜底
+      }
+    }
+    try {
+      child?.kill("SIGKILL");
+    } catch {
+      // 进程已退出，无需再杀
+    }
   }
 
   /** 全部作业的概要（不含完整输出，避免一次塞满上下文） */
@@ -242,7 +266,7 @@ export class JobManager {
   dispose(): void {
     for (const record of this.jobs.values()) {
       if (record.status === "running") {
-        record.child?.kill("SIGKILL");
+        this.killChild(record.child);
         record.status = "stopped";
         record.endedAt = Date.now();
       }
@@ -270,6 +294,10 @@ export class JobManager {
       }
     }
     for (const w of hit) w.resolve(snapshot);
+    // 常驻进程不能把作业表当无底洞：结果被取走的、或已结束总量超线时顺手裁剪
+    let finishedCount = 0;
+    for (const r of this.jobs.values()) if (r.status !== "running") finishedCount++;
+    if (record.consumed || finishedCount > 100) this.prune(100);
   }
 
   private info(record: JobRecord): JobInfo | undefined {

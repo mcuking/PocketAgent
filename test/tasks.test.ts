@@ -227,3 +227,57 @@ describe("Watchdog 硬超时", () => {
     expect(router.getTask(task.id)?.status).toBe("failed");
   });
 });
+
+describe("任务表有界淘汰（maxFinishedTasks）", () => {
+  it("跑完 10 个任务只保留最近 5 个，未采用草稿的关联任务不受淘汰", async () => {
+    const router = new Router({
+      llm: okLLM,
+      longTerm: new InMemoryLongTerm(),
+      working: new InMemoryWorking(),
+      workers: [new DoneWorker()],
+      plannerMode: "off",
+      maxFinishedTasks: 5,
+      // 本用例只验证任务收尾时的顺带淘汰，关掉维护定时器排除干扰
+      maintenanceIntervalMs: 0,
+    });
+
+    // 先放一份未采用的投机草稿：它的关联任务是 done 但绝不能被淘汰，
+    // 否则 adoptDraft 会找不到原任务转正
+    const { draft, task: specTask } = router.speculate("先算个数", "spec-thread");
+    await new Promise((r) => setTimeout(r, 50));
+    expect(router.getTask(specTask.id)?.status).toBe("done");
+    expect(router.drafts.get(draft.id)?.status).toBe("ready");
+
+    const tasks: Task[] = [];
+    for (let i = 0; i < 10; i++) {
+      tasks.push(router.submit(`任务 ${i}`, `thread_${i}`));
+      // 单 Worker 串行执行，等这个结束再发下一个，updatedAt 次序稳定
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline) {
+      const pending = tasks.filter((t) => {
+        const cur = router.getTask(t.id);
+        return cur && cur.status !== "done" && cur.status !== "failed";
+      });
+      if (pending.length === 0) break;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+
+    // 10 个普通任务里只有最近 5 个留在任务表；受保护的隐藏草稿任务另行断言
+    const remaining = router.listTasks().filter((t) => !t.hidden);
+    expect(remaining).toHaveLength(5);
+    expect(new Set(remaining.map((t) => t.id))).toEqual(
+      new Set(tasks.slice(5).map((t) => t.id)),
+    );
+    // 最旧的已被淘汰：任务与留痕一并清掉
+    expect(router.getTask(tasks[0].id)).toBeUndefined();
+    expect(router.getTrace(tasks[0].id)).toEqual([]);
+
+    // 草稿关联任务受保护：还在任务表里，草稿仍可正常采用转正
+    expect(router.getTask(specTask.id)?.status).toBe("done");
+    const adopted = router.adoptDraft(draft.id);
+    expect(adopted.ok).toBe(true);
+    router.dispose();
+  });
+});

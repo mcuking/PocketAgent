@@ -409,6 +409,8 @@ export async function runServe(argv: string[]): Promise<void> {
   } finally {
     // 清理巡检定时器，避免残留 setInterval 句柄阻止进程退出
     watchdog.stop();
+    // 回收 Router：停掉维护定时器并终止所有还在跑的后台作业（含进程组）
+    router.dispose();
     // 容器收到 SIGTERM 时一并结束 cloudflared 子进程，避免孤儿隧道继续指向已停服务
     tunnel.stop();
     memoryStore.close();
