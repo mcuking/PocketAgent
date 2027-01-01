@@ -310,7 +310,7 @@ flowchart LR
 
 - **macOS 桌面端（macOS 13+）**：下载与你芯片匹配的安装包——`PocketAgent-v0.9.0-macos-x64.zip`（Intel）或 `PocketAgent-v0.9.0-macos-arm64.zip`（Apple Silicon，若 Release 未附则可 `pnpm app:mac` 自行构建，包名随构建机器架构），解压后将 `PocketAgent.app` 拖入 `/Applications`（需本机已安装 Node.js >= 22）。首次若提示未识别开发者，右键图标选择「打开」或在终端执行 `xattr -cr /Applications/PocketAgent.app`。
 - **Android 手机端（Android 8.0+）**：下载 `PocketAgent-v0.9.0-android.apk` 安装到手机（若对应版本未附 APK，可用本机 Android SDK 一键构建，见下文源码方式）。打开 Mac 端左侧 **「⚡ 模型与连接」**，点击开启公网 HTTPS 穿透并复制完整连接链接，在手机 App 点击 **「📋 从剪贴板智能粘贴地址与口令」** 即可跨 5G / 公司隔离 Wi-Fi 秒连。
-- **iOS 手机端（iOS 16+）**：因 Apple 签名限制，仓库以源码形式提供 [`apps/ios`](apps/ios/README.md) 薄壳：macOS + Xcode 下一键 `bash apps/ios/build-ios-sim.sh` 产出模拟器 `.app`，真机调试/分发需用 Xcode 配置自有签名。
+- **iOS 手机端（iOS 16+）**：下载 `PocketAgent-v0.9.0-ios-simulator.zip`（arm64 模拟器构建，已在 Xcode 26.3 实机编译通过），解压后在已启动的 iOS 模拟器上执行 `xcrun simctl install booted PocketAgent-v0.9.0-ios-simulator.app` 即可运行；因 Apple 签名限制真机调试/分发需自行用 Xcode 配置证书，仓库同时提供一键构建脚本 `bash apps/ios/build-ios-sim.sh`（详见 [`apps/ios`](apps/ios/README.md)）。
 - **Windows 桌面端（Windows 10/11）**：以源码形式提供 [`apps/windows`](apps/windows/README.md) 薄壳：安装 .NET 8 SDK 后 `powershell apps/windows/build-windows.ps1` 产出单文件 exe（WebView2 Runtime 在 Win11 已内置）。
 
 ### 方式二：从源码构建运行

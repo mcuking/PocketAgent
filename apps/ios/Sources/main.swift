@@ -811,7 +811,7 @@ extension ShellViewController: WKNavigationDelegate {
         handleNavigationFailure(error)
     }
 
-    func webView(_ webView: WKWebView, didFailNavigation navigation: WKNavigation!, withError error: Error) {
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         handleNavigationFailure(error)
     }
 

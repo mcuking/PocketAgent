@@ -2,6 +2,8 @@
 
 轻量原生 iOS 客户端：单文件 UIKit + WKWebView 薄壳（`Sources/main.swift`，纯 UIKit + WebKit + Foundation + UserNotifications，不依赖 CocoaPods / SwiftPM / Xcode 工程），与电脑端共享同一个常驻 PocketAgent 大脑、同一份三层个人记忆和并发任务池。
 
+> **构建验证状态（2027-01-01）**：`build-ios-sim.sh` 已在 macOS（Intel x86_64）+ **Xcode 26.3（iPhoneSimulator26.2 SDK）** 实跑通过，产出 Mach-O arm64 可执行文件与 `plutil -lint` 校验通过的 Info.plist；Release v0.9.0 附带构建产物 `PocketAgent-v0.9.0-ios-simulator.zip`。首次实跑修复了一处 Swift 编译错误（`webView(_:didFailNavigation:withError:)` 为 Swift 3 起废弃的旧名，已改为 `webView(_:didFail:withError:)`）。模拟器安装/启动验证待 iOS 模拟器 Runtime 下载完成后补做。
+
 ## 功能边界（先说清楚它是什么、不是什么）
 
 - **薄壳 = WKWebView 加载远端 serve UI**：界面是 `pnpm serve` 托管的共享 Web UI（SSE 实时推送 + `GET /sync` 轮询快照），真实执行（模型调用、工具、文件、任务池）全部在运行 serve 的本机或服务端完成；iOS 端不跑任何助理逻辑。
