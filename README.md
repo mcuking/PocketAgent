@@ -18,6 +18,18 @@ PocketAgent 把 **Super-agent 内核（P0–P7）** 与 **懂我的全场景个�
 
 ---
 
+## 产品截图
+
+| Web 对话首页 | 对话：日程与提醒 | 「懂我的画像」记忆库 |
+| :---: | :---: | :---: |
+| ![Web 对话首页](docs/assets/screenshots/01-chat-home.png) | ![对话：创建日程与出发提醒](docs/assets/screenshots/02-conversation.png) | ![三层个人记忆与演化/遗忘](docs/assets/screenshots/03-persona.png) |
+
+| 移动端对话（窄屏自适应） | 模型与连接设置 |
+| :---: | :---: |
+| ![移动端对话](docs/assets/screenshots/05-mobile-chat.png) | ![模型与连接设置](docs/assets/screenshots/04-settings.png) |
+
+---
+
 ## 系统架构全景（Detailed Architecture）
 
 PocketAgent 采用 **「多端薄壳 + 常驻双层并发调度内核 + 分层多模型中枢 + SQLite 三层个人记忆 + 主动式管家」** 的七层解耦架构。
@@ -267,9 +279,11 @@ flowchart LR
 3. **无感沉淀、100% 透明可控的三层个人记忆**：基于内置 `node:sqlite`（中英双字 FTS5 全文索引 + 本地特征向量相似度 + 时间衰减），日常闲聊后由后台轻量 `fast` 模型自动提炼画像与人物关系；习惯改变时自动触发 `superseded_by` 演化链归档旧习惯；你的每次中途纠偏（`steer`）自动沉淀为长期偏好；所有记忆均可查看演变历史或一键彻底遗忘。
 4. **覆盖生活与工作的完整手脚**：内置持久化自然语言排程（支持 `工作日 9:00`、`每周五 16:30`、`每月 15号`、5 段 Cron，重启不丢且离线错过自动补报）、GTD 待办与长期目标、随手记账/健康汇总、带内网 SSRF 防护的联网搜索与网页净化提取、多本地笔记库白名单挂载（Vault Mounts）、Markdown 个人技能包（Skills）以及标准 `stdio` / `Streamable HTTP` **MCP 客户端**。
 5. **有分寸的主动式管家**：支持每日早间简报、晚间轻复盘与跨周长期目标巡检心跳；内置 `AttentionGate` 免打扰时段（默认 `23:00–08:00`），深夜非紧急通知静默归入收件箱，次日随早报合并送达。P23 增加只读 ICS/RSS 外部信息源、Bark/飞书/企微/Telegram 推送、定时提醒与设置页脱敏管理；真实公网源与第三方收件端尚未验收。
-6. **超轻量自有双端 + 公网安全穿透**：
+6. **超轻量自有四端薄壳 + 公网安全穿透**：
    - **macOS 桌面端**：原生 Swift（`AppKit` + `WKWebView` + `Carbon` 全局热键），外壳二进制仅 ~150KB，菜单栏常驻、`⌥ + Space` 随手唤起、粘贴剪贴板截图直传视觉模型、联动系统日历与提醒事项；
-   - **Android 移动端**：原生轻量安装包（~25KB），支持一键剪贴板粘贴配网、拍照识图上传、系统通知与**远程权限审批卡片**（电脑端跑任务遇到敏感操作，手机上点一下「允许」即刻放行）。
+   - **Android 移动端**：原生轻量安装包（~25KB），支持一键剪贴板粘贴配网、拍照识图上传、系统通知与**远程权限审批卡片**（电脑端跑任务遇到敏感操作，手机上点一下「允许」即刻放行）；
+   - **iOS 移动端**（新增）：UIKit + `WKWebView` 薄壳（[`apps/ios`](apps/ios/README.md)），智能剪贴板配网、口令 401 回配置页、原生错误重试覆盖层；仓库提供模拟器一键构建脚本，真机签名与上架需自有证书；
+   - **Windows 桌面端**（新增）：.NET 8 + `WebView2` 薄壳（[`apps/windows`](apps/windows/README.md)），深色原生配置窗、智能粘贴配网、单实例与错误重试面板；仓库提供 `dotnet publish` 单文件 exe 构建脚本。
 
 ### 常驻运行时加固（Always-on 治理）
 
@@ -294,8 +308,10 @@ flowchart LR
 
 前往 **[GitHub Releases](https://github.com/mcuking/PocketAgent/releases)** 下载最新版本：
 
-- **macOS 桌面端（Apple Silicon, macOS 13+）**：下载 `PocketAgent-v0.8.0-macos-arm64.zip`，解压后将 `PocketAgent.app` 拖入 `/Applications`（需本机已安装 Node.js >= 22）。首次若提示未识别开发者，右键图标选择「打开」或在终端执行 `xattr -cr /Applications/PocketAgent.app`。
-- **Android 手机端（Android 8.0+）**：下载 `PocketAgent-v0.8.0-android.apk` 安装到手机。打开 Mac 端左侧 **「⚡ 模型与连接」**，点击开启公网 HTTPS 穿透并复制完整连接链接，在手机 App 点击 **「📋 从剪贴板智能粘贴地址与口令」** 即可跨 5G / 公司隔离 Wi-Fi 秒连。
+- **macOS 桌面端（Apple Silicon, macOS 13+）**：下载 `PocketAgent-v0.9.0-macos-arm64.zip`，解压后将 `PocketAgent.app` 拖入 `/Applications`（需本机已安装 Node.js >= 22）。首次若提示未识别开发者，右键图标选择「打开」或在终端执行 `xattr -cr /Applications/PocketAgent.app`。
+- **Android 手机端（Android 8.0+）**：下载 `PocketAgent-v0.9.0-android.apk` 安装到手机（若对应版本未附 APK，可用本机 Android SDK 一键构建，见下文源码方式）。打开 Mac 端左侧 **「⚡ 模型与连接」**，点击开启公网 HTTPS 穿透并复制完整连接链接，在手机 App 点击 **「📋 从剪贴板智能粘贴地址与口令」** 即可跨 5G / 公司隔离 Wi-Fi 秒连。
+- **iOS 手机端（iOS 16+）**：因 Apple 签名限制，仓库以源码形式提供 [`apps/ios`](apps/ios/README.md) 薄壳：macOS + Xcode 下一键 `bash apps/ios/build-ios-sim.sh` 产出模拟器 `.app`，真机调试/分发需用 Xcode 配置自有签名。
+- **Windows 桌面端（Windows 10/11）**：以源码形式提供 [`apps/windows`](apps/windows/README.md) 薄壳：安装 .NET 8 SDK 后 `powershell apps/windows/build-windows.ps1` 产出单文件 exe（WebView2 Runtime 在 Win11 已内置）。
 
 ### 方式二：从源码构建运行
 
@@ -313,8 +329,14 @@ pnpm serve
 # 3. 一键编译并安装本机 macOS 桌面应用 (/Applications/PocketAgent.app)
 pnpm app:mac:install
 
-# 4. 一键编译并签名生成 Android 安装包 (dist/PocketAgent-v0.8.0-android.apk)
+# 4. 一键编译并签名生成 Android 安装包 (dist/PocketAgent-v0.9.0-android.apk，需本机 Android SDK)
 pnpm app:android
+
+# 5. 构建 iOS 模拟器应用 (dist/PocketAgent-v0.9.0-ios-simulator.app，需 macOS + Xcode)
+bash apps/ios/build-ios-sim.sh
+
+# 6. 在 Windows 上构建单文件 exe（需 .NET 8 SDK）
+powershell apps/windows/build-windows.ps1
 ```
 
 ### 固定域名 Named Tunnel 与 Docker 常驻部署（P20，源码已实现，真实部署待验收）
@@ -469,6 +491,8 @@ apps/
   web/      # 共享 Web UI 的当前源码入口（原生弹窗/选择器契约、SSE 实时推送与 GET /sync 快照）
   macos/    # 原生 Swift 桌面端（菜单栏常驻、⌥Space Spotlight 悬浮条、截屏提问、LaunchAgent 开机自启与打包脚本）
   android/  # 原生 Android 客户端（配网面板、锁屏后台守护推送、系统级分享接收、语音/TTS 桥接与一键 APK 签名脚本）
+  ios/      # iOS 薄壳（UIKit + WKWebView：智能剪贴板配网、401 回配置页、原生错误重试覆盖层与模拟器构建脚本）
+  windows/  # Windows 薄壳（.NET 8 + WebView2：深色配置窗、智能粘贴、单实例与错误重试面板、dotnet publish 单文件 exe 脚本）
 spec/
   README.md          # 工程上下文与记录流程唯一权威：任务导航、风险分级、条款演进与校验
   INDEX.md           # 由 pnpm spec:index 确定性生成的只读全量索引

@@ -221,8 +221,20 @@
   .foot-grid a:hover { color: var(--text); text-decoration: none; }
   .copyright { margin-top: 32px; text-align: center; color: #5b6b8c; }
 
+  /* screenshots */
+  .shots { display: grid; gap: 16px; grid-template-columns: repeat(2, 1fr); }
+  .shot {
+    background: var(--card); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 12px; transition: border-color 0.15s ease, transform 0.12s ease;
+  }
+  .shot:hover { border-color: var(--accent); transform: translateY(-2px); }
+  .shot img { width: 100%; height: auto; display: block; border-radius: 8px; border: 1px solid var(--border); }
+  .shot p { color: var(--muted); font-size: 13px; margin-top: 10px; text-align: center; }
+  .shot.phone { max-width: 340px; margin: 0 auto; width: 100%; }
+
   /* responsive */
   @media (max-width: 900px) {
+    .shots { grid-template-columns: 1fr; }
     .grid.cols-4 { grid-template-columns: repeat(2, 1fr); }
     .grid.cols-3 { grid-template-columns: repeat(2, 1fr); }
     .pain .grid { grid-template-columns: repeat(2, 1fr); }
@@ -257,6 +269,7 @@
     <a class="brand" href="#top"><span class="logo">P</span>PocketAgent</a>
     <button class="nav-toggle" id="navToggle" aria-label="展开导航">☰</button>
     <nav class="nav-links" id="navLinks">
+      <a href="#screenshots">截图</a>
       <a href="#features">核心功能</a>
       <a href="#architecture">架构</a>
       <a href="#hardening">运行时加固</a>
@@ -290,6 +303,41 @@
         <div class="stat"><b>五档模型</b><span>fast→reasoning 分层路由</span></div>
         <div class="stat"><b>三层记忆</b><span>画像·情景·人物偏好</span></div>
         <div class="stat"><b>547 项</b><span>离线自动化回归测试</span></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===================== Screenshots ===================== -->
+  <section id="screenshots" style="padding-top:0;">
+    <div class="wrap">
+      <div class="sec-head">
+        <div class="kicker">Screenshots</div>
+        <h2>产品截图</h2>
+        <p>共享 Web UI（macOS / Android / iOS / Windows 薄壳加载同一界面）真实运行截图。</p>
+      </div>
+      <div class="shots">
+        <div class="shot">
+          <img src="assets/screenshots/01-chat-home.png" alt="PocketAgent Web 对话首页：多会话侧栏、快捷指令与输入区" loading="lazy" />
+          <p>Web 对话首页 · 多会话并发隔离</p>
+        </div>
+        <div class="shot">
+          <img src="assets/screenshots/02-conversation.png" alt="对话示例：查询日程空档并创建评审日程与出发提醒，随后设置每周五写周报周期提醒" loading="lazy" />
+          <p>自然语言交代事务 · 日程与周期提醒</p>
+        </div>
+        <div class="shot">
+          <img src="assets/screenshots/03-persona.png" alt="懂我的画像：三层个人记忆库，展示核心画像与人物偏好，支持查看演变与彻底遗忘" loading="lazy" />
+          <p>「懂我的画像」· 记忆可演变、可遗忘</p>
+        </div>
+        <div class="shot">
+          <img src="assets/screenshots/04-settings.png" alt="模型与连接设置：多模型槽位配置、公网穿透与访问口令管理" loading="lazy" />
+          <p>模型与连接 · 五档槽位与隧道穿透</p>
+        </div>
+      </div>
+      <div class="shots" style="margin-top:16px;">
+        <div class="shot phone">
+          <img src="assets/screenshots/05-mobile-chat.png" alt="移动端对话界面：窄屏自适应布局，底部导航切换对话、管家、画像与设置" loading="lazy" />
+          <p>移动端窄屏自适应（390px）</p>
+        </div>
       </div>
     </div>
   </section>
@@ -471,6 +519,8 @@
         <div class="card"><div class="icon green">🖥️</div><h3>macOS 桌面端</h3><p>原生 Swift 薄壳（~150KB）：菜单栏常驻、<code>⌥ Space</code> 随手唤起、粘贴截图直传视觉模型、联动系统日历与提醒。</p></div>
         <div class="card"><div class="icon orange">📱</div><h3>Android 移动端</h3><p>轻量 APK：剪贴板智能配网、拍照识图、系统分享接收、锁屏通知，以及远程审批卡片——电脑跑任务，手机点「允许」。</p></div>
         <div class="card"><div class="icon red">🌐</div><h3>共享 Web UI</h3><p><code>pnpm serve</code> 提供 SSE 实时推送 + <code>GET /sync</code> 快照双轨同步，窄屏自适应，断线可从快照恢复。</p></div>
+        <div class="card"><div class="icon green">🍎</div><h3>iOS 移动端</h3><p>UIKit + WKWebView 薄壳：智能剪贴板配网、口令 401 回配置页、原生错误重试覆盖层；源码交付，模拟器一键构建。</p></div>
+        <div class="card"><div class="icon">🪟</div><h3>Windows 桌面端</h3><p>.NET 8 + WebView2 薄壳：深色原生配置窗、智能粘贴、单实例与错误重试面板；<code>dotnet publish</code> 产出单文件 exe。</p></div>
         <div class="card"><div class="icon">🐳</div><h3>Docker + 隧道</h3><p>仓库内置 <code>Dockerfile</code> / <code>docker-compose.yml</code>，支持 Cloudflare Named Tunnel 固定域名公网可达（真实部署验收进行中）。</p></div>
         <div class="card"><div class="icon green">🏠</div><h3>端云节点</h3><p>云端只代理不执行：家里 Mac 主动出站连接，日历 / 提醒 / 知识库在本机真实权限沙箱内执行，离线立即失败不排队。</p></div>
       </div>
