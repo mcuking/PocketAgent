@@ -63,6 +63,37 @@ import {
   type DeferredDecision,
 } from "./deferred-checkpoints.js";
 import type { ApprovalTicket } from "./approvals.js";
+import { ToolRegistry } from "./tools.js";
+import { PermissionManager } from "./permissions.js";
+
+/**
+ * 投机草稿任务只挂只读工具：写文件/改文件/跑命令这类有副作用的东西根本不进注册表，
+ * 模型想调也只会得到「没有此工具」——这是程序强制，不靠提示词自觉（DRAFT-01）。
+ */
+const SPECULATIVE_READONLY_TOOLS = new Set([
+  "read_file",
+  "list_dir",
+  "memory_search",
+  "vault_list",
+  "vault_search",
+  "vault_read",
+  "load_skill",
+  "web_search",
+  "web_fetch",
+]);
+
+/**
+ * 投机任务的权限包装：策略判定（allow/deny、危险命令黑名单、会话级放行）与原实例完全一致，
+ * 但审批回调被强制换成「立即拒绝」——草稿在后台静默试做，没有确认通道，
+ * 任何 ask 级工具立即按拒绝返回，绝不弹窗、绝不产生 deferred 票据。
+ * 以原型克隆实现：只替换审批回调，策略表与会话放行集合仍共享同一事实来源。
+ */
+function speculativePermissions(base: PermissionManager): PermissionManager {
+  const wrapped = Object.assign(Object.create(PermissionManager.prototype) as PermissionManager, base);
+  wrapped.setApprovalHandler(async () => "deny");
+  wrapped.setBlockingApprovalHandler(async () => "deny");
+  return wrapped;
+}
 
 /** program = 程序分发（默认，兼容脚本）；llm = 常驻模型调度会话 */
 export type RouterMode = "program" | "llm";
@@ -291,7 +322,13 @@ export class Router {
    * 它不是任务表的影子——任务表记"干了没"，这里记"这份结果算不算数"。
    * 分开的理由是采用率天然很低：大部分投机注定被丢掉，不该污染任务表。
    */
-  readonly drafts = new DraftStore();
+  readonly drafts = new DraftStore(undefined, undefined, (draft) => {
+    // 容量淘汰挤出草稿时，还在跑的关联任务一并停掉，别让它空跑
+    const task = this.tasks.get(draft.taskId);
+    if (task && (task.status === "running" || task.status === "queued" || task.status === "blocked")) {
+      this.abortTask(task.id, "投机草稿超出上限被淘汰");
+    }
+  });
   /** 每个任务的进展留痕：监督者靠它判断「有没有实质进展」 */
   private traces = new Map<string, TaskTrace>();
   /** 每个任务的立即指示通道：纠偏下一步生效，不排队等这一轮结束 */
@@ -1722,9 +1759,27 @@ export class Router {
       ruleIds,
       at: Date.now(),
     };
-    this.taskOpts.set(task.id, {});
+    this.taskOpts.set(task.id, this.speculativeRunOpts());
     this.pump();
     return { draft, task };
+  }
+
+  /**
+   * 投机任务的下发参数：只读工具白名单 + 任何 ask 立即拒绝的权限包装，
+   * 覆盖 runTaskExclusive 合并时 agentDefaults 里的全量工具与交互审批。
+   * 未挂工具/权限的调用点（纯文本 Worker）保持空对象，行为不变。
+   */
+  private speculativeRunOpts(): RunOptions {
+    const opts: RunOptions = {};
+    if (this.agentDefaults.registry) {
+      opts.registry = new ToolRegistry(
+        this.agentDefaults.registry.list().filter((t) => SPECULATIVE_READONLY_TOOLS.has(t.name)),
+      );
+    }
+    if (this.agentDefaults.permissions) {
+      opts.permissions = speculativePermissions(this.agentDefaults.permissions);
+    }
+    return opts;
   }
 
   /**
@@ -1742,6 +1797,12 @@ export class Router {
     if (task) {
       task.hidden = false; // 转正：从此是一件真的发生过的事
       task.speculative = false;
+      // 草稿期间被隔离的问答在此刻补进会话历史并落盘：采用了，它就算数
+      const hist = this.historyFor(task.threadId);
+      hist.push({ role: "user", content: task.goal });
+      hist.push({ role: "assistant", content: task.result ?? "" });
+      this.histories.set(task.threadId, hist);
+      this.sessions?.save(task.threadId, hist);
       this.emit(task);
       this.notifyRouter(task);
     }
@@ -1761,7 +1822,11 @@ export class Router {
   expireDrafts(): number {
     const gone = this.drafts.expire();
     for (const draft of gone) {
-      if (draft.status === "running") this.abortTask(draft.taskId);
+      // expire() 已把草稿状态改成 dropped：要不要停任务得查任务表，不能看草稿状态
+      const task = this.tasks.get(draft.taskId);
+      if (task && (task.status === "running" || task.status === "queued" || task.status === "blocked")) {
+        this.abortTask(task.id, "投机草稿超期丢弃");
+      }
     }
     return gone.length;
   }
@@ -2170,13 +2235,17 @@ export class Router {
       task.status = "done";
       task.waitingFor = undefined;
 
-      history.push({ role: "user", content: task.goal });
-      history.push({ role: "assistant", content: task.result });
-      // 不再按条数截断：体积控制交给下一次任务开始前的 compactThread，
-      // 这里存完整历史，压缩产生的摘要才能稳定复用（不至于每次重写）
-      this.histories.set(task.threadId, history);
-      // 子任务会话只是并行执行的内部切片，不落盘，避免污染 /sessions 列表
-      if (!task.hidden) this.sessions?.save(task.threadId, history);
+      // 投机草稿未采用前不算数：目标与结果都不进会话历史（内存与磁盘都不留），
+      // 等 adoptDraft 转正时再把这一轮问答补写回去
+      if (!task.speculative) {
+        history.push({ role: "user", content: task.goal });
+        history.push({ role: "assistant", content: task.result });
+        // 不再按条数截断：体积控制交给下一次任务开始前的 compactThread，
+        // 这里存完整历史，压缩产生的摘要才能稳定复用（不至于每次重写）
+        this.histories.set(task.threadId, history);
+        // 子任务会话只是并行执行的内部切片，不落盘，避免污染 /sessions 列表
+        if (!task.hidden) this.sessions?.save(task.threadId, history);
+      }
       // program 形态下消息不经过常驻 RouterSession，在这里补齐后台隐式提炼
       if (this.mode !== "llm" && !task.hidden && !task.speculative) {
         this.emitReply(task.threadId, task.result);

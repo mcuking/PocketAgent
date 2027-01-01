@@ -50,6 +50,8 @@ export class DraftStore {
   constructor(
     private readonly ttlMs = DRAFT_TTL_MS,
     private readonly limit = DEFAULT_DRAFT_LIMIT,
+    /** 容量淘汰挤出最老草稿时通知调用方（Router 据此停掉还在跑的关联任务） */
+    private readonly onEvict?: (draft: Draft) => void,
   ) {}
 
   open(input: { threadId: string; goal: string; taskId: string; ruleIds?: string[] }): Draft {
@@ -131,6 +133,8 @@ export class DraftStore {
       if (!oldest) return;
       oldest.status = "dropped";
       this.drafts.delete(oldest.id);
+      // 被挤出去的草稿可能还在后台跑：交给调用方把任务停掉，别白烧算力
+      this.onEvict?.(oldest);
     }
   }
 }
