@@ -1,0 +1,580 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>PocketAgent — 懂你的全场景随身个人助理</title>
+<meta name="description" content="PocketAgent：基于 Super-agent 模式的本地优先个人助理。常驻 Router 协调隔离 Worker，多模型分层路由，三层个人记忆，全双工后台作业，远程延迟审批，主动式管家，macOS / Android 原生薄壳。" />
+<style>
+  :root {
+    --bg: #0b0f17;
+    --bg-soft: #101623;
+    --card: #131b2b;
+    --card-hover: #18223a;
+    --border: #223052;
+    --text: #e8edf6;
+    --muted: #93a1ba;
+    --accent: #5b8cff;
+    --accent-2: #38d9a9;
+    --accent-3: #ffb35c;
+    --danger: #ff6b81;
+    --radius: 14px;
+    --max: 1120px;
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif;
+    line-height: 1.7;
+    overflow-x: hidden;
+  }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .wrap { max-width: var(--max); margin: 0 auto; padding: 0 20px; }
+
+  /* ---------- Nav ---------- */
+  header {
+    position: sticky; top: 0; z-index: 50;
+    background: rgba(11, 15, 23, 0.82);
+    backdrop-filter: blur(12px);
+    border-bottom: 1px solid var(--border);
+  }
+  .nav { display: flex; align-items: center; justify-content: space-between; height: 60px; }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 18px; color: var(--text); }
+  .brand:hover { text-decoration: none; }
+  .brand .logo {
+    width: 30px; height: 30px; border-radius: 8px;
+    background: linear-gradient(135deg, var(--accent), var(--accent-2));
+    display: inline-flex; align-items: center; justify-content: center;
+    font-size: 15px; font-weight: 800; color: #06101f;
+  }
+  .nav-links { display: flex; align-items: center; gap: 22px; font-size: 14px; }
+  .nav-links a { color: var(--muted); }
+  .nav-links a:hover { color: var(--text); text-decoration: none; }
+  .nav-cta {
+    padding: 7px 16px; border-radius: 999px; font-weight: 600;
+    background: var(--accent); color: #06101f !important;
+  }
+  .nav-cta:hover { background: #74a0ff; }
+  .nav-toggle { display: none; background: none; border: 1px solid var(--border); border-radius: 8px; color: var(--text); padding: 6px 10px; font-size: 16px; cursor: pointer; }
+
+  /* ---------- Hero ---------- */
+  .hero { padding: 88px 0 64px; text-align: center; position: relative; }
+  .hero::before {
+    content: ""; position: absolute; inset: -120px 0 auto; height: 480px;
+    background:
+      radial-gradient(560px 260px at 22% 30%, rgba(91, 140, 255, 0.18), transparent 70%),
+      radial-gradient(520px 240px at 78% 24%, rgba(56, 217, 169, 0.14), transparent 70%);
+    pointer-events: none;
+  }
+  .hero > * { position: relative; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 8px;
+    border: 1px solid var(--border); border-radius: 999px;
+    padding: 5px 14px; font-size: 13px; color: var(--muted);
+    background: rgba(19, 27, 43, 0.7);
+  }
+  .badge .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent-2); }
+  .hero h1 {
+    margin: 22px auto 16px; max-width: 760px;
+    font-size: clamp(30px, 5.4vw, 52px); line-height: 1.22; font-weight: 800;
+    letter-spacing: -0.5px;
+  }
+  .hero h1 .grad {
+    background: linear-gradient(92deg, var(--accent), var(--accent-2));
+    -webkit-background-clip: text; background-clip: text; color: transparent;
+  }
+  .hero .lead { max-width: 720px; margin: 0 auto; color: var(--muted); font-size: clamp(15px, 2.4vw, 18px); }
+  .hero-actions { margin-top: 32px; display: flex; gap: 14px; justify-content: center; flex-wrap: wrap; }
+  .btn {
+    display: inline-flex; align-items: center; gap: 8px;
+    padding: 12px 24px; border-radius: 10px; font-weight: 650; font-size: 15px;
+    border: 1px solid transparent; transition: transform 0.12s ease, background 0.15s ease;
+  }
+  .btn:hover { text-decoration: none; transform: translateY(-1px); }
+  .btn-primary { background: var(--accent); color: #06101f; }
+  .btn-primary:hover { background: #74a0ff; }
+  .btn-ghost { border-color: var(--border); color: var(--text); background: rgba(19, 27, 43, 0.6); }
+  .btn-ghost:hover { border-color: var(--accent); }
+  .hero-stats { margin-top: 44px; display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; }
+  .stat {
+    border: 1px solid var(--border); background: var(--card);
+    border-radius: var(--radius); padding: 12px 20px; text-align: left; min-width: 150px;
+  }
+  .stat b { display: block; font-size: 20px; color: var(--text); }
+  .stat span { font-size: 12.5px; color: var(--muted); }
+
+  /* ---------- Sections ---------- */
+  section { padding: 72px 0; }
+  .sec-head { text-align: center; margin-bottom: 44px; }
+  .sec-head .kicker { color: var(--accent-2); font-size: 13.5px; font-weight: 700; letter-spacing: 2px; text-transform: uppercase; }
+  .sec-head h2 { font-size: clamp(24px, 4vw, 34px); margin: 10px 0 12px; letter-spacing: -0.3px; }
+  .sec-head p { color: var(--muted); max-width: 680px; margin: 0 auto; font-size: 15.5px; }
+
+  .grid { display: grid; gap: 16px; }
+  .grid.cols-4 { grid-template-columns: repeat(4, 1fr); }
+  .grid.cols-3 { grid-template-columns: repeat(3, 1fr); }
+  .grid.cols-2 { grid-template-columns: repeat(2, 1fr); }
+  .card {
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: var(--radius); padding: 22px;
+    transition: background 0.15s ease, border-color 0.15s ease, transform 0.12s ease;
+  }
+  .card:hover { background: var(--card-hover); border-color: #31456f; transform: translateY(-2px); }
+  .card .icon {
+    width: 40px; height: 40px; border-radius: 10px; margin-bottom: 14px;
+    display: inline-flex; align-items: center; justify-content: center;
+    background: rgba(91, 140, 255, 0.12); color: var(--accent); font-size: 20px; font-weight: 700;
+  }
+  .card .icon.green { background: rgba(56, 217, 169, 0.12); color: var(--accent-2); }
+  .card .icon.orange { background: rgba(255, 179, 92, 0.12); color: var(--accent-3); }
+  .card .icon.red { background: rgba(255, 107, 129, 0.12); color: var(--danger); }
+  .card h3 { font-size: 16.5px; margin-bottom: 8px; }
+  .card p { color: var(--muted); font-size: 14px; line-height: 1.65; }
+  .card .tag { display: inline-block; margin-top: 10px; font-size: 12px; color: var(--accent-2); border: 1px solid rgba(56,217,169,0.35); border-radius: 999px; padding: 2px 10px; }
+
+  /* pain points */
+  .pain { background: var(--bg-soft); border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }
+  .pain .grid { grid-template-columns: repeat(4, 1fr); }
+  .pain .card b { color: var(--danger); display: block; margin-bottom: 6px; font-size: 15px; }
+  .pain .card p { font-size: 13.5px; }
+
+  /* architecture */
+  .arch-diagram {
+    background: #fff; border-radius: var(--radius); padding: 18px;
+    border: 1px solid var(--border);
+  }
+  .arch-diagram img { width: 100%; height: auto; display: block; border-radius: 8px; }
+  .arch-note { text-align: center; color: var(--muted); font-size: 13.5px; margin-top: 14px; }
+  .layers { margin-top: 36px; display: grid; gap: 10px; }
+  .layer {
+    display: grid; grid-template-columns: 44px 200px 1fr; gap: 14px; align-items: center;
+    background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 13px 18px;
+  }
+  .layer .num {
+    width: 34px; height: 34px; border-radius: 8px; font-weight: 800;
+    display: inline-flex; align-items: center; justify-content: center;
+    background: rgba(91, 140, 255, 0.12); color: var(--accent);
+  }
+  .layer b { font-size: 14.5px; }
+  .layer span { color: var(--muted); font-size: 13.5px; }
+
+  /* timeline */
+  .timeline { position: relative; margin: 0 auto; max-width: 760px; }
+  .timeline::before {
+    content: ""; position: absolute; left: 21px; top: 8px; bottom: 8px;
+    width: 2px; background: linear-gradient(var(--accent), var(--accent-2)); opacity: 0.5;
+  }
+  .tl-item { position: relative; padding: 0 0 26px 62px; }
+  .tl-item:last-child { padding-bottom: 0; }
+  .tl-item .tl-num {
+    position: absolute; left: 0; top: 0;
+    width: 44px; height: 44px; border-radius: 50%;
+    background: var(--card); border: 2px solid var(--accent);
+    display: flex; align-items: center; justify-content: center;
+    font-weight: 800; color: var(--accent); font-size: 16px; z-index: 1;
+  }
+  .tl-item h3 { font-size: 16px; margin-bottom: 4px; }
+  .tl-item p { color: var(--muted); font-size: 14px; }
+  .tl-item code { font-size: 12.5px; }
+
+  /* table */
+  .table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: var(--radius); }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; min-width: 640px; }
+  th, td { padding: 12px 16px; text-align: left; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { background: var(--bg-soft); color: var(--muted); font-size: 13px; font-weight: 600; white-space: nowrap; }
+  tr:last-child td { border-bottom: none; }
+  td code { font-size: 12.5px; }
+  .perm { font-size: 12px; padding: 2px 10px; border-radius: 999px; white-space: nowrap; }
+  .perm.allow { color: var(--accent-2); border: 1px solid rgba(56,217,169,0.4); }
+  .perm.ask { color: var(--accent-3); border: 1px solid rgba(255,179,92,0.4); }
+
+  code {
+    background: rgba(91, 140, 255, 0.1); color: #a8c3ff;
+    padding: 1px 6px; border-radius: 6px;
+    font-family: "SF Mono", Menlo, Consolas, monospace;
+  }
+  pre {
+    background: #0d1320; border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 20px; overflow-x: auto; font-size: 13.5px; line-height: 1.7;
+    font-family: "SF Mono", Menlo, Consolas, monospace; color: #c9d6ee;
+  }
+  pre .cm { color: #5b6b8c; }
+  pre .cmd { color: var(--accent-2); }
+
+  /* honesty */
+  .honest { background: var(--bg-soft); border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }
+  .honest .callout {
+    border: 1px solid rgba(255, 179, 92, 0.4); background: rgba(255, 179, 92, 0.06);
+    border-radius: var(--radius); padding: 24px;
+  }
+  .honest h3 { color: var(--accent-3); margin-bottom: 10px; font-size: 17px; }
+  .honest ul { margin: 0 0 0 20px; color: var(--muted); font-size: 14px; }
+  .honest li { margin-bottom: 6px; }
+
+  footer { border-top: 1px solid var(--border); padding: 40px 0 56px; color: var(--muted); font-size: 13.5px; }
+  .foot-grid { display: flex; justify-content: space-between; gap: 24px; flex-wrap: wrap; }
+  .foot-grid b { color: var(--text); display: block; margin-bottom: 8px; font-size: 14px; }
+  .foot-grid a { display: block; color: var(--muted); margin-bottom: 6px; }
+  .foot-grid a:hover { color: var(--text); text-decoration: none; }
+  .copyright { margin-top: 32px; text-align: center; color: #5b6b8c; }
+
+  /* responsive */
+  @media (max-width: 900px) {
+    .grid.cols-4 { grid-template-columns: repeat(2, 1fr); }
+    .grid.cols-3 { grid-template-columns: repeat(2, 1fr); }
+    .pain .grid { grid-template-columns: repeat(2, 1fr); }
+    .layer { grid-template-columns: 44px 1fr; }
+    .layer span { grid-column: 2; }
+  }
+  @media (max-width: 640px) {
+    .nav-links {
+      display: none; position: absolute; top: 60px; left: 0; right: 0;
+      flex-direction: column; align-items: flex-start; gap: 0;
+      background: var(--bg-soft); border-bottom: 1px solid var(--border); padding: 8px 20px 16px;
+    }
+    .nav-links.open { display: flex; }
+    .nav-links a { padding: 10px 0; width: 100%; }
+    .nav-cta { margin-top: 8px; }
+    .nav-toggle { display: block; }
+    section { padding: 52px 0; }
+    .hero { padding: 56px 0 44px; }
+    .grid.cols-4, .grid.cols-3, .grid.cols-2, .pain .grid { grid-template-columns: 1fr; }
+    .hero-stats { gap: 10px; }
+    .stat { min-width: calc(50% - 10px); }
+    .timeline::before { left: 19px; }
+    .tl-item { padding-left: 54px; }
+    .tl-item .tl-num { width: 40px; height: 40px; font-size: 14px; }
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="wrap nav">
+    <a class="brand" href="#top"><span class="logo">P</span>PocketAgent</a>
+    <button class="nav-toggle" id="navToggle" aria-label="展开导航">☰</button>
+    <nav class="nav-links" id="navLinks">
+      <a href="#features">核心功能</a>
+      <a href="#architecture">架构</a>
+      <a href="#hardening">运行时加固</a>
+      <a href="#tools">工具</a>
+      <a href="#clients">客户端</a>
+      <a href="#quickstart">快速开始</a>
+      <a class="nav-cta" href="https://github.com/mcuking/PocketAgent" target="_blank" rel="noopener">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main id="top">
+
+  <!-- ===================== Hero ===================== -->
+  <section class="hero">
+    <div class="wrap">
+      <span class="badge"><span class="dot"></span>本地优先 · 单进程 · 运行时仅 <code style="margin:0 2px;">zod</code> 一个依赖</span>
+      <h1>懂你的<span class="grad">全场景随身</span>个人助理</h1>
+      <p class="lead">
+        基于 Super-agent 模式：常驻 <b>Router</b> 协调多个并发隔离的 <b>Worker</b>，
+        内置多模型分层路由、SQLite 三层个人记忆与习惯演化引擎、生活与工作全能工具箱、早晚主动管家，
+        并提供 macOS 桌面端与 Android 移动端原生薄壳。
+      </p>
+      <div class="hero-actions">
+        <a class="btn btn-primary" href="https://github.com/mcuking/PocketAgent/releases" target="_blank" rel="noopener">📦 下载安装包</a>
+        <a class="btn btn-ghost" href="#quickstart">从源码运行 →</a>
+        <a class="btn btn-ghost" href="https://github.com/mcuking/PocketAgent" target="_blank" rel="noopener">GitHub 仓库</a>
+      </div>
+      <div class="hero-stats">
+        <div class="stat"><b>双层并发</b><span>常驻协调 + 隔离执行</span></div>
+        <div class="stat"><b>五档模型</b><span>fast→reasoning 分层路由</span></div>
+        <div class="stat"><b>三层记忆</b><span>画像·情景·人物偏好</span></div>
+        <div class="stat"><b>547 项</b><span>离线自动化回归测试</span></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===================== Pain points ===================== -->
+  <section class="pain">
+    <div class="wrap">
+      <div class="sec-head">
+        <div class="kicker">Why</div>
+        <h2>为什么做 PocketAgent</h2>
+        <p>传统单会话聊天 Agent 受制于四个瓶颈，PocketAgent 从架构层面逐一化解。</p>
+      </div>
+      <div class="grid">
+        <div class="card"><b>同步阻塞</b><p>一次只干一件事，慢命令把对话框卡死 → 常驻 Router + 全双工后台作业，前台零阻塞。</p></div>
+        <div class="card"><b>上下文污染</b><p>工作与生活堆在一个会话互相干扰 → 多会话物理隔离，跨会话真正并发。</p></div>
+        <div class="card"><b>被动失忆</b><p>重启或截断就忘了你的习惯 → 三层记忆自动沉淀，跨 Run 记忆文件每轮注入。</p></div>
+        <div class="card"><b>困在终端</b><p>出门无法看进度、批审批 → macOS / Android 薄壳 + 远程审批卡片随手放行。</p></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===================== Features ===================== -->
+  <section id="features">
+    <div class="wrap">
+      <div class="sec-head">
+        <div class="kicker">Features</div>
+        <h2>八大核心功能</h2>
+        <p>所有能力运行在一个 Node.js 进程内，状态全部落在本地 <code>~/.pocketagent</code>。</p>
+      </div>
+      <div class="grid cols-4">
+        <div class="card">
+          <div class="icon">⚡</div>
+          <h3>双层并发调度</h3>
+          <p>常驻 Router 理解意图、批处理积压事件；一句话小事当场直答，复杂任务派给隔离 Worker。同会话严格串行、跨会话并行，唯一 <code>runTask</code> 入口从程序上杜绝重叠执行。</p>
+        </div>
+        <div class="card">
+          <div class="icon green">🧠</div>
+          <h3>多模型分层路由</h3>
+          <p>原生适配 OpenAI / Responses / Anthropic 三大协议，按 <code>fast / smart / reasoning / vision / local</code> 五档角色自动选模，主备模型链 429/5xx 无感容灾。</p>
+        </div>
+        <div class="card">
+          <div class="icon orange">💾</div>
+          <h3>三层个人记忆</h3>
+          <p>SQLite L1 核心画像 / L2 情景时间轴 / L3 人物偏好，中英双字 FTS5 + 本地向量混合检索；习惯改变自动触发 <code>superseded_by</code> 演化链，可查看历史或一键遗忘。</p>
+        </div>
+        <div class="card">
+          <div class="icon red">🛡️</div>
+          <h3>权限与远程审批</h3>
+          <p>路径沙箱 + 高危命令黑名单 + allow/ask/deny 三态权限；敏感操作挂起为持久票据，手机上点「允许」后经检查点恢复同一任务，绝不中断其他会话。</p>
+        </div>
+        <div class="card">
+          <div class="icon green">🔁</div>
+          <h3>全双工后台作业</h3>
+          <p>长命令秒回 job_id 后台执行，Worker 按归属等待结果回注，不空耗推理步数；进程组整体清理不留孤儿，作业表自动封顶。</p>
+        </div>
+        <div class="card">
+          <div class="icon">👁️</div>
+          <h3>模型判官 Watchdog</h3>
+          <p>CLI 与 serve 双入口巡检：无进展任务由独立模型判官裁决 continue / steer / abort，硬超时直接兜底；判官走无交互权限，绝不弹审批打扰你。</p>
+        </div>
+        <div class="card">
+          <div class="icon orange">🌅</div>
+          <h3>主动式管家</h3>
+          <p>早间简报、晚间复盘、长期目标心跳巡检；<code>23:00–08:00</code> 免打扰静默入盒，隔夜积压合并入早报；ICS/RSS 订阅 + Bark/飞书/企微/Telegram 外推。</p>
+        </div>
+        <div class="card">
+          <div class="icon red">🧰</div>
+          <h3>全能工具生态</h3>
+          <p>日程排程、GTD 待办、随手记账、多知识库挂载、联网检索（SSRF 预检）、Markdown 技能包、Office/PDF 直读、标准 MCP 客户端、macOS 日历/提醒联动。</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===================== Architecture ===================== -->
+  <section id="architecture" class="pain">
+    <div class="wrap">
+      <div class="sec-head">
+        <div class="kicker">Architecture</div>
+        <h2>Always-on 五原语架构</h2>
+        <p>Run 由事件与定时唤醒，先落盘再执行；记忆跨 Run 注入；工具调用统一过权限闸门；主动外推经持久发件箱投递。</p>
+      </div>
+      <div class="arch-diagram">
+        <img src="assets/pocketagent-always-on.svg" alt="PocketAgent Always-on 架构总览：事件收件箱、定时器、记忆、权限、外推发件箱五原语视角的当前实现" loading="lazy" />
+      </div>
+      <p class="arch-note">当前实现总览（五原语视角）· <a href="https://github.com/mcuking/PocketAgent/blob/main/spec/architecture/overview.md" target="_blank" rel="noopener">架构蓝图与不变量</a></p>
+      <div class="layers">
+        <div class="layer"><span class="num">1</span><b>多端交互与连接</b><span>CLI · Web · macOS · Android · Cloudflare 隧道 · HTTP/SSE/Sync 统一网关</span></div>
+        <div class="layer"><span class="num">2</span><b>准入、事件与账本</b><span>IntakeGate 三档准入 · triggerId 幂等 · 持久 Run Inbox · 只读投机草稿</span></div>
+        <div class="layer"><span class="num">3</span><b>常驻协调调度</b><span>Router + RouterSession 按会话主干 · 上下文压缩 · 计划/派单/追改</span></div>
+        <div class="layer"><span class="num">4</span><b>隔离执行与监督</b><span>ReActWorker · 全双工 Job · 延迟审批检查点 · Watchdog 模型判官</span></div>
+        <div class="layer"><span class="num">5</span><b>主动管家与触发</b><span>早晚简报 · 目标心跳 · 免打扰冷却 · ICS/RSS · 持久 Outbox 外推</span></div>
+        <div class="layer"><span class="num">6</span><b>安全护栏与工具</b><span>PermissionManager · ApprovalBroker · 知识库/网络/MCP/macOS 工具</span></div>
+        <div class="layer"><span class="num">7</span><b>模型记忆与存储</b><span>ModelHub 角色路由 · SQLite 三层记忆 · Run Memory 文件层 · 原子快照</span></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===================== Lifecycle ===================== -->
+  <section>
+    <div class="wrap">
+      <div class="sec-head">
+        <div class="kicker">Lifecycle</div>
+        <h2>一条消息的生命周期</h2>
+        <p>从你按下发送到结果回到掌心，每一步都有程序护栏。</p>
+      </div>
+      <div class="timeline">
+        <div class="tl-item"><div class="tl-num">1</div><h3>准入判定</h3><p>IntakeGate 按身份与策略判定放行强度（explicit / inferred / none），留下 Mandate 凭据——程序判定，不靠"模型觉得可以"。</p></div>
+        <div class="tl-item"><div class="tl-num">2</div><h3>幂等落盘</h3><p>事件携带 <code>triggerId</code> 去重，先写持久 Inbox 为 pending、批次成功才 done，崩溃重启可重放（至少一次）。</p></div>
+        <div class="tl-item"><div class="tl-num">3</div><h3>协调派单</h3><p>RouterSession 合并积压事件、注入你的画像与技能目录；简单事直答，复杂事 <code>dispatch_worker</code>，并带来源会话近期对话背景。</p></div>
+        <div class="tl-item"><div class="tl-num">4</div><h3>串行执行</h3><p>同会话任务经唯一 <code>runTask</code> 入口严格串行；不同会话并行互不干扰。</p></div>
+        <div class="tl-item"><div class="tl-num">5</div><h3>异步作业</h3><p>长命令后台化为 Job，结果异步回注；Worker 等待自己的作业不占会话。</p></div>
+        <div class="tl-item"><div class="tl-num">6</div><h3>审批挂起与恢复</h3><p>敏感工具挂起为持久票据 + ReAct 检查点，Worker 释放；你在手机点「允许」后恢复同一任务，已完成调用不重放。</p></div>
+        <div class="tl-item"><div class="tl-num">7</div><h3>双轨同步输出</h3><p>SSE 实时推送 + <code>GET /sync</code> 快照轮询，断线可从快照恢复；运行中任务带 <code>recentSteps</code> 步骤轨迹。</p></div>
+        <div class="tl-item"><div class="tl-num">8</div><h3>记忆沉淀</h3><p>后台 fast 模型无感提炼偏好写入 SQLite；任务进度与已报告清单自动记入 <code>run-memory/</code> 人类可读文件，下轮自动注入。</p></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===================== Hardening ===================== -->
+  <section id="hardening" class="pain">
+    <div class="wrap">
+      <div class="sec-head">
+        <div class="kicker">Hardening</div>
+        <h2>常驻运行时加固</h2>
+        <p>围绕 7×24 常驻的隔离、治理与恢复能力，全部由程序强制而非模型自觉。</p>
+      </div>
+      <div class="grid cols-3">
+        <div class="card"><h3>🔐 权限按会话隔离</h3><p>「本会话总是允许」按 threadId 键控：work 会话的授权不会放行 life 会话同名工具；重命名迁移、删会话自动回收。</p></div>
+        <div class="card"><h3>📝 投机草稿只读隔离</h3><p>后台预跑的草稿任务只挂载只读工具白名单，ask 一律立即拒绝；成功也不污染会话历史，采用才转正落盘，超期自动中止。</p></div>
+        <div class="card"><h3>🧵 会话主干物理隔离</h3><p>RouterSession 主干按 <code>router__&lt;threadId&gt;</code> 拆分，跨话题摘要不串味，删除会话可彻底剥离。</p></div>
+        <div class="card"><h3>⏸️ 延迟审批检查点</h3><p>ask 工具挂起即保存完整 ReAct 状态，Worker 立刻去干别的活；审批结果经持久事件恢复同一任务，重启、超时、取消全部失败关闭。</p></div>
+        <div class="card"><h3>📉 内存有界治理</h3><p>任务表 / 轨迹 / 作业表自动淘汰最旧完成项，维护定时器低频兜底，退出时进程组整体清理，常驻不膨胀。</p></div>
+        <div class="card"><h3>✂️ 循环内上下文折叠</h3><p>长任务每轮调模型前原地折叠早期超长工具输出（保留头尾），严守 <code>tool_call_id</code> 协议配对，小窗口模型不爆上下文。</p></div>
+        <div class="card"><h3>🚦 全链路取消传播</h3><p><code>AbortSignal</code> 贯穿作业等待与网络请求，取消立即唤醒；人为叫停与系统中止分开标记，失败任务可按 ID 重跑。</p></div>
+        <div class="card"><h3>🧭 准入配置面</h3><p><code>config.intake</code> + <code>GET/POST /intake</code> 在线调整准入策略（auto / observe / off、名单与规则），坏规则 400 拒绝，默认开箱零配置。</p></div>
+        <div class="card"><h3>🔌 MCP 会话自愈</h3><p>远端重启导致 <code>Mcp-Session-Id</code> 失效时自动重新握手（仅重试一次），永久 404 正常报错不死循环。</p></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===================== Tools ===================== -->
+  <section id="tools">
+    <div class="wrap">
+      <div class="sec-head">
+        <div class="kicker">Tooling</div>
+        <h2>内置工具与三道护栏</h2>
+        <p>每次敏感操作都经过：<b>路径与符号链接沙箱</b> → <b>高危命令黑名单</b> → <b>三态权限与审计日志</b>。</p>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>类别</th><th>工具</th><th>说明</th><th>默认权限</th></tr></thead>
+          <tbody>
+            <tr><td>个人记忆</td><td><code>memory_search / memory_upsert / memory_forget</code></td><td>混合检索、演进更新或彻底擦除三层个人记忆</td><td><span class="perm allow">allow</span></td></tr>
+            <tr><td>日程排程</td><td><code>schedule_create / schedule_list / schedule_cancel</code></td><td>持久化提醒（工作日 / 每周 / 每月 / Cron，离线错过自动补报）</td><td><span class="perm allow">allow</span></td></tr>
+            <tr><td>个人事务</td><td><code>todo_manage / goal_manage / quick_log</code></td><td>GTD 待办、长期目标进度、随手记账与健康统计</td><td><span class="perm allow">allow</span></td></tr>
+            <tr><td>联网感知</td><td><code>web_search / web_fetch</code></td><td>联网检索与网页正文净化提取（内置内网 SSRF 拦截）</td><td><span class="perm allow">allow</span></td></tr>
+            <tr><td>个人知识库</td><td><code>vault_list / vault_search / vault_read / vault_write</code></td><td>检索或归档挂载的本地笔记目录（写入需读写模式）</td><td><span class="perm allow">allow</span> <span class="perm ask">写 ask</span></td></tr>
+            <tr><td>技能模板</td><td><code>load_skill</code></td><td>按需加载 <code>~/.pocketagent/skills/*.md</code> 个人标准工作流</td><td><span class="perm allow">allow</span></td></tr>
+            <tr><td>macOS 联动</td><td><code>macos_calendar / macos_reminders</code></td><td>原生读写 macOS 系统日历与提醒事项（iCloud 同步）</td><td><span class="perm ask">ask</span></td></tr>
+            <tr><td>工作区与命令</td><td><code>read_file / write_file / edit_file / run_shell</code></td><td>文件读写与全双工后台异步命令（配套 job_output / stop_job）</td><td><span class="perm allow">读 allow</span> <span class="perm ask">写/命令 ask</span></td></tr>
+            <tr><td>MCP 生态</td><td><code>mcp__&lt;server&gt;__&lt;tool&gt;</code></td><td>自动挂载任意标准 stdio / Streamable HTTP MCP 服务工具</td><td><span class="perm ask">ask</span>（可按服务 trust）</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===================== Clients ===================== -->
+  <section id="clients" class="pain">
+    <div class="wrap">
+      <div class="sec-head">
+        <div class="kicker">Clients</div>
+        <h2>一套内核，多端触达</h2>
+        <p>薄客户端只负责呈现与触达，一切执行都在你的设备上。</p>
+      </div>
+      <div class="grid cols-3">
+        <div class="card"><div class="icon">⌨️</div><h3>交互式 CLI</h3><p><code>pnpm start</code> 即得 REPL：多会话切换、终端内联审批、<code>/steer</code> 中途纠偏、<code>/retry</code> 重跑、<code>/memory</code> 查看它眼中的你。</p></div>
+        <div class="card"><div class="icon green">🖥️</div><h3>macOS 桌面端</h3><p>原生 Swift 薄壳（~150KB）：菜单栏常驻、<code>⌥ Space</code> 随手唤起、粘贴截图直传视觉模型、联动系统日历与提醒。</p></div>
+        <div class="card"><div class="icon orange">📱</div><h3>Android 移动端</h3><p>轻量 APK：剪贴板智能配网、拍照识图、系统分享接收、锁屏通知，以及远程审批卡片——电脑跑任务，手机点「允许」。</p></div>
+        <div class="card"><div class="icon red">🌐</div><h3>共享 Web UI</h3><p><code>pnpm serve</code> 提供 SSE 实时推送 + <code>GET /sync</code> 快照双轨同步，窄屏自适应，断线可从快照恢复。</p></div>
+        <div class="card"><div class="icon">🐳</div><h3>Docker + 隧道</h3><p>仓库内置 <code>Dockerfile</code> / <code>docker-compose.yml</code>，支持 Cloudflare Named Tunnel 固定域名公网可达（真实部署验收进行中）。</p></div>
+        <div class="card"><div class="icon green">🏠</div><h3>端云节点</h3><p>云端只代理不执行：家里 Mac 主动出站连接，日历 / 提醒 / 知识库在本机真实权限沙箱内执行，离线立即失败不排队。</p></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===================== Quickstart ===================== -->
+  <section id="quickstart">
+    <div class="wrap">
+      <div class="sec-head">
+        <div class="kicker">Quickstart</div>
+        <h2>三分钟跑起来</h2>
+        <p>需要 Node.js ≥ 22；所有状态写入 <code>~/.pocketagent</code>，与代码目录物理隔离。</p>
+      </div>
+      <div class="grid cols-2">
+        <div>
+          <pre><span class="cm"># 克隆并安装</span>
+<span class="cmd">git clone</span> https://github.com/mcuking/PocketAgent.git
+<span class="cmd">cd</span> PocketAgent && <span class="cmd">pnpm install</span>
+
+<span class="cm"># 配置模型 Key（写入 ~/.pocketagent/.env）</span>
+DEEPSEEK_API_KEY=sk-xxxx
+ANTHROPIC_API_KEY=sk-ant-xxxx
+
+<span class="cm"># 终端对话</span>
+<span class="cmd">pnpm start</span>
+
+<span class="cm"># HTTP 服务 + Web 界面（默认 127.0.0.1:4318）</span>
+<span class="cmd">pnpm serve</span></pre>
+        </div>
+        <div>
+          <pre><span class="cm"># 编译并安装 macOS 桌面应用</span>
+<span class="cmd">pnpm app:mac:install</span>
+
+<span class="cm"># 编译并签名 Android APK</span>
+<span class="cmd">pnpm app:android</span>
+
+<span class="cm"># Docker 常驻 + Cloudflare 固定域名</span>
+install -d -m 700 pocketagent-data
+<span class="cm"># 写入 POCKETAGENT_TOKEN 后：</span>
+<span class="cmd">docker compose up -d --build</span>
+
+<span class="cm"># Mac 出站节点：把日历/提醒/知识库留给本机执行</span>
+<span class="cmd">node</span> dist/cli.js node --connect https://&lt;你的域名&gt; \
+  --token-file ~/.pocketagent/node-token</pre>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===================== Honesty ===================== -->
+  <section class="honest">
+    <div class="wrap">
+      <div class="callout">
+        <h3>⚠️ 诚实边界：已验证与未验证</h3>
+        <ul>
+          <li>当前有 <b>547 项离线自动化测试</b>通过（临时目录 / 假模型 / 回环 HTTP），覆盖准入、串行、权限、延迟审批恢复、记忆等核心契约。</li>
+          <li><b>尚未验收</b>：真实云主机 Docker 构建与 Cloudflare 隧道、跨公网 Mac 节点与真实 osascript、Android 真机构建与完整分享分支、真实 ICS/RSS 源与 Bark/飞书/企微/Telegram 实际送达、真实 embedding 供应商召回质量。</li>
+          <li>持久化是单文件原子写 + 至少一次恢复，<b>不承诺</b>跨文件事务、跨进程锁或恰好一次语义；离线立即失败，不排队。</li>
+          <li>出站网络检查是预检，不能宣称防御全部 SSRF / DNS rebinding / 提示注入。</li>
+        </ul>
+        <p style="margin-top:14px; font-size:13.5px; color:var(--muted);">完整的边界清单见仓库 <a href="https://github.com/mcuking/PocketAgent/blob/main/spec/architecture/overview.md" target="_blank" rel="noopener">架构蓝图「已知缺口」</a>与 <a href="https://github.com/mcuking/PocketAgent/tree/main/spec/issues/ideas" target="_blank" rel="noopener">IDEA 验证计划</a>。</p>
+      </div>
+    </div>
+  </section>
+
+</main>
+
+<footer>
+  <div class="wrap">
+    <div class="foot-grid">
+      <div>
+        <b>PocketAgent</b>
+        <a href="https://github.com/mcuking/PocketAgent" target="_blank" rel="noopener">GitHub 仓库</a>
+        <a href="https://github.com/mcuking/PocketAgent/releases" target="_blank" rel="noopener">Releases 下载</a>
+        <a href="https://github.com/mcuking/PocketAgent#下载与快速安装" target="_blank" rel="noopener">安装文档</a>
+      </div>
+      <div>
+        <b>工程文档</b>
+        <a href="https://github.com/mcuking/PocketAgent/blob/main/spec/architecture/overview.md" target="_blank" rel="noopener">架构蓝图</a>
+        <a href="https://github.com/mcuking/PocketAgent/tree/main/spec/specs" target="_blank" rel="noopener">行为契约 SPEC</a>
+        <a href="https://github.com/mcuking/PocketAgent/tree/main/spec/decisions" target="_blank" rel="noopener">架构决定 ADR</a>
+      </div>
+      <div>
+        <b>深入阅读</b>
+        <a href="https://github.com/mcuking/PocketAgent/blob/main/README.md" target="_blank" rel="noopener">README</a>
+        <a href="https://github.com/mcuking/PocketAgent/blob/main/AGENTS.md" target="_blank" rel="noopener">AGENTS.md 工程红线</a>
+        <a href="https://github.com/mcuking/PocketAgent/blob/main/spec/INDEX.md" target="_blank" rel="noopener">记录索引</a>
+      </div>
+    </div>
+    <p class="copyright">PocketAgent · 本地优先的个人助理 · 状态全部留在你的设备上</p>
+  </div>
+</footer>
+
+<script>
+  document.getElementById("navToggle").addEventListener("click", function () {
+    document.getElementById("navLinks").classList.toggle("open");
+  });
+  document.querySelectorAll("#navLinks a").forEach(function (link) {
+    link.addEventListener("click", function () {
+      document.getElementById("navLinks").classList.remove("open");
+    });
+  });
+</script>
+
+</body>
+</html>

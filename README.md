@@ -1,6 +1,6 @@
 # PocketAgent
 
-**简体中文** | [English](README.en.md) · [📦 下载桌面端与手机端安装包 (GitHub Releases)](https://github.com/mcuking/PocketAgent/releases)
+**简体中文** | [English](README.en.md) · [🌐 产品网站](https://mcuking.github.io/PocketAgent/) · [📦 下载桌面端与手机端安装包 (GitHub Releases)](https://github.com/mcuking/PocketAgent/releases)
 
 基于 **Super-agent 模式**打造的**懂你的全场景随身个人助理**：由一个常驻的 **Router** 协调多个并发隔离的 **Worker**，内置**多大模型分层路由中枢**、**三层 SQLite 个人记忆与习惯演化引擎**、**生活与工作全能工具箱（持久化日程、待办目标、随手记、本地多知识库、联网检索、标准 MCP）** 与 **早晚主动管家**，并提供原生 **macOS 桌面端（`PocketAgent.app`）** 与 **Android 移动端（`PocketAgent.apk`）**。
 
@@ -271,6 +271,21 @@ flowchart LR
    - **macOS 桌面端**：原生 Swift（`AppKit` + `WKWebView` + `Carbon` 全局热键），外壳二进制仅 ~150KB，菜单栏常驻、`⌥ + Space` 随手唤起、粘贴剪贴板截图直传视觉模型、联动系统日历与提醒事项；
    - **Android 移动端**：原生轻量安装包（~25KB），支持一键剪贴板粘贴配网、拍照识图上传、系统通知与**远程权限审批卡片**（电脑端跑任务遇到敏感操作，手机上点一下「允许」即刻放行）。
 
+### 常驻运行时加固（Always-on 治理）
+
+围绕 7×24 常驻运行，以下能力全部由**程序强制**而非模型自觉（行为契约见 [SPEC-0001](spec/specs/SPEC-0001-intake-routing-and-session-serial-execution.md)～[SPEC-0005](spec/specs/SPEC-0005-clients-sync-and-tools.md)，取舍见 [ADR-0008](spec/decisions/ADR-0008-durable-run-inbox-and-outbox-at-least-once.md)～[ADR-0012](spec/decisions/ADR-0012-intra-run-tool-output-compaction.md)）：
+
+1. **延迟审批检查点恢复**：`serve` 下 `ask` 级工具挂起为持久票据并保存完整 ReAct 检查点，任务转 `blocked` 后**立即释放 Worker**；审批结果经持久事件恢复同一任务，已完成调用不重放，恢复前重新复核策略与黑名单。
+2. **跨 Run 记忆文件层**：`run-memory/` 下 `instructions.md`、`progress/<thread>.md`、`reported.md`、`index.md` 每轮自动注入、任务结束自动记录，人类可读可手改，避免重复汇报。
+3. **权限按会话隔离**：「本会话总是允许」按 `threadId` 键控，work 的授权不放行 life 的同名工具；重命名迁移、删会话自动回收。
+4. **投机草稿只读隔离**：后台预跑草稿只挂只读工具白名单、`ask` 一律立即拒绝，成功不污染会话历史，采用才转正落盘，超期与容量淘汰自动中止关联任务。
+5. **会话主干物理隔离**：调度主干按 `router__<threadId>` 拆分，跨话题摘要互不串味，删除会话可彻底剥离。
+6. **双入口 Watchdog 监督**：CLI 与 `serve` 均启用模型判官，卡死任务有界取证后裁决 continue/steer/abort，硬超时强制兜底；判官走无交互权限副本，绝不弹审批打扰用户。
+7. **内存有界与快速取消**：任务/轨迹/作业表自动淘汰封顶，POSIX 进程组整体清理；`AbortSignal` 贯穿作业等待与网络请求，人为叫停与系统中止分开标记，失败任务可按 ID `/retry` 重跑。
+8. **长任务循环内折叠**：`runAgent` 每轮调模型前原地折叠早期超长工具输出（保留头尾），严守 `tool_call_id` 协议配对，小窗口模型不爆上下文。
+9. **Worker 上下文注入与步骤轨迹**：派单时自动带来源会话近期对话背景；`GET /sync` 为运行中任务附带 `recentSteps` 轻量步骤摘要，客户端可见执行进度。
+10. **准入配置面与 MCP 自愈**：`config.intake` 与 `GET/POST /intake` 在线调整准入策略（坏规则 400 拒绝）；MCP `Mcp-Session-Id` 失效自动重握手（仅重试一次）。
+
 ---
 
 ## 下载与快速安装
@@ -466,7 +481,7 @@ scripts/spec.mjs / spec.test.mjs # 零第三方依赖的规格索引生成、只
 test/                # 离线自动化回归（含治理校验器测试；不代表真实外网/真机验收）
 ```
 
-原 `docs/` 五篇长文只在 Git 历史 `b7d102c` 中查阅，当前不维护 `docs/` 副本。
+当前 `docs/` 是托管在 GitHub Pages 的产品展示静态站（自包含单页，无构建步骤），线上地址 <https://mcuking.github.io/PocketAgent/>；迁移前的 `docs/` 五篇长文只在 Git 历史 `b7d102c` 中查阅。
 
 ## 工程治理与规格
 
