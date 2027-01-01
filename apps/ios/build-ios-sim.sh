@@ -14,7 +14,9 @@ APP_NAME="PocketAgent"
 BUNDLE_ID="com.mcuking.pocketagent.ios"
 APP_VERSION="0.9.0"
 MIN_IOS="16.0"
-TARGET_TRIPLE="arm64-apple-ios${MIN_IOS}-simulator"
+# 模拟器可执行文件跑在 Mac 宿主 CPU 上：Intel 主机只能执行 x86_64、Apple Silicon 主机只能执行 arm64，
+# 因此必须产出双架构通用二进制（只编 arm64 的包在 Intel Mac 上安装会直接挂起）。
+SIM_TARGETS=("arm64-apple-ios${MIN_IOS}-simulator" "x86_64-apple-ios${MIN_IOS}-simulator")
 OUT_APP="${ROOT_DIR}/dist/${APP_NAME}-v${APP_VERSION}-ios-simulator.app"
 
 INSTALL=0
@@ -41,17 +43,23 @@ SWIFTC_BIN="$(xcrun -find swiftc)"
 echo "▸ iPhoneSimulator SDK：${SDK_PATH}"
 echo "▸ swiftc：${SWIFTC_BIN}"
 
-echo "▸ [2/5] 编译 UIKit 薄壳（${TARGET_TRIPLE}）…"
+echo "▸ [2/5] 编译 UIKit 薄壳（双架构：${SIM_TARGETS[*]}）…"
 mkdir -p "${STAGE_APP}"
-"${SWIFTC_BIN}" -O \
-  -target "${TARGET_TRIPLE}" \
-  -sdk "${SDK_PATH}" \
-  -framework UIKit \
-  -framework WebKit \
-  -framework Foundation \
-  -framework UserNotifications \
-  "${ROOT_DIR}/apps/ios/Sources/main.swift" \
-  -o "${STAGE_APP}/${APP_NAME}"
+SLICE_DIR="$(mktemp -d)"
+for T in "${SIM_TARGETS[@]}"; do
+  SLICE_OUT="${SLICE_DIR}/${APP_NAME}-${T%%-*}"
+  "${SWIFTC_BIN}" -O \
+    -target "${T}" \
+    -sdk "${SDK_PATH}" \
+    -framework UIKit \
+    -framework WebKit \
+    -framework Foundation \
+    -framework UserNotifications \
+    "${ROOT_DIR}/apps/ios/Sources/main.swift" \
+    -o "${SLICE_OUT}"
+done
+lipo -create "${SLICE_DIR}/${APP_NAME}-"* -output "${STAGE_APP}/${APP_NAME}"
+lipo -info "${STAGE_APP}/${APP_NAME}"
 
 echo "▸ [3/5] 生成应用图标（复用 macOS 渲染脚本，best-effort，不经过 actool）…"
 ICON_STATE="skipped"

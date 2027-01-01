@@ -2,7 +2,11 @@
 
 轻量原生 iOS 客户端：单文件 UIKit + WKWebView 薄壳（`Sources/main.swift`，纯 UIKit + WebKit + Foundation + UserNotifications，不依赖 CocoaPods / SwiftPM / Xcode 工程），与电脑端共享同一个常驻 PocketAgent 大脑、同一份三层个人记忆和并发任务池。
 
-> **构建验证状态（2027-01-01）**：`build-ios-sim.sh` 已在 macOS（Intel x86_64）+ **Xcode 26.3（iPhoneSimulator26.2 SDK）** 实跑通过，产出 Mach-O arm64 可执行文件与 `plutil -lint` 校验通过的 Info.plist；Release v0.9.0 附带构建产物 `PocketAgent-v0.9.0-ios-simulator.zip`。首次实跑修复了一处 Swift 编译错误（`webView(_:didFailNavigation:withError:)` 为 Swift 3 起废弃的旧名，已改为 `webView(_:didFail:withError:)`）。模拟器安装/启动验证待 iOS 模拟器 Runtime 下载完成后补做。
+> **构建验证状态（2027-01-02）**：`build-ios-sim.sh` 已在 macOS（Intel x86_64）+ **Xcode 26.3（iPhoneSimulator26.2 SDK）** 实跑通过，产出 **arm64 + x86_64 双架构通用二进制**（`lipo -info` 验证）与 `plutil -lint` 校验通过的 Info.plist；Release v0.9.0 附带构建产物 `PocketAgent-v0.9.0-ios-simulator.zip`。
+>
+> 已修复的问题：① Swift 编译错误（`webView(_:didFailNavigation:withError:)` 为 Swift 3 起废弃旧名，改为 `webView(_:didFail:withError:)`）；② **模拟器可执行文件跑在宿主 CPU 上，arm64 单架构包在 Intel Mac 上安装会直接挂起**（已用最小对照 app 实验证明），构建脚本已改为双架构 `lipo` 合并。
+>
+> 模拟器安装/启动验证：iOS 26.3.1 Runtime 已下载安装完成（10.47 GB），设备可正常启动到主屏幕（截图验证）；但本机 `simctl install` 对任意 app（含最小对照 app）均挂起（CoreSimulator 服务侧问题，与包无关），安装/启动/截图验证待宿主模拟器服务恢复（重启 Xcode 或机器）后补做。
 
 ## 功能边界（先说清楚它是什么、不是什么）
 
