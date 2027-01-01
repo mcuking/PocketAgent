@@ -1,4 +1,7 @@
 import { describe, it, expect } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import {
   RouterSession,
   claimsUnlandedDispatch,
@@ -9,6 +12,9 @@ import { Router } from "../src/router.js";
 import { ReActWorker, type WorkerHandle } from "../src/worker.js";
 import { InMemoryLongTerm, InMemoryWorking } from "../src/memory.js";
 import { createEvent } from "../src/events.js";
+import { ToolRegistry } from "../src/tools.js";
+import { loadSkillTool } from "../src/personal-tools.js";
+import { SkillRegistry } from "../src/skills.js";
 import type { AgentEvent, Task } from "../src/types.js";
 import type { ChatMessage, ChatOptions, ChatResponse, LLM, ToolCall } from "../src/llm.js";
 
@@ -497,5 +503,64 @@ describe("Router 的 llm 形态", () => {
     expect(task.status).toBe("done");
     expect(llm.routerCalls).toBe(0);
     expect(replies).toHaveLength(0);
+  });
+});
+
+describe("RouterSession 本地工具 load_skill", () => {
+  it("模型发出的 load_skill 调用返回技能 Markdown 正文，而非「没有名为 load_skill 的工具」", async () => {
+    // 在临时目录造一份技能包，经 SkillRegistry + ToolRegistry 挂进 Router 的 agentDefaults，
+    // 模拟真实部署里 RouterSession 拿到完整注册表与工具上下文的路径
+    const skillsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-router-skills-"));
+    try {
+      fs.writeFileSync(
+        path.join(skillsDir, "weekly-report.md"),
+        [
+          "---",
+          "name: 周报整理",
+          "description: 每周五汇总一周工作产出",
+          "---",
+          "# 周报整理标准流程",
+          "1. 汇总本周 git 提交与待办完成情况",
+          "2. 按「进展 / 风险 / 下周计划」三个板块输出",
+        ].join("\n"),
+        "utf8",
+      );
+      const registry = new ToolRegistry([loadSkillTool]);
+      const llm = new ScriptedLLM([
+        { content: "好，我先读一下技能流程", toolCalls: [call("load_skill", { name: "周报整理" })] },
+        { content: "按流程两个板块整理。" },
+      ]);
+      const replies: string[] = [];
+      const router = new Router({
+        llm,
+        longTerm: new InMemoryLongTerm(),
+        working: new InMemoryWorking(),
+        workers: [new ReActWorker("w1")],
+        mode: "llm",
+        onReply: (text) => replies.push(text),
+        agentDefaults: {
+          registry,
+          toolContext: {
+            workspace: skillsDir,
+            commandTimeoutMs: 5000,
+            skills: new SkillRegistry(skillsDir),
+          },
+        },
+      });
+
+      router.post(createEvent("user", "帮我整理本周周报", { threadId: "t1" }));
+      for (let i = 0; i < 100 && replies.length < 2; i++) await tick(10);
+
+      const toolMessage = llm.calls
+        .flat()
+        .find((m) => m.role === "tool" && m.tool_call_id === "c_load_skill");
+      expect(toolMessage).toBeTruthy();
+      expect(toolMessage?.content).not.toContain("没有名为 load_skill 的工具");
+      expect(toolMessage?.content).toContain("# 技能包：周报整理");
+      expect(toolMessage?.content).toContain("汇总本周 git 提交");
+      expect(replies).toEqual(["好，我先读一下技能流程", "按流程两个板块整理。"]);
+    } finally {
+      fs.rmSync(skillsDir, { recursive: true, force: true });
+    }
   });
 });

@@ -149,6 +149,8 @@ const ROUTER_PROMPT = `你是 PocketAgent 的 Router，一个常驻的调度中�
 同时你拥有个人记忆工具（memory_search / memory_upsert / memory_forget）：需要查用户过往经历或某位联系人背景时先调 memory_search；用户交代个人习惯、阶段目标或要求忘掉某事时可直接调 memory_upsert / memory_forget。
 你还有跨 Run 记忆工具 run_memory：用户明确要求「以后都…… / 记住这个要求」时写入长期指令（instruction_add）；推进或恢复任务时更新任务进度（progress_update）；向用户完成重要汇报后可记录已报告（reported_add），避免下一轮重复告知。系统会每轮自动注入指令、当前会话进度与最近已报告摘要。
 对于一句话就能办妥的日常助理事务——设提醒（schedule_create / schedule_list / schedule_cancel）、记待办与目标（todo_manage / goal_manage）、随手记账/健康/闪念（quick_log）——你可以直接调用工具当场完成，不必派 Worker；需要联网多步调研（web_search / web_fetch）、深入检索多篇知识库文档或调用耗时外部 MCP 工具时，再调用 dispatch_worker 派给后台 Worker。
+当系统提醒列出「可用个人技能包」且某个技能匹配用户意图时，可先调 load_skill 读取它的标准流程再动手：
+简单问答直接按流程回复；需要多步读写或耗时操作时，把流程里的关键步骤写进 dispatch_worker 的 goal 交给 Worker。
 run_shell 是后台作业：调用后立刻返回 job id，命令在后台跑，结束时你会收到结果消息；
 要不要继续别的活由你判断，跑偏了用 stop_job 掐掉。
 
@@ -357,6 +359,7 @@ const LOCAL_TOOL_NAMES = [
   "vault_list",
   "vault_search",
   "vault_read",
+  "load_skill",
 ];
 
 /** 单条回调结果内联进上下文时的上限：超出的部分留在窗口外，靠 read_task 取 */
