@@ -206,3 +206,68 @@ describe("审批票据归属与取消撤销", () => {
     expect(approvals.listRecent(1)[0].closedBy).toBe("cancelled");
   });
 });
+
+describe("sessionAllow 按 threadId 隔离与生命周期回收", () => {
+  it("always 只放行当前会话：其它会话与缺省上下文仍进入审批，无参列表返回去重并集", async () => {
+    const asked: string[] = [];
+    const pm = new PermissionManager({ write_file: "ask" }, async (_req, ctx) => {
+      asked.push(ctx?.threadId?.trim() || "default");
+      // 只有 work 会话的用户点「本会话总是允许」，其余入口只给一次性 allow
+      return ctx?.threadId === "work" ? "always" : "allow";
+    });
+    const req = { tool: "write_file", summary: "写入 a.txt", args: { path: "a.txt" } };
+
+    // 会话 work 首次调用进入审批并选 always；后续同名调用免审放行
+    await expect(pm.check(req, { threadId: "work" })).resolves.toMatchObject({ decision: "allow" });
+    await expect(pm.check(req, { threadId: "work" })).resolves.toMatchObject({ decision: "allow" });
+    expect(asked).toEqual(["work"]);
+
+    // 其它会话与 webhook 入口调用同一工具仍进入审批回调
+    await expect(pm.check(req, { threadId: "life" })).resolves.toMatchObject({ decision: "allow" });
+    await expect(pm.check(req, { threadId: "webhook" })).resolves.toMatchObject({ decision: "allow" });
+    expect(asked).toEqual(["work", "life", "webhook"]);
+    // 不传 ctx.threadId 时稳定落入 default 桶，不共享 work 的放行
+    await expect(pm.check(req)).resolves.toMatchObject({ decision: "allow" });
+    expect(asked).toEqual(["work", "life", "webhook", "default"]);
+
+    // 列表语义：按会话各自独立，无参返回所有会话的去重并集
+    expect(pm.listSessionAllowed("work")).toEqual(["write_file"]);
+    expect(pm.listSessionAllowed("life")).toEqual([]);
+    expect(pm.listSessionAllowed()).toContain("write_file");
+  });
+
+  it("Router 重命名会话迁移 sessionAllow 放行，删除会话回收放行", async () => {
+    const pm = new PermissionManager({ write_file: "ask" }, async () => "always");
+    const llm: LLM = {
+      async complete() {
+        return "";
+      },
+      async chat(): Promise<ChatResponse> {
+        return { content: "", toolCalls: [] };
+      },
+    };
+    const router = new Router({
+      llm,
+      longTerm: new InMemoryLongTerm(),
+      working: new InMemoryWorking(),
+      workers: [new ReActWorker("w1")],
+      mode: "program",
+      agentDefaults: { permissions: pm },
+    });
+    await pm.check(
+      { tool: "write_file", summary: "写入 a.txt", args: { path: "a.txt" } },
+      { threadId: "work" },
+    );
+    expect(pm.listSessionAllowed("work")).toEqual(["write_file"]);
+
+    // 重命名：work2 继承放行，work 被清空
+    expect(router.renameSession("work", "work2")).toEqual({ ok: true });
+    expect(pm.listSessionAllowed("work2")).toEqual(["write_file"]);
+    expect(pm.listSessionAllowed("work")).toEqual([]);
+
+    // 删除：work2 的放行随会话一并回收
+    expect(router.deleteSession("work2")).toEqual({ ok: true });
+    expect(pm.listSessionAllowed("work2")).toEqual([]);
+    expect(pm.listSessionAllowed()).toEqual([]);
+  });
+});

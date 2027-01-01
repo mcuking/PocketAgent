@@ -106,8 +106,8 @@ export function screenCommand(command: string): { ok: true } | { ok: false; reas
 
 export class PermissionManager {
   private policies: Record<string, PermissionAction>;
-  /** 本会话内「总是允许」的工具集合，不落盘 */
-  private sessionAllow = new Set<string>();
+  /** 各会话内「总是允许」的工具集合：按 threadId 隔离的内存态，不落盘、重启清空 */
+  private sessionAllow = new Map<string, Set<string>>();
   private approval?: ApprovalHandler;
   private blockingApproval?: ApprovalHandler;
 
@@ -133,9 +133,50 @@ export class PermissionManager {
     this.policies[tool] = action;
   }
 
-  /** 本会话已放行的工具，供 CLI 展示 */
-  listSessionAllowed(): string[] {
-    return [...this.sessionAllow];
+  /** 会话键：未传或空白 threadId 统一落入 "default" 桶 */
+  private threadKey(threadId?: string): string {
+    return threadId?.trim() || "default";
+  }
+
+  /** 把工具记入指定会话的「总是允许」集合 */
+  private grantSessionAllow(tool: string, threadId?: string): void {
+    const key = this.threadKey(threadId);
+    let bucket = this.sessionAllow.get(key);
+    if (!bucket) {
+      bucket = new Set<string>();
+      this.sessionAllow.set(key, bucket);
+    }
+    bucket.add(tool);
+  }
+
+  /**
+   * 已放行的工具，供 CLI 展示：传 threadId 时返回该会话的集合副本；
+   * 无参时返回所有会话已放行工具的去重并集。
+   */
+  listSessionAllowed(threadId?: string): string[] {
+    if (threadId !== undefined) return [...(this.sessionAllow.get(this.threadKey(threadId)) ?? [])];
+    return [...new Set([...this.sessionAllow.values()].flatMap((s) => [...s]))];
+  }
+
+  /** 会话删除时回收其「总是允许」记录 */
+  clearSessionAllowed(threadId: string): void {
+    this.sessionAllow.delete(this.threadKey(threadId));
+  }
+
+  /** 会话重命名时把旧会话的放行合并迁移到新会话并删除旧键 */
+  renameSessionAllowed(fromThreadId: string, toThreadId: string): void {
+    const fromKey = this.threadKey(fromThreadId);
+    const toKey = this.threadKey(toThreadId);
+    if (fromKey === toKey) return;
+    const fromSet = this.sessionAllow.get(fromKey);
+    if (!fromSet) return;
+    const toSet = this.sessionAllow.get(toKey);
+    if (toSet) {
+      for (const tool of fromSet) toSet.add(tool);
+    } else {
+      this.sessionAllow.set(toKey, new Set(fromSet));
+    }
+    this.sessionAllow.delete(fromKey);
   }
 
   async check(req: PermissionRequest, ctx: PermissionContext = {}): Promise<PermissionOutcome> {
@@ -162,7 +203,7 @@ export class PermissionManager {
       }
     }
 
-    if (policy === "allow" || this.sessionAllow.has(req.tool)) {
+    if (policy === "allow" || this.sessionAllow.get(this.threadKey(ctx.threadId))?.has(req.tool) === true) {
       this.audit(req, "allow", policy === "allow" ? "策略允许" : "本会话已放行", started, ctx);
       return { decision: "allow" };
     }
@@ -197,7 +238,7 @@ export class PermissionManager {
       return { decision: "deny", deferred: { ticketId: answer.ticketId }, reason: "等待用户确认" };
     }
     if (answer === "always") {
-      this.sessionAllow.add(req.tool);
+      this.grantSessionAllow(req.tool, ctx.threadId);
       this.audit(req, "allow", "用户选择本会话总是允许", started, ctx);
       return { decision: "allow" };
     }
@@ -216,7 +257,7 @@ export class PermissionManager {
    *  - 任务已中止 → 拒绝；
    *  - 策略在这期间被改成 deny → 拒绝（用户放行过也不能越过新策略）；
    *  - run_shell 危险命令黑名单 → 拒绝（即使审批端点了允许）；
-   *  - `always` 写入同一 PermissionManager 实例的 sessionAllow，后续同名工具不再询问；
+   *  - `always` 写入同一 PermissionManager 实例中该会话的 sessionAllow 桶，同会话后续同名工具不再询问；
    *  - `allow` 仅本次生效，不写 sessionAllow；
    *  - `deny` 返回可回灌给模型的原因（用户拒绝 / 审批超时 / 已取消说明由 reason 传入）。
    */
@@ -269,7 +310,7 @@ export class PermissionManager {
       return { decision: "deny", reason: why };
     }
     if (answer === "always") {
-      this.sessionAllow.add(req.tool);
+      this.grantSessionAllow(req.tool, ctx.threadId);
       this.audit(req, "allow", "用户选择本会话总是允许（恢复审批）", started, ctx);
       return { decision: "allow" };
     }

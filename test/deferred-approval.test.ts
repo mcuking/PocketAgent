@@ -573,8 +573,8 @@ describe("延迟审批：always 与 deny", () => {
     expect(requested).toHaveLength(1);
     expect(approvals.listPending()).toHaveLength(0);
 
-    // 后续任务的同名工具不再询问（同一 PermissionManager 实例）
-    const task2 = router.submit("写第三份 c.txt", "thread-always-2");
+    // 后续任务的同名工具不再询问（sessionAllow 按 threadId 隔离，同一会话内生效）
+    const task2 = router.submit("写第三份 c.txt", "thread-always");
     await waitFor(() => task2.status === "done", "task2 done");
     expect(fs.readFileSync(path.join(workspace, "c.txt"), "utf8")).toBe("C");
     expect(requested).toHaveLength(1);

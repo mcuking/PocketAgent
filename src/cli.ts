@@ -709,7 +709,7 @@ async function main() {
           out("\n");
           for (const [tool, policy] of Object.entries(config.permissions)) {
             const color = policy === "allow" ? C.green : policy === "deny" ? C.red : C.yellow;
-            const session = permissions.listSessionAllowed().includes(tool) ? C.dim("  (本会话已放行)") : "";
+            const session = permissions.listSessionAllowed(activeThread).includes(tool) ? C.dim("  (本会话已放行)") : "";
             out(`  ${tool.padEnd(14)} ${color(policy)}${session}\n`);
           }
           out(C.dim(`  配置文件：${path.join(ensureStateDir(), "config.json")}`) + "\n\n");

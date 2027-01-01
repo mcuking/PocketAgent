@@ -847,6 +847,8 @@ export class Router {
         },
       });
     }
+    // 「本会话总是允许」的工具放行按 threadId 记账，也要跟随会话改名迁移
+    this.agentDefaults.permissions?.renameSessionAllowed(from, to);
     for (const fn of this.activityListeners) {
       fn({ type: "session_renamed", oldThreadId: from, newThreadId: to });
     }
@@ -890,6 +892,8 @@ export class Router {
     this.thinkingThreads.delete(clean);
     this.thinkingDetails.delete(clean);
     this.streamingDrafts.delete(clean);
+    // 「本会话总是允许」的工具放行按 threadId 记账，随会话删除一并回收
+    this.agentDefaults.permissions?.clearSessionAllowed(clean);
     for (const fn of this.activityListeners) {
       fn({ type: "session_deleted", threadId: clean });
     }
