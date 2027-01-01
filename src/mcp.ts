@@ -9,6 +9,9 @@
  * 发现到的外部工具自动转为 `ToolSpec`（命名为 `mcp__<server>__<tool>`）注册进 `ToolRegistry`，
  * 默认权限策略落到 `ask`（除非用户在 `mcpServers.<name>.trust` 显式设为 `allow`），
  * 复用同一套 `PermissionManager` 审批与审计日志。
+ *
+ * `http` 传输额外具备会话自愈：远端重启使 `Mcp-Session-Id` 失效（HTTP 404，
+ * 或明确提示 session 失效的 400）时，自动重新 `initialize` 换取新会话并仅重试一次。
  */
 
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
@@ -43,6 +46,29 @@ interface JsonRpcResponse {
   id?: number | string;
   result?: unknown;
   error?: { code: number; message: string; data?: unknown };
+}
+
+/** HTTP 层状态错误：单独成类型，便于识别「远端重启使会话失效」这类可自愈的失败 */
+class McpHttpStatusError extends Error {
+  constructor(
+    serverName: string,
+    readonly status: number,
+    detail: string,
+  ) {
+    super(`MCP HTTP [${serverName}] ${status}: ${detail.slice(0, 200)}`);
+    this.name = "McpHttpStatusError";
+  }
+}
+
+/**
+ * 会话失效信号：MCP 规范中远端重启使 `Mcp-Session-Id` 失效返回 404；
+ * 部分实现以明确提示 session 失效的 400 表达同一语义。
+ */
+function isSessionInvalidError(err: unknown): err is McpHttpStatusError {
+  return (
+    err instanceof McpHttpStatusError &&
+    (err.status === 404 || (err.status === 400 && /session/i.test(err.message)))
+  );
 }
 
 export interface McpConnection {
@@ -213,7 +239,12 @@ export class HttpMcpConnection implements McpConnection {
     this.serverName = serverName;
   }
 
-  private async rpc(method: string, params: Record<string, unknown>, isNotification = false): Promise<unknown> {
+  /** 低层单次请求：发出一次 JSON-RPC POST 并解析响应，不做任何重试或重握手 */
+  private async requestOnce(
+    method: string,
+    params: Record<string, unknown>,
+    isNotification: boolean,
+  ): Promise<unknown> {
     if (!this.cfg.url) throw new Error(`MCP 服务 "${this.serverName}" 缺少 url 配置`);
     const payload: Record<string, unknown> = {
       jsonrpc: "2.0",
@@ -246,7 +277,7 @@ export class HttpMcpConnection implements McpConnection {
       if (isNotification) return undefined;
       if (!res.ok) {
         const detail = await res.text();
-        throw new Error(`MCP HTTP [${this.serverName}] ${res.status}: ${detail.slice(0, 200)}`);
+        throw new McpHttpStatusError(this.serverName, res.status, detail);
       }
 
       const ct = (res.headers.get("content-type") ?? "").toLowerCase();
@@ -274,6 +305,30 @@ export class HttpMcpConnection implements McpConnection {
       return parsed.result;
     } finally {
       clearTimeout(timer);
+    }
+  }
+
+  /**
+   * 带会话自愈的 RPC 入口：仅当此前已建立会话（initialized 且持有 sessionId）时，
+   * 捕获到会话失效（404 / 含 session 失效字样的 400）才重置握手状态、重新
+   * `ensureInitialized()` 换取新 `Mcp-Session-Id`，并仅重试一次原请求。
+   * `allowReinit` 递归时传 false，保证整个链路最多重试一次，端点恒返 404 也不会死循环。
+   */
+  private async rpc(
+    method: string,
+    params: Record<string, unknown>,
+    isNotification = false,
+    allowReinit = true,
+  ): Promise<unknown> {
+    const hadLiveSession = this.initialized && Boolean(this.sessionId);
+    try {
+      return await this.requestOnce(method, params, isNotification);
+    } catch (err) {
+      if (!allowReinit || !hadLiveSession || !isSessionInvalidError(err)) throw err;
+      this.initialized = false;
+      this.sessionId = undefined;
+      await this.ensureInitialized();
+      return this.rpc(method, params, isNotification, false);
     }
   }
 

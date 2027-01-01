@@ -125,7 +125,7 @@ related: [ADR-0003, ADR-0008, ADR-0009, ADR-0010, IDEA-0004, VER-0002, VER-0003,
 
 **技能包（[`src/skills.ts`](../../src/skills.ts)）。** `~/.pocketagent/skills/` 下的 `*.md` 或 `<name>/SKILL.md` 被读取为个人技能，解析可选 YAML front matter 的 `name`/`description`，正文由 `load_skill` 工具按名加载；列表与摘要会进入系统提示以便模型按需选择。技能正文是模型指令层内容，不是程序约束；不能绕过权限或沙箱。
 
-**MCP（[`src/mcp.ts`](../../src/mcp.ts)）。** `McpHub` 支持两种传输：`stdio` 启动本地子进程、以换行分隔 JSON-RPC 通信；`http`（Streamable HTTP）向端点 POST JSON-RPC，兼容 `application/json` 与 `text/event-stream` 两种响应。连接执行 `initialize` → `notifications/initialized` → `tools/list`，单次请求默认超时 30s；发现的工具以 `mcp__<server>__<tool>` 命名转为 `ToolSpec`，注册进 `ToolRegistry`，默认权限 `ask`（服务配置 `trust` 可设 `allow`/`deny`）。启动时单个服务连接失败只告警跳过，不阻断其它服务；`/mcp` 的增删/启停会同步注册/注销工具与权限，并持久化配置。MCP 工具与内置工具走同一 `PermissionManager`；外部服务返回内容属不可信输入，不能直接提升权限或改写系统策略。
+**MCP（[`src/mcp.ts`](../../src/mcp.ts)）。** `McpHub` 支持两种传输：`stdio` 启动本地子进程、以换行分隔 JSON-RPC 通信；`http`（Streamable HTTP）向端点 POST JSON-RPC，兼容 `application/json` 与 `text/event-stream` 两种响应。连接执行 `initialize` → `notifications/initialized` → `tools/list`，单次请求默认超时 30s；`http` 连接在已建立会话后若收到 HTTP 404（远端重启使 `Mcp-Session-Id` 失效的标准状态码）或明确含 session 失效字样的 400，自动重置握手状态、重新 `initialize` 换取新 `Mcp-Session-Id` 并仅重试一次原 RPC（端点恒返 404 也只会报错退出，绝不死循环）；发现的工具以 `mcp__<server>__<tool>` 命名转为 `ToolSpec`，注册进 `ToolRegistry`，默认权限 `ask`（服务配置 `trust` 可设 `allow`/`deny`）。启动时单个服务连接失败只告警跳过，不阻断其它服务；`/mcp` 的增删/启停会同步注册/注销工具与权限，并持久化配置。MCP 工具与内置工具走同一 `PermissionManager`；外部服务返回内容属不可信输入，不能直接提升权限或改写系统策略。
 
 **个人事务与原生工具。** [`personal-tools.ts`](../../src/personal-tools.ts) 提供 `schedule_create/list/cancel`、`todo_manage`、`goal_manage`、`quick_log`、`web_search`、`web_fetch`、`vault_list/search/read/write`、`load_skill`；[`todos.ts`](../../src/todos.ts) 提供 SQLite 待办/目标/日志存储；[`macos-tools.ts`](../../src/macos-tools.ts) 提供 `macos_reminders` 与 `macos_calendar`（JXA `osascript`，单次 15s 超时，默认 `ask`）。云端 `serve` 的 `ToolRegistry` 不注册真实 macOS 原生实现：四个本机工具以代理形式注册（另可动态接入 MCP 工具），真实执行只在 Mac 节点，见 [SPEC-0006](SPEC-0006-tunnel-docker-and-cloud-node.md)。
 
@@ -173,6 +173,7 @@ related: [ADR-0003, ADR-0008, ADR-0009, ADR-0010, IDEA-0004, VER-0002, VER-0003,
 | [`test/agent.test.ts`](../../test/agent.test.ts) | ReAct 循环、步数/等待/`run_shell` 后台化、重复调用与输出截断（权限与工具循环细节以该文件为准） | 不证明所有权限默认值或真实审批交互 |
 | [`test/core.test.ts`](../../test/core.test.ts) | EventBus 过滤、记忆命名空间、Router+Worker 最小闭环、活跃会话上限 | 不覆盖 HTTP/SSE 与 MCP/知识库 |
 | [`test/life-work-p10.test.ts`](../../test/life-work-p10.test.ts) | 提醒规则与落盘、待办/目标/随手记、`VaultManager` 只读与越界、`SkillRegistry`、SSRF 防护、stdio+HTTP MCP 与 `/todos` 等接口 | 不证明真实外网、真实 MCP 服务兼容性或真实文件系统攻击面全覆盖 |
+| [`test/mcp-resilience.test.ts`](../../test/mcp-resilience.test.ts) | 回环 HTTP 桩模拟远端重启使 `Mcp-Session-Id` 失效（404 / 含 session 字样的 400）：`callTool` 自动重新 `initialize` 换新会话并仅重试一次成功；永久 404 端点只重试一次即报错退出 | 不证明真实远端 MCP 服务的会话策略与网络抖动全覆盖 |
 | [`test/tier1-p15-p17.test.ts`](../../test/tier1-p15-p17.test.ts) | docx/xlsx/pptx/pdf 解析与 Vault 检索；HTTP 挂载/解绑知识库、热插拔 MCP、会话 Markdown 导出 | 不证明任意复杂 Office/PDF 样本、真实浏览器下载行为或所有字体 |
 | [`test/p22-upload-doc.test.ts`](../../test/p22-upload-doc.test.ts) | `/upload-doc` 解析 docx/xlsx、拒绝不支持类型与超大文件、临时目录无残留 | 不证明 Android 真机分享、PDF/Word 全分支、缓存失效链路或真实坐标点按 |
 | [`test/router-session.test.ts`](../../test/router-session.test.ts)、[`test/spec-governance.test.ts`](../../test/spec-governance.test.ts) | 常驻会话与治理校验器的相应回归 | 与本文多端/工具契约无直接等价关系，不用于替代设备验收 |
