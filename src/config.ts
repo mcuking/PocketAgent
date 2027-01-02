@@ -56,7 +56,7 @@ export interface PocketConfig {
   models?: ModelsConfig;
   /** 挂载的个人本地知识库目录列表（P10，默认只读） */
   vaults?: VaultMountConfig[];
-  /** 联网搜索后端配置（P10，可选 tavily / brave / searxng / duckduckgo） */
+  /** 联网搜索后端配置（P10，可选 tavily / brave / searxng / duckduckgo；未指定 provider 时按序故障转移） */
   webSearch?: WebSearchConfig;
   /** 标准 MCP 外部服务列表（P10，支持 stdio command 与 http url） */
   mcpServers?: Record<string, McpServerConfig>;

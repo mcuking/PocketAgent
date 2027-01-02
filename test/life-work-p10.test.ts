@@ -3,7 +3,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   InMemoryLongTerm,
   InMemoryWorking,
@@ -21,6 +21,7 @@ import {
   htmlToCleanText,
   parseDuckDuckGoHtml,
   parseWhenSpec,
+  searchWeb,
   startServer,
   type ChatMessage,
   type LLM,
@@ -194,6 +195,60 @@ describe("P10 个人待办、长期目标、随手记与知识库/网页工具",
       `<a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Fdoc">Example Doc</a><a class="result__snippet">Snippet body</a>`,
     );
     expect(ddg).toEqual([{ title: "Example Doc", url: "https://example.org/doc", snippet: "Snippet body" }]);
+  });
+
+  it("web_search 未指定 provider 时按 Tavily → Brave → SearXNG → DuckDuckGo 故障转移", async () => {
+    const calls: string[] = [];
+    const stubFetch = (handler: (url: string) => Response) => {
+      calls.length = 0;
+      return vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        calls.push(url);
+        return handler(url);
+      });
+    };
+    // Tavily 配额耗尽（429）自动转移 Brave 并返回结果，不再打到 DuckDuckGo
+    vi.stubGlobal("fetch", stubFetch((url) => {
+      if (url.includes("api.tavily.com")) return new Response("quota exceeded", { status: 429 });
+      if (url.includes("api.search.brave.com")) {
+        return new Response(
+          JSON.stringify({ web: { results: [{ title: "Brave Hit", url: "https://brave.example/doc", description: "ok" }] } }),
+          { status: 200 },
+        );
+      }
+      return new Response("blocked", { status: 403 });
+    }));
+    try {
+      const hits = await searchWeb("hainan cycling", {
+        env: { TAVILY_API_KEY: "k-tavily", BRAVE_API_KEY: "k-brave" } as NodeJS.ProcessEnv,
+      });
+      expect(hits).toEqual([{ title: "Brave Hit", url: "https://brave.example/doc", snippet: "ok" }]);
+      expect(calls.map((u) => new URL(u).host)).toEqual(["api.tavily.com", "api.search.brave.com"]);
+
+      // 全部通道失败：报错汇总各家原因并给出可行动的配置指引
+      await expect(
+        searchWeb("test", { env: { TAVILY_API_KEY: "k-tavily" } as NodeJS.ProcessEnv }),
+      ).rejects.toThrow(/联网搜索全部失败.*Tavily: Tavily 搜索失败：HTTP 429.*DuckDuckGo: 搜索请求返回 HTTP 403.*TAVILY_API_KEY/s);
+
+      // 显式指定 provider：密钥缺失直接报错，不静默换后端；有密钥时失败也不转移
+      await expect(
+        searchWeb("test", { config: { provider: "brave" }, env: {} as NodeJS.ProcessEnv }),
+      ).rejects.toThrow(/已指定 Brave 搜索/);
+      vi.stubGlobal("fetch", stubFetch(() => new Response("blocked", { status: 403 })));
+      await expect(
+        searchWeb("test", { config: { provider: "brave" }, env: { BRAVE_API_KEY: "k-brave" } as NodeJS.ProcessEnv }),
+      ).rejects.toThrow(/Brave 搜索失败：HTTP 403/);
+      expect(calls.map((u) => new URL(u).host)).toEqual(["api.search.brave.com"]);
+
+      // 任务级中止：不发起任何请求
+      const aborted = new AbortController();
+      aborted.abort();
+      calls.length = 0;
+      await expect(searchWeb("test", { env: {} as NodeJS.ProcessEnv, signal: aborted.signal })).rejects.toThrow(/中止/);
+      expect(calls).toHaveLength(0);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
 

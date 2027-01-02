@@ -3,8 +3,9 @@
  *
  * 零第三方爬虫依赖：
  *  1. `web_fetch`：拉取网页并把 HTML 净化成可读 Markdown，内置内网/回环地址 SSRF 拦截；
- *  2. `web_search`：支持 Tavily / Brave / SearXNG（按环境变量或配置自动选择），
- *     未配任何搜索密钥时降级走 DuckDuckGo HTML 检索，开箱即用。
+ *  2. `web_search`：支持 Tavily / Brave / SearXNG；未显式指定 provider 时按
+ *     Tavily → Brave → SearXNG → DuckDuckGo 顺序故障转移（密钥失效、配额耗尽、
+ *     被反爬拦截自动尝试下一家），全部失败时给出可行动的配置指引。
  */
 
 import net from "node:net";
@@ -177,23 +178,60 @@ export async function searchWeb(
   const tavilyKey =
     (cfg.provider === "tavily" && (cfg.apiKey || (cfg.apiKeyEnv ? env[cfg.apiKeyEnv] : undefined))) ||
     env.TAVILY_API_KEY;
-  if (tavilyKey && (!cfg.provider || cfg.provider === "tavily")) {
-    return searchTavily(clean, tavilyKey, limit, opts.timeoutMs, opts.signal);
-  }
-
   const braveKey =
     (cfg.provider === "brave" && (cfg.apiKey || (cfg.apiKeyEnv ? env[cfg.apiKeyEnv] : undefined))) ||
     env.BRAVE_API_KEY;
-  if (braveKey && (!cfg.provider || cfg.provider === "brave")) {
+  const searxUrl = cfg.searxngUrl || env.SEARXNG_URL;
+
+  // 显式指定 provider：尊重选择只走该通道，密钥缺失直接报错而非静默换后端
+  if (cfg.provider === "tavily") {
+    if (!tavilyKey) throw new Error("已指定 Tavily 搜索，但未找到 API Key（webSearch.apiKey 或 TAVILY_API_KEY）");
+    return searchTavily(clean, tavilyKey, limit, opts.timeoutMs, opts.signal);
+  }
+  if (cfg.provider === "brave") {
+    if (!braveKey) throw new Error("已指定 Brave 搜索，但未找到 API Key（webSearch.apiKey 或 BRAVE_API_KEY）");
     return searchBrave(clean, braveKey, limit, opts.timeoutMs, opts.signal);
   }
-
-  const searxUrl = cfg.searxngUrl || env.SEARXNG_URL;
-  if (searxUrl && (!cfg.provider || cfg.provider === "searxng")) {
+  if (cfg.provider === "searxng") {
+    if (!searxUrl) throw new Error("已指定 SearXNG 搜索，但未找到实例地址（webSearch.searxngUrl 或 SEARXNG_URL）");
     return searchSearxng(clean, searxUrl, limit, opts.timeoutMs, opts.signal);
   }
+  if (cfg.provider === "duckduckgo") {
+    return searchDuckDuckGoHtml(clean, limit, opts.timeoutMs, opts.signal);
+  }
 
-  return searchDuckDuckGoHtml(clean, limit, opts.timeoutMs, opts.signal);
+  // 未指定 provider：按 Tavily → Brave → SearXNG → DuckDuckGo 顺序故障转移，
+  // 前一家失败（密钥失效、配额耗尽、被反爬拦截等）自动尝试下一家
+  const attempts: { name: string; run: () => Promise<WebSearchItem[]> }[] = [];
+  if (tavilyKey) {
+    attempts.push({ name: "Tavily", run: () => searchTavily(clean, tavilyKey, limit, opts.timeoutMs, opts.signal) });
+  }
+  if (braveKey) {
+    attempts.push({ name: "Brave", run: () => searchBrave(clean, braveKey, limit, opts.timeoutMs, opts.signal) });
+  }
+  if (searxUrl) {
+    attempts.push({ name: "SearXNG", run: () => searchSearxng(clean, searxUrl, limit, opts.timeoutMs, opts.signal) });
+  }
+  attempts.push({
+    name: "DuckDuckGo",
+    run: () => searchDuckDuckGoHtml(clean, limit, opts.timeoutMs, opts.signal),
+  });
+
+  const failures: string[] = [];
+  for (const attempt of attempts) {
+    if (opts.signal?.aborted) throw new Error("搜索已被任务中止");
+    try {
+      return await attempt.run();
+    } catch (err) {
+      if (opts.signal?.aborted) throw err; // 任务级中止不再转移，立刻上报
+      failures.push(`${attempt.name}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  throw new Error(
+    `联网搜索全部失败（${failures.join("；")}）。` +
+      "可配置 TAVILY_API_KEY、BRAVE_API_KEY 或 SEARXNG_URL 使用更稳定的搜索通道" +
+      "（DuckDuckGo 免费兜底可能被搜索引擎按 IP 反爬拦截）",
+  );
 }
 
 /** 任务取消与搜索自身超时任一触发都立即中断请求 */
