@@ -6,7 +6,9 @@
 >
 > 已修复的问题：① Swift 编译错误（`webView(_:didFailNavigation:withError:)` 为 Swift 3 起废弃旧名，改为 `webView(_:didFail:withError:)`）；② **模拟器可执行文件跑在宿主 CPU 上，arm64 单架构包在 Intel Mac 上安装会直接挂起**（已用最小对照 app 实验证明），构建脚本已改为双架构 `lipo` 合并。
 >
-> 模拟器安装/启动验证：iOS 26.3.1 Runtime 已下载安装完成（10.47 GB），设备可正常启动到主屏幕（截图验证）；但本机 `simctl install` 对任意 app（含最小对照 app）均挂起（CoreSimulator 服务侧问题，与包无关），安装/启动/截图验证待宿主模拟器服务恢复（重启 Xcode 或机器）后补做。
+> 模拟器安装/启动验证（2027-01-02 已完成）：iOS 26.3.1 Runtime（10.47 GB）下载安装完成后，通用二进制在 iPhone 17 模拟器上**安装、启动、连接本地 serve、加载 Web UI 全部实测通过**（原生状态栏 / safeArea 布局 / 系统通知授权弹窗均正常）。
+>
+> **已知模拟器环境问题（非产品缺陷）**：iOS 26.3.1 模拟器 Runtime（Intel 主机）把中文字体做成了未下发的按需资产，运行时内只有日文 Hiragino / 韩文字体，`CTFontCopyDefaultCascadeListForLanguages(zh-Hans)` 经探针实测返回**空列表**，导致 WKWebView（含 Safari）对中文渲染为缺字方块；原生 UI（SpringBoard / Safari 外框）不受影响，真实 iPhone 不受影响（PingFang 随系统内置）。该运行时以 APFS sealed/read-only 挂载，无法补写字体资产；`data/Library/Fonts` 用户域安装不改变静态回退列表（实测无效）。因此 iOS 截图暂不用于网站/README 营销页，仅以本记录与测试证据为准。
 
 ## 功能边界（先说清楚它是什么、不是什么）
 
