@@ -8,7 +8,12 @@
 >
 > 模拟器安装/启动验证（2027-01-02 已完成）：iOS 26.3.1 Runtime（10.47 GB）下载安装完成后，通用二进制在 iPhone 17 模拟器上**安装、启动、连接本地 serve、加载 Web UI 全部实测通过**（原生状态栏 / safeArea 布局 / 系统通知授权弹窗均正常）。
 >
-> **已知模拟器环境问题（非产品缺陷）**：iOS 26.3.1 模拟器 Runtime（Intel 主机）把中文字体做成了未下发的按需资产，运行时内只有日文 Hiragino / 韩文字体，`CTFontCopyDefaultCascadeListForLanguages(zh-Hans)` 经探针实测返回**空列表**，导致 WKWebView（含 Safari）对中文渲染为缺字方块；原生 UI（SpringBoard / Safari 外框）不受影响，真实 iPhone 不受影响（PingFang 随系统内置）。该运行时以 APFS sealed/read-only 挂载，无法补写字体资产；`data/Library/Fonts` 用户域安装不改变静态回退列表（实测无效）。因此 iOS 截图暂不用于网站/README 营销页，仅以本记录与测试证据为准。
+> **模拟器中文字体问题：已定位并修复（2027-01-02 实测闭环）**。iOS 26.3.1 模拟器 Runtime（Intel 主机）把中文字体做成未下发的按需 MobileAsset 资产，运行时以 APFS sealed/read-only 挂载，原生 UI 靠日文 Hiragino 兜底、WebKit 中文为缺字方块（`CTFontCopyDefaultCascadeListForLanguages(zh-Hans)` 实测为空）。修复由两部分组成：
+>
+> 1. **官方字体资产手动安装**（[`install-sim-cjk-fonts.sh`](install-sim-cjk-fonts.sh)）：从苹果资产目录（`mesu.apple.com`）拉取并安装 **STSongti**（兜底回退，`com_apple_MobileAsset_Font`）与**真·PingFang SC/TC/HK/MO**（2025 年 Font8 官方包）到已启动模拟器的可写资产库 `data/private/var/MobileAsset/AssetsV2/`，重启 `mobileassetd` / `fontservicesd` 后生效。实测：默认 serif 中文渲染恢复，`"PingFang SC"` 可按名取到真身。
+> 2. **`-apple-system` 回退的产品级兜底**（`Sources/main.swift`，`#if targetEnvironment(simulator)`）：WebKit 的 `-apple-system` 中文回退只认系统域 PingFang（只读，资产注入不进该链），故模拟器构建里向页面注入一份把 `"PingFang SC"`（辅以 `"Hiragino Sans GB"`、`"Apple Color Emoji"`）提前的样式。**仅模拟器生效，真机构建不含此注入**，真机由系统内置 PingFang 正常渲染。
+>
+> 修复后 iPhone 17 模拟器（iOS 26.3）上安装、启动、连接、中文渲染全部实测通过（截图见仓库 `docs/assets/screenshots/06-ios-chat.png`）。残留边界：个别彩色 emoji（如 📅⏰📒）在该运行时仍显示缺字（不影响功能）；`CTFontManagerRegisterFontsForURL(.persistent)` 在该运行时返回错误 307（官方持久注册通道不可用，已改走资产注入）；横屏 / iPad 未适配、真机未验收（同下节清单）。
 
 ## 功能边界（先说清楚它是什么、不是什么）
 

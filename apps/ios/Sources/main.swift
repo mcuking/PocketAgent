@@ -179,6 +179,22 @@ final class ShellViewController: UIViewController {
         let config = WKWebViewConfiguration()
         config.userContentController = contentController
 
+        #if targetEnvironment(simulator)
+        // 仅模拟器：部分 iOS 模拟器运行时把 PingFang 中文字体做成按需下载资产且未下发，
+        // 导致 WebKit 的 -apple-system 中文回退退化为缺字方块（详见 apps/ios/README.md）。
+        // 真机 PingFang 系统内置不受影响；这里把 "PingFang SC" 提到字体栈最前，
+        // 让缺失资产修复（或已内置 PingFang 的健康模拟器）下均可正常渲染中文。
+        let cjkCss = """
+            (function() {
+              var style = document.createElement('style');
+              style.textContent = 'body, body * { font-family: "PingFang SC", "Hiragino Sans GB", -apple-system, BlinkMacSystemFont, "Apple Color Emoji", system-ui, sans-serif !important; }';
+              (document.head || document.documentElement).appendChild(style);
+            })();
+            """
+        let cjkScript = WKUserScript(source: cjkCss, injectionTime: .atDocumentStart, forMainFrameOnly: true)
+        contentController.addUserScript(cjkScript)
+        #endif
+
         webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = self
         webView.uiDelegate = self
