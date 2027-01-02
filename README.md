@@ -24,9 +24,9 @@ PocketAgent 把 **Super-agent 内核（P0–P7）** 与 **懂我的全场景个�
 | :---: | :---: | :---: |
 | ![Web 对话首页](docs/assets/screenshots/01-chat-home.png) | ![对话：创建日程与出发提醒](docs/assets/screenshots/02-conversation.png) | ![三层个人记忆与演化/遗忘](docs/assets/screenshots/03-persona.png) |
 
-| 移动端对话（窄屏自适应） | iOS 模拟器实机运行 | 模型与连接设置 |
-| :---: | :---: | :---: |
-| ![移动端对话](docs/assets/screenshots/05-mobile-chat.png) | ![iOS 模拟器实机运行](docs/assets/screenshots/06-ios-chat.png) | ![模型与连接设置](docs/assets/screenshots/04-settings.png) |
+| 移动端对话（窄屏自适应） | 模型与连接设置 |
+| :---: | :---: |
+| ![移动端对话](docs/assets/screenshots/05-mobile-chat.png) | ![模型与连接设置](docs/assets/screenshots/04-settings.png) |
 
 ---
 
